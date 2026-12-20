@@ -1,6 +1,6 @@
 // src/components/__tests__/LKPDViewer.test.tsx
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen } from '../../utils/__tests__/reactSsrTestShim';
 import { LKPDViewer } from '../LKPDViewer';
 import { buildSmartLKPD } from '../../utils/perangkatAjarEngine';
 import type { CustomTPItem, SchoolProfile } from '../../utils/schoolProfileStorage';
