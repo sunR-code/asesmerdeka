@@ -1306,4 +1306,49 @@ describe('Task 7 — Licensing, Subscription & Entitlement Integrity (25 Scenari
     expect(restoredData.daftarSiswa[0].nama).toBe('Siswa Awal');
     expect(getUserQuota().tier).toBe('free');
   });
+
+  it('Scenario 29: LicenseModal exposes optional Cloud Sync PIN input cleanly and auto-opens it on HTTP 403 for Guru Mandiri', () => {
+    const code = makeSerial('GM26', 'PIN40329');
+    localStorage.setItem('asesmerdeka_device_id', 'DEV-PIN-403-29');
+    const act = activateLicense(code);
+    expect(act.success).toBe(true);
+
+    // Without 403 error and without saved PIN -> subtle toggle button shown (form stays uncluttered)
+    localStorage.removeItem('asesmerdeka_cloud_teacher_pin_v1');
+    localStorage.removeItem('asesmerdeka_cloud_last_sync_error_v1');
+    localStorage.removeItem('asesmerdeka_cloud_last_sync_error_detail_v1');
+    const normalHtml = renderToStaticMarkup(
+      React.createElement(LicenseModal, {
+        isOpen: true,
+        onClose: () => {},
+        quota: act.quota,
+        onUpdateQuota: () => {},
+      })
+    );
+    expect(normalHtml).toContain('data-testid="cloud-sync-show-optional-pin-btn"');
+    expect(normalHtml).not.toContain('data-testid="cloud-sync-teacher-pin-input"');
+
+    // With HTTP 403 sync error detail -> PIN input automatically exposed for immediate recovery
+    localStorage.setItem('asesmerdeka_cloud_last_sync_error_v1', 'true');
+    localStorage.setItem(
+      'asesmerdeka_cloud_last_sync_error_detail_v1',
+      JSON.stringify({
+        kind: 'other',
+        statusCode: 403,
+        message: 'Akses workspace ditolak karena identitas lisensi atau PIN Guru tidak cocok.',
+        occurredAt: new Date().toISOString(),
+        action: 'pull',
+      })
+    );
+    const err403Html = renderToStaticMarkup(
+      React.createElement(LicenseModal, {
+        isOpen: true,
+        onClose: () => {},
+        quota: act.quota,
+        onUpdateQuota: () => {},
+      })
+    );
+    expect(err403Html).toContain('data-testid="cloud-sync-teacher-pin-input"');
+    expect(err403Html).toContain('sebelumnya dikunci PIN');
+  });
 });

@@ -1100,7 +1100,12 @@ export function App() {
         isOpen={isLicenseModalOpen}
         onClose={() => setIsLicenseModalOpen(false)}
         quota={quota}
-        onUpdateQuota={(newQ) => setQuota(newQ)}
+        onUpdateQuota={(newQ) => {
+          setQuota(newQ);
+          if (isLicensed(newQ.tier)) {
+            setErrorMessage(null);
+          }
+        }}
         onRestoredFromCloud={handleReloadFromCloudRestore}
       />
 

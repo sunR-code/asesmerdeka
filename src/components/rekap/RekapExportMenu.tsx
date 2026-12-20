@@ -171,6 +171,9 @@ export const RekapExportMenu: React.FC<RekapExportMenuProps> = ({
         expectedContextScopeKey: snapshot.academicContext.scopeKey,
       });
       if (!result.ok) {
+        if (result.code === 'EXPORT_UNAUTHORIZED') {
+          setIsOpen(false);
+        }
         setErrorMessage(result.message);
         return;
       }
@@ -194,6 +197,9 @@ export const RekapExportMenu: React.FC<RekapExportMenuProps> = ({
         expectedContextScopeKey: snapshot.academicContext.scopeKey,
       });
       if (!result.ok) {
+        if (result.code === 'EXPORT_UNAUTHORIZED') {
+          setIsOpen(false);
+        }
         setErrorMessage(result.message);
         return;
       }
@@ -217,6 +223,9 @@ export const RekapExportMenu: React.FC<RekapExportMenuProps> = ({
         expectedContextScopeKey: snapshot.academicContext.scopeKey,
       });
       if (!result.ok) {
+        if (result.code === 'EXPORT_UNAUTHORIZED') {
+          setIsOpen(false);
+        }
         setErrorMessage(result.message);
         return;
       }
