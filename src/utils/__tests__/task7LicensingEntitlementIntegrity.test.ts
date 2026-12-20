@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 
 class LocalStorageMock {
   private store = new Map<string, string>();
@@ -43,6 +45,7 @@ import {
   canTransitionLicenseState,
   checkAndClaimLicenseSeat,
   computeSerialLicenseCode,
+  deactivateLicenseOnThisDevice,
   deductQuota,
   evaluateLicenseLifecycleState,
   getFeatureEntitlements,
@@ -66,8 +69,23 @@ import {
   verifyGatewayReceiptCode,
 } from '../paymentGateway';
 import { executeMeteredAICall } from '../../services/geminiClient';
-import { saveSchoolProfile, saveCustomTPList, type CustomTPItem, type SchoolProfile } from '../schoolProfileStorage';
+import {
+  exportBackupDataJson,
+  getSchoolProfile,
+  importBackupDataJson,
+  saveSchoolProfile,
+  saveCustomTPList,
+  type CustomTPItem,
+  type SchoolProfile,
+} from '../schoolProfileStorage';
 import { applyNewStudentRoster, createEmptyKelasHarianData, getKelasHarianData, saveKelasHarianData } from '../kelasHarianStorage';
+import { prepareGradeRecapExportSnapshot } from '../gradeRecapExportSnapshot';
+import { downloadRekapNilaiExcel } from '../gradeRecapExcelExport';
+import {
+  downloadRekapNilaiClassPdf,
+  downloadRekapNilaiDetailedPdf,
+} from '../gradeRecapPdfExport';
+import { LicenseModal } from '../../components/LicenseModal';
 import type { SiswaItem } from '../../types/kelasHarian';
 
 // @ts-expect-error serverless JS handler tested directly
@@ -1072,5 +1090,220 @@ describe('Task 7 — Licensing, Subscription & Entitlement Integrity (25 Scenari
     expect(pullRenewed.statusCode).toBe(200);
     expect(pullRenewed.body.ok).toBe(true);
     expect(JSON.parse(pullRenewed.body.entries.asesmerdeka_grades_v1)[0].score).toBe(95);
+  });
+
+  it('Scenario 26: deactivateLicenseOnThisDevice() resets to Preview non-destructively, blocks all Rekap exports, and re-activation reuses the same seat', async () => {
+    const code = makeSerial('GM26', 'LOGOUT26');
+    localStorage.setItem('asesmerdeka_device_id', 'DEV-LOGOUT-26');
+    const act1 = activateLicense(code);
+    expect(act1.success).toBe(true);
+    expect(act1.usedSeats).toBe(1);
+    expect(act1.maxSeats).toBe(2);
+
+    const profile: SchoolProfile = {
+      schoolId: 'sch_logout_26',
+      namaSekolah: 'SDN Uji Logout 26',
+      alamatSekolah: 'Jl. Merdeka 26',
+      jenjang: 'SD/MI',
+      kelasUtama: '4',
+      rombelAktif: 'IV A',
+      daftarRombel: ['IV A'],
+      mataPelajaranUtama: 'Matematika',
+      namaGuru: 'Guru Uji 26',
+      nipGuru: '',
+      namaKepalaSekolah: '',
+      nipKepalaSekolah: '',
+      kotaSekolah: 'Bandung',
+      semester: '1 (Ganjil)',
+      tahunAjaran: '2026/2027',
+      tampilkanTandaTangan: true,
+      pakaiFormatKopSekolah: true,
+    };
+    saveSchoolProfile(profile);
+    const tps: CustomTPItem[] = [
+      {
+        id: 'tp_logout_26_1',
+        kode: '4.1',
+        bab: 'Bab 1',
+        materiPokok: 'Bilangan Cacah',
+        tujuanPembelajaran: 'Memahami bilangan cacah sampai 10.000.',
+        alokasiJP: 10,
+      } as CustomTPItem,
+    ];
+    saveCustomTPList(profile.mataPelajaranUtama, profile.kelasUtama, profile.semester, tps, profile);
+    const student: SiswaItem = {
+      id: 's_logout_1',
+      noUrut: 1,
+      nis: '10026',
+      nama: 'Siswa Tetap Utuh',
+      jenisKelamin: 'L',
+      statusAktif: 'aktif',
+    };
+    const empty = createEmptyKelasHarianData(profile, tps);
+    const withStudent = applyNewStudentRoster(empty, [student], tps, false, {
+      source: 'user_manual',
+      initializeEmptyScores: true,
+    });
+    withStudent.daftarNilai[0].nilaiFormatif = { '4.1': 88 };
+    saveKelasHarianData(profile, withStudent);
+
+    const revokeSpy = vi.fn();
+    window.addEventListener('asesmerdeka:license-revoked', revokeSpy);
+    try {
+      const preview = deactivateLicenseOnThisDevice();
+      expect(preview.tier).toBe('free');
+      expect(preview.remainingCredits).toBe(0);
+      expect(preview.maxCredits).toBe(0);
+      expect(preview.deviceId).toBe('DEV-LOGOUT-26');
+      expect(getUserQuota().tier).toBe('free');
+      expect(isLicensed(getUserQuota().tier)).toBe(false);
+      expect(getLastLicenseStatusMetadata()).toBeNull();
+      expect(revokeSpy).not.toHaveBeenCalled();
+
+      // 100% data akademik tetap utuh
+      expect(getSchoolProfile().namaSekolah).toBe('SDN Uji Logout 26');
+      const afterLogoutData = getKelasHarianData(profile, tps);
+      expect(afterLogoutData.daftarSiswa).toHaveLength(1);
+      expect(afterLogoutData.daftarSiswa[0].nama).toBe('Siswa Tetap Utuh');
+      expect(afterLogoutData.daftarNilai[0].nilaiFormatif['4.1']).toBe(88);
+
+      // Semua jalur ekspor Rekap Nilai WAJIB menolak EXPORT_UNAUTHORIZED
+      const snapRes = prepareGradeRecapExportSnapshot({ profile, requireActiveLicense: true });
+      expect(snapRes.ok).toBe(false);
+      if (!snapRes.ok) expect(snapRes.code).toBe('EXPORT_UNAUTHORIZED');
+
+      const excelRes = await downloadRekapNilaiExcel({ profile });
+      expect(excelRes.ok).toBe(false);
+      if (!excelRes.ok) expect(excelRes.code).toBe('EXPORT_UNAUTHORIZED');
+
+      const pdfClassRes = downloadRekapNilaiClassPdf({ profile });
+      expect(pdfClassRes.ok).toBe(false);
+      if (!pdfClassRes.ok) expect(pdfClassRes.code).toBe('EXPORT_UNAUTHORIZED');
+
+      const pdfDetailRes = downloadRekapNilaiDetailedPdf({ profile });
+      expect(pdfDetailRes.ok).toBe(false);
+      if (!pdfDetailRes.ok) expect(pdfDetailRes.code).toBe('EXPORT_UNAUTHORIZED');
+
+      // Aktivasi ulang dengan kode sama di deviceId sama menggunakan slot kursi yang sama (1/2)
+      const act2 = activateLicense(code);
+      expect(act2.success).toBe(true);
+      expect(act2.usedSeats).toBe(1);
+      expect(act2.maxSeats).toBe(2);
+      expect(getLicenseSeatStatus(code).usedSeats).toBe(1);
+    } finally {
+      window.removeEventListener('asesmerdeka:license-revoked', revokeSpy);
+    }
+  });
+
+  it('Scenario 27: LicenseModal renders logout button only when licensed', () => {
+    const code = makeSerial('GM26', 'MODAL27');
+    localStorage.setItem('asesmerdeka_device_id', 'DEV-MODAL-27');
+    const act = activateLicense(code);
+    expect(act.success).toBe(true);
+
+    const licensedHtml = renderToStaticMarkup(
+      React.createElement(LicenseModal, {
+        isOpen: true,
+        onClose: () => {},
+        quota: act.quota,
+        onUpdateQuota: () => {},
+      })
+    );
+    expect(licensedHtml).toContain('data-testid="license-logout-device-btn"');
+    expect(licensedHtml).toContain('Keluar Lisensi di Perangkat Ini');
+
+    const previewQuota = deactivateLicenseOnThisDevice();
+    const previewHtml = renderToStaticMarkup(
+      React.createElement(LicenseModal, {
+        isOpen: true,
+        onClose: () => {},
+        quota: previewQuota,
+        onUpdateQuota: () => {},
+      })
+    );
+    expect(previewHtml).not.toContain('data-testid="license-logout-device-btn"');
+  });
+
+  it('Scenario 28: Backup JSON export and restore recovers previous roster without tampering license quota', () => {
+    const profile: SchoolProfile = {
+      schoolId: 'sch_backup_28',
+      namaSekolah: 'SDN Uji Backup 28',
+      alamatSekolah: 'Jl. Cadangan 28',
+      jenjang: 'SD/MI',
+      kelasUtama: '4',
+      rombelAktif: 'IV A',
+      daftarRombel: ['IV A'],
+      mataPelajaranUtama: 'IPAS',
+      namaGuru: 'Guru Backup 28',
+      nipGuru: '',
+      namaKepalaSekolah: '',
+      nipKepalaSekolah: '',
+      kotaSekolah: 'Surabaya',
+      semester: '1 (Ganjil)',
+      tahunAjaran: '2026/2027',
+      tampilkanTandaTangan: true,
+      pakaiFormatKopSekolah: true,
+    };
+    saveSchoolProfile(profile);
+    const tps: CustomTPItem[] = [
+      {
+        id: 'tp_backup_28_1',
+        kode: '4.1',
+        bab: 'Bab 1',
+        materiPokok: 'Tumbuhan',
+        tujuanPembelajaran: 'Mengidentifikasi bagian tumbuhan.',
+        alokasiJP: 8,
+      } as CustomTPItem,
+    ];
+    saveCustomTPList(profile.mataPelajaranUtama, profile.kelasUtama, profile.semester, tps, profile);
+    const s1: SiswaItem = {
+      id: 's_bk_1',
+      noUrut: 1,
+      nis: '2001',
+      nama: 'Siswa Awal',
+      jenisKelamin: 'L',
+      statusAktif: 'aktif',
+    };
+    const baseData = applyNewStudentRoster(createEmptyKelasHarianData(profile, tps), [s1], tps, false, {
+      source: 'user_manual',
+      initializeEmptyScores: true,
+    });
+    saveKelasHarianData(profile, baseData);
+
+    const backupRaw = exportBackupDataJson();
+    expect(backupRaw).toContain('AsesMerdeka Studio');
+
+    // Mutate roster by adding a temp student
+    const s2: SiswaItem = {
+      id: 's_bk_2',
+      noUrut: 2,
+      nis: '2002',
+      nama: 'Siswa Temp Restore',
+      jenisKelamin: 'P',
+      statusAktif: 'aktif',
+    };
+    const mutated = applyNewStudentRoster(baseData, [s1, s2], tps, false, {
+      source: 'user_manual',
+      initializeEmptyScores: true,
+    });
+    saveKelasHarianData(profile, mutated);
+    expect(getKelasHarianData(profile, tps).daftarSiswa).toHaveLength(2);
+
+    // Ensure unlicensed quota stays 'free' even if a backup tries to inject license keys
+    const parsedBackup = JSON.parse(backupRaw) as { entries: Record<string, unknown> };
+    parsedBackup.entries['asesmerdeka_user_quota'] = {
+      tier: 'pro',
+      remainingCredits: 999999,
+      maxCredits: 999999,
+      deviceId: 'FAKE-DEV',
+    };
+    const restoreRes = importBackupDataJson(JSON.stringify(parsedBackup));
+    expect(restoreRes.success).toBe(true);
+    expect(restoreRes.restoredCount).toBeGreaterThan(0);
+
+    const restoredData = getKelasHarianData(profile, tps);
+    expect(restoredData.daftarSiswa).toHaveLength(1);
+    expect(restoredData.daftarSiswa[0].nama).toBe('Siswa Awal');
+    expect(getUserQuota().tier).toBe('free');
   });
 });

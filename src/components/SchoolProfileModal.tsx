@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
+import { saveAs } from 'file-saver';
 import { School, User, Check, X, Building2, FileSignature, Download, Upload } from 'lucide-react';
 import type { SchoolProfile } from '../utils/schoolProfileStorage';
 import {
@@ -58,15 +59,8 @@ export const SchoolProfileModal: React.FC<SchoolProfileModalProps> = ({
     try {
       const jsonStr = exportBackupDataJson();
       const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
       const cleanSchool = (form.namaSekolah || 'Sekolah').replace(/[^a-zA-Z0-9]/g, '_');
-      a.href = url;
-      a.download = `Backup_AsesMerdeka_${cleanSchool}.json`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      saveAs(blob, `Backup_AsesMerdeka_${cleanSchool}.json`);
       setBackupMessage({
         text: 'Berkas cadangan (.json) berhasil diunduh! Simpan berkas ini untuk memindahkan data ke laptop lain.',
         isError: false,
@@ -103,6 +97,14 @@ export const SchoolProfileModal: React.FC<SchoolProfileModalProps> = ({
         const refreshed = getSchoolProfile();
         setForm(refreshed);
         onUpdateProfile(refreshed);
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+          window.dispatchEvent(new Event('asesmerdeka:kelas-harian-updated'));
+          window.dispatchEvent(
+            new CustomEvent('asesmerdeka:workspace-draft-saved', {
+              detail: { source: 'backup_restore' },
+            })
+          );
+        }
       }
     };
     reader.readAsText(file);
