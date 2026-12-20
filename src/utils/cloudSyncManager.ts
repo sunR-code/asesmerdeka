@@ -48,6 +48,7 @@ const STORAGE_KEY_LAST_SYNC_ERROR = 'asesmerdeka_cloud_last_sync_error_v1';
 const STORAGE_KEY_LAST_SYNC_ERROR_DETAIL = 'asesmerdeka_cloud_last_sync_error_detail_v1';
 const STORAGE_KEY_INFLIGHT_SYNC = 'asesmerdeka_cloud_inflight_sync_v1';
 const STORAGE_KEY_PENDING_PIN_RECOVERY = 'asesmerdeka_cloud_pending_pin_recovery_v1';
+const STORAGE_KEY_UNCERTAIN_PUSH_MAP = 'asesmerdeka_cloud_uncertain_push_map_v1';
 
 const DEFAULT_CLOUD_SYNC_TIMEOUT_MS = 25_000;
 const DEFAULT_MAX_CHUNK_BYTES = 280_000;
@@ -467,6 +468,17 @@ interface InflightSyncState {
   startedAt: string;
 }
 
+interface PendingUncertainPushState {
+  scope: string;
+  deviceId: string;
+  requestId: string;
+  baseRevision: number | null;
+  workspaceDigest: string;
+  entryDigests: Record<string, string>;
+  entryCount: number;
+  recordedAt: string;
+}
+
 interface AutoSyncSuppressionRecord {
   kind: CloudSyncErrorKind;
   failures: number;
@@ -569,28 +581,122 @@ function getWorkspaceBaseEntryHashes(
   }
 }
 
+function getPendingUncertainPush(scope: string): PendingUncertainPushState | null {
+  try {
+    const map = safeParseJson<Record<string, PendingUncertainPushState>>(
+      localStorage.getItem(STORAGE_KEY_UNCERTAIN_PUSH_MAP),
+      {}
+    );
+    const item = map[scope];
+    if (!item || typeof item !== 'object') return null;
+    if (
+      typeof item.requestId !== 'string' ||
+      !item.requestId ||
+      typeof item.workspaceDigest !== 'string' ||
+      !item.workspaceDigest
+    ) {
+      return null;
+    }
+    return item;
+  } catch {
+    return null;
+  }
+}
+
+function setPendingUncertainPush(
+  scope: string,
+  state: PendingUncertainPushState | null
+): void {
+  const map = safeParseJson<Record<string, PendingUncertainPushState>>(
+    (() => {
+      try {
+        return localStorage.getItem(STORAGE_KEY_UNCERTAIN_PUSH_MAP);
+      } catch {
+        return null;
+      }
+    })(),
+    {}
+  );
+  if (state) {
+    map[scope] = state;
+  } else {
+    delete map[scope];
+  }
+  const singleScopeMap: Record<string, PendingUncertainPushState> = state
+    ? { [scope]: state }
+    : {};
+  const serializeSingle = () => JSON.stringify(singleScopeMap);
+  try {
+    if (!state && Object.keys(map).length === 0) {
+      localStorage.removeItem(STORAGE_KEY_UNCERTAIN_PUSH_MAP);
+    } else {
+      localStorage.setItem(STORAGE_KEY_UNCERTAIN_PUSH_MAP, JSON.stringify(map));
+    }
+  } catch {
+    try {
+      if (!state) {
+        localStorage.removeItem(STORAGE_KEY_UNCERTAIN_PUSH_MAP);
+      } else {
+        localStorage.setItem(STORAGE_KEY_UNCERTAIN_PUSH_MAP, serializeSingle());
+      }
+    } catch {
+      try {
+        localStorage.removeItem(STORAGE_KEY_BASE_SNAPSHOT_MAP);
+        if (!state) {
+          localStorage.removeItem(STORAGE_KEY_UNCERTAIN_PUSH_MAP);
+        } else {
+          localStorage.setItem(STORAGE_KEY_UNCERTAIN_PUSH_MAP, serializeSingle());
+        }
+      } catch {
+        // ignore storage cleanup failure
+      }
+    }
+  }
+}
+
 function setWorkspaceBaseEntryHashes(
   licenseCode: string,
   teacherPin: string,
   revision: number | null,
   digests: WorkspaceEntryDigests
 ): void {
+  const scope = buildWorkspaceScope(licenseCode, teacherPin);
+  const entry: StoredWorkspaceEntryHashes = {
+    revision,
+    workspaceDigest: digests.workspaceDigest,
+    entryDigests: digests.entryDigests,
+    entryCount: digests.entryCount,
+    updatedAt: new Date().toISOString(),
+  };
+  let map: Record<string, StoredWorkspaceEntryHashes> = {};
   try {
-    const scope = buildWorkspaceScope(licenseCode, teacherPin);
-    const map = safeParseJson<Record<string, StoredWorkspaceEntryHashes>>(
+    map = safeParseJson<Record<string, StoredWorkspaceEntryHashes>>(
       localStorage.getItem(STORAGE_KEY_BASE_ENTRY_HASHES_MAP),
       {}
     );
-    map[scope] = {
-      revision,
-      workspaceDigest: digests.workspaceDigest,
-      entryDigests: digests.entryDigests,
-      entryCount: digests.entryCount,
-      updatedAt: new Date().toISOString(),
-    };
+  } catch {
+    map = {};
+  }
+  map[scope] = entry;
+  try {
     localStorage.setItem(STORAGE_KEY_BASE_ENTRY_HASHES_MAP, JSON.stringify(map));
   } catch {
-    // ignore quota error on hash map
+    try {
+      localStorage.setItem(
+        STORAGE_KEY_BASE_ENTRY_HASHES_MAP,
+        JSON.stringify({ [scope]: entry })
+      );
+    } catch {
+      try {
+        localStorage.removeItem(STORAGE_KEY_BASE_SNAPSHOT_MAP);
+        localStorage.setItem(
+          STORAGE_KEY_BASE_ENTRY_HASHES_MAP,
+          JSON.stringify({ [scope]: entry })
+        );
+      } catch {
+        // ignore quota error on hash map
+      }
+    }
   }
 }
 
@@ -622,20 +728,36 @@ function setWorkspaceBaseRevision(
   teacherPin: string,
   revision: number | null
 ): void {
+  const scope = buildWorkspaceScope(licenseCode, teacherPin);
+  let revMap: Record<string, number> = {};
   try {
-    const scope = buildWorkspaceScope(licenseCode, teacherPin);
-    const revMap = safeParseJson<Record<string, number>>(
+    revMap = safeParseJson<Record<string, number>>(
       localStorage.getItem(STORAGE_KEY_BASE_REVISION_MAP),
       {}
     );
-    if (typeof revision === 'number' && Number.isFinite(revision)) {
-      revMap[scope] = revision;
-    } else {
-      delete revMap[scope];
-    }
+  } catch {
+    revMap = {};
+  }
+  const hasValidRev = typeof revision === 'number' && Number.isFinite(revision);
+  if (hasValidRev) {
+    revMap[scope] = revision;
+  } else {
+    delete revMap[scope];
+  }
+  const singleScopeMap: Record<string, number> = hasValidRev ? { [scope]: revision } : {};
+  try {
     localStorage.setItem(STORAGE_KEY_BASE_REVISION_MAP, JSON.stringify(revMap));
   } catch {
-    // ignore
+    try {
+      localStorage.setItem(STORAGE_KEY_BASE_REVISION_MAP, JSON.stringify(singleScopeMap));
+    } catch {
+      try {
+        localStorage.removeItem(STORAGE_KEY_BASE_SNAPSHOT_MAP);
+        localStorage.setItem(STORAGE_KEY_BASE_REVISION_MAP, JSON.stringify(singleScopeMap));
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 
@@ -3328,6 +3450,13 @@ function recordRequestStat(stats: RequestStatsTracker, reqBytes: number): void {
   }
 }
 
+function isAbortError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === 'AbortError' || /abort|timeout/i.test(err.message))
+  );
+}
+
 async function postCloudSyncJson(
   payload: Record<string, unknown>,
   timeoutMs: number,
@@ -3346,9 +3475,13 @@ async function postCloudSyncJson(
 
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   let timerId: ReturnType<typeof setTimeout> | undefined;
+  let bodyTimerId: ReturnType<typeof setTimeout> | undefined;
+  let didTimeout = false;
+  let bodyTimedOut = false;
 
   const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
     timerId = setTimeout(() => {
+      didTimeout = true;
       try {
         controller?.abort();
       } catch {
@@ -3371,6 +3504,11 @@ async function postCloudSyncJson(
       timeoutPromise,
     ]);
 
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+      timerId = undefined;
+    }
+
     if (raceResult.timedOut) {
       return {
         ok: false,
@@ -3387,7 +3525,67 @@ async function postCloudSyncJson(
     }
 
     const res = raceResult.response;
-    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    const bodyTimeoutMs = Math.max(5_000, effectiveTimeout);
+    let data: Record<string, unknown> | null = null;
+    try {
+      const bodyTimeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
+        bodyTimerId = setTimeout(() => {
+          bodyTimedOut = true;
+          try {
+            controller?.abort();
+          } catch {
+            // ignore abort error
+          }
+          resolve({ timedOut: true });
+        }, bodyTimeoutMs);
+      });
+      const bodyResult = await Promise.race([
+        res.json().then((parsed) => ({ timedOut: false as const, parsed })),
+        bodyTimeoutPromise,
+      ]);
+      if (bodyResult.timedOut) {
+        return {
+          ok: false,
+          status: 408,
+          timedOut: true,
+          data: {
+            ok: false,
+            timedOut: true,
+            message:
+              'Batas waktu membaca respons sinkronisasi Cloud habis (HTTP 408). Perubahan lokal Anda tetap aman.',
+          },
+          requestBytes,
+        };
+      }
+      data =
+        bodyResult.parsed &&
+        typeof bodyResult.parsed === 'object' &&
+        !Array.isArray(bodyResult.parsed)
+          ? (bodyResult.parsed as Record<string, unknown>)
+          : null;
+    } catch (err: unknown) {
+      if (didTimeout || bodyTimedOut || controller?.signal?.aborted || isAbortError(err)) {
+        return {
+          ok: false,
+          status: 408,
+          timedOut: true,
+          data: {
+            ok: false,
+            timedOut: true,
+            message:
+              'Batas waktu membaca respons sinkronisasi Cloud habis (HTTP 408). Perubahan lokal Anda tetap aman.',
+          },
+          requestBytes,
+        };
+      }
+      data = null;
+    } finally {
+      if (bodyTimerId !== undefined) {
+        clearTimeout(bodyTimerId);
+        bodyTimerId = undefined;
+      }
+    }
+
     if (res.status === 408) {
       return {
         ok: false,
@@ -3410,10 +3608,7 @@ async function postCloudSyncJson(
       requestBytes,
     };
   } catch (err: unknown) {
-    const isAbort =
-      err instanceof Error &&
-      (err.name === 'AbortError' || /abort|timeout/i.test(err.message));
-    if (isAbort) {
+    if (isAbortError(err)) {
       return {
         ok: false,
         status: 408,
@@ -3437,6 +3632,9 @@ async function postCloudSyncJson(
   } finally {
     if (timerId !== undefined) {
       clearTimeout(timerId);
+    }
+    if (bodyTimerId !== undefined) {
+      clearTimeout(bodyTimerId);
     }
   }
 }
@@ -3864,6 +4062,8 @@ export interface PushWorkspaceToCloudOptions {
   timeoutMs?: number;
   maxChunkBytes?: number;
   forceChunked?: boolean;
+  /** Internal recursion guard for verified same-device self-commit recovery. */
+  _isSelfCommitRecoveryRetry?: boolean;
 }
 
 interface CoalescedAutoSyncEntry {
@@ -4023,7 +4223,6 @@ async function executePushWorkspaceToCloud(
     options?.baseRevisionOverride !== undefined
       ? options.baseRevisionOverride
       : getWorkspaceBaseRevision(licenseCode, teacherPin);
-  const requestId = options?.requestId || createSyncRequestId();
   const nextPinTrimmed = options?.newTeacherPin ? options.newTeacherPin.trim() : '';
   const timeoutMs = options?.timeoutMs ?? DEFAULT_CLOUD_SYNC_TIMEOUT_MS;
   const maxChunkBytes = options?.maxChunkBytes ?? DEFAULT_MAX_CHUNK_BYTES;
@@ -4031,6 +4230,67 @@ async function executePushWorkspaceToCloud(
   const currentDigests = computeWorkspaceEntryDigests(entries);
   const rawBytes = measureUtf8Bytes(entries);
   const storedHashes = getWorkspaceBaseEntryHashes(licenseCode, teacherPin);
+  const priorUncertainPush = getPendingUncertainPush(scope);
+  const shouldReusePriorRequestId =
+    !options?.requestId &&
+    priorUncertainPush !== null &&
+    priorUncertainPush.deviceId === quota.deviceId &&
+    priorUncertainPush.baseRevision === baseRevision &&
+    priorUncertainPush.workspaceDigest === currentDigests.workspaceDigest;
+  const requestId = shouldReusePriorRequestId
+    ? priorUncertainPush.requestId
+    : options?.requestId || createSyncRequestId();
+  const hasDistinctPriorUncertainAtSameBase =
+    priorUncertainPush !== null &&
+    priorUncertainPush.baseRevision === baseRevision &&
+    priorUncertainPush.workspaceDigest !== currentDigests.workspaceDigest;
+  const currentUncertainPushState: PendingUncertainPushState = {
+    scope,
+    deviceId: quota.deviceId,
+    requestId,
+    baseRevision,
+    workspaceDigest: currentDigests.workspaceDigest,
+    entryDigests: currentDigests.entryDigests,
+    entryCount: currentDigests.entryCount,
+    recordedAt: new Date().toISOString(),
+  };
+  const recordUncertainPushBeforeWrite = () => {
+    if (!hasDistinctPriorUncertainAtSameBase && options?.baseRevisionOverride === undefined) {
+      setPendingUncertainPush(scope, currentUncertainPushState);
+    }
+  };
+  const recordAmbiguousPushOutcomeIfSafe = () => {
+    if (!hasDistinctPriorUncertainAtSameBase && options?.baseRevisionOverride === undefined) {
+      setPendingUncertainPush(scope, currentUncertainPushState);
+    }
+  };
+  const clearUncertainPushIfDefinitiveRejection = () => {
+    if (!hasDistinctPriorUncertainAtSameBase && options?.baseRevisionOverride === undefined) {
+      setPendingUncertainPush(scope, null);
+    }
+  };
+  const classifyWriteOutcome = (res: PostCloudSyncResponse) => {
+    const isDefinitiveRejection =
+      res.status === 400 ||
+      res.status === 401 ||
+      res.status === 403 ||
+      res.status === 413 ||
+      res.status === 429;
+    const isAmbiguous =
+      Boolean(res.timedOut) ||
+      Boolean(res.networkError) ||
+      res.status === 0 ||
+      res.status === 500 ||
+      res.status === 502 ||
+      res.status === 503 ||
+      res.status === 504 ||
+      (res.ok && !res.data?.ok);
+    if (isAmbiguous) {
+      recordAmbiguousPushOutcomeIfSafe();
+    } else if (isDefinitiveRejection) {
+      clearUncertainPushIfDefinitiveRejection();
+    }
+  };
 
   if (options?.isAutoSync) {
     const sup = autoSyncSuppressionMap.get(scope);
@@ -4203,6 +4463,61 @@ async function executePushWorkspaceToCloud(
       };
     };
 
+    const tryRecoverVerifiedSelfCommitFromConflict = async (
+      conflictData: Record<string, unknown>
+    ): Promise<CloudSyncPushResult | null> => {
+      if (
+        options?._isSelfCommitRecoveryRetry === true ||
+        !priorUncertainPush ||
+        options?.baseRevisionOverride !== undefined
+      ) {
+        return null;
+      }
+
+      const expectedCommittedRev = (priorUncertainPush.baseRevision ?? 0) + 1;
+      const serverRevision = Number(conflictData.serverRevision);
+      const serverLastDeviceId = String(conflictData.lastDeviceId || '');
+
+      let serverChecksum = '';
+      if (typeof conflictData.workspaceChecksum === 'string' && conflictData.workspaceChecksum) {
+        serverChecksum = conflictData.workspaceChecksum;
+      } else if (isPlainObject(conflictData.serverEntries)) {
+        try {
+          serverChecksum = computeCanonicalDigestHex(
+            decodeEntriesFromCloudSync(conflictData.serverEntries)
+          );
+        } catch {
+          serverChecksum = '';
+        }
+      }
+
+      const verifiedSelfCommit =
+        priorUncertainPush.deviceId === quota.deviceId &&
+        serverLastDeviceId === quota.deviceId &&
+        serverRevision === expectedCommittedRev &&
+        serverChecksum !== '' &&
+        serverChecksum === priorUncertainPush.workspaceDigest;
+
+      if (!verifiedSelfCommit) {
+        setPendingUncertainPush(scope, null);
+        return null;
+      }
+
+      setWorkspaceBaseRevision(licenseCode, teacherPin, expectedCommittedRev);
+      setWorkspaceBaseEntryHashes(licenseCode, teacherPin, expectedCommittedRev, {
+        workspaceDigest: priorUncertainPush.workspaceDigest,
+        entryDigests: priorUncertainPush.entryDigests,
+        entryCount: priorUncertainPush.entryCount,
+      });
+      setPendingUncertainPush(scope, null);
+
+      return await executePushWorkspaceToCloud(explicitLicenseCode, explicitTeacherPin, {
+        ...options,
+        requestId: undefined,
+        _isSelfCommitRecoveryRetry: true,
+      });
+    };
+
     const finalizePushSuccess = (
       data: Record<string, unknown>,
       statusCode: number,
@@ -4221,6 +4536,14 @@ async function executePushWorkspaceToCloud(
       autoSyncSuppressionMap.delete(scope);
       autoSyncSuppressionMap.delete(effectiveScope);
 
+      // Free potentially multi-MB pending conflict payloads BEFORE updating revision metadata
+      savePendingCloudConflict(null);
+      savePendingLegacyPinRecovery(null);
+      setPendingUncertainPush(scope, null);
+      if (effectiveScope !== scope) {
+        setPendingUncertainPush(effectiveScope, null);
+      }
+
       setCloudConfiguredFlag(cloudConfigured);
       setWorkspaceBaseRevision(licenseCode, effectivePinScope, nextRev);
       setWorkspaceBaseEntryHashes(licenseCode, effectivePinScope, nextRev, currentDigests);
@@ -4228,8 +4551,6 @@ async function executePushWorkspaceToCloud(
       if (nextPinTrimmed) {
         saveTeacherSyncPin(nextPinTrimmed);
       }
-      savePendingCloudConflict(null);
-      savePendingLegacyPinRecovery(null);
 
       if (cloudConfigured && typeof data.updatedAt === 'string') {
         setLastCloudSyncAt(data.updatedAt);
@@ -4322,6 +4643,7 @@ async function executePushWorkspaceToCloud(
         }
       }
 
+      recordUncertainPushBeforeWrite();
       const commitRes = await postCloudSyncJson(
         {
           action: 'commit_chunks',
@@ -4346,6 +4668,8 @@ async function executePushWorkspaceToCloud(
         return { retryFullMode: true };
       }
       if (commitRes.status === 409 && commitRes.data?.conflict) {
+        const recovered = await tryRecoverVerifiedSelfCommitFromConflict(commitRes.data);
+        if (recovered) return recovered;
         return await handleConflictFromServer(commitRes.data, commitRes.status);
       }
       if (commitRes.ok && commitRes.data?.ok) {
@@ -4358,6 +4682,7 @@ async function executePushWorkspaceToCloud(
         );
       }
 
+      classifyWriteOutcome(commitRes);
       return {
         ...buildPartialSyncFailure({
           action: 'push',
@@ -4384,8 +4709,14 @@ async function executePushWorkspaceToCloud(
       };
     };
 
-    const encodedFull = encodeEntriesForCloudSync(entries);
-    const encodedFullWireBytes = measureUtf8Bytes(encodedFull);
+    let cachedEncodedFull: { encoded: Record<string, unknown>; wireBytes: number } | null = null;
+    const getEncodedFull = () => {
+      if (!cachedEncodedFull) {
+        const encoded = encodeEntriesForCloudSync(entries);
+        cachedEncodedFull = { encoded, wireBytes: measureUtf8Bytes(encoded) };
+      }
+      return cachedEncodedFull;
+    };
 
     // 1. Delta Sync Path when prior revision + entry digests match cleanly
     const canAttemptDelta =
@@ -4410,6 +4741,7 @@ async function executePushWorkspaceToCloud(
         });
 
         if (deltaPayloadBytes <= maxChunkBytes) {
+          recordUncertainPushBeforeWrite();
           const deltaRes = await postCloudSyncJson(
             {
               action: 'push_delta',
@@ -4429,6 +4761,8 @@ async function executePushWorkspaceToCloud(
           );
 
           if (deltaRes.status === 409 && deltaRes.data?.conflict) {
+            const recovered = await tryRecoverVerifiedSelfCommitFromConflict(deltaRes.data);
+            if (recovered) return recovered;
             return await handleConflictFromServer(deltaRes.data, deltaRes.status);
           }
 
@@ -4441,6 +4775,7 @@ async function executePushWorkspaceToCloud(
             (deltaRes.status === 413 && Boolean(deltaRes.data?.supportsChunkedUpload));
 
           if (!shouldFallbackFull) {
+            classifyWriteOutcome(deltaRes);
             return {
               ...buildCloudSyncFailureFields(
                 'push',
@@ -4466,7 +4801,7 @@ async function executePushWorkspaceToCloud(
               durationMs: Date.now() - startedAt,
             };
           }
-        } else if (deltaPayloadBytes < encodedFullWireBytes * 0.8) {
+        } else if (deltaPayloadBytes < getEncodedFull().wireBytes * 0.8) {
           const chunkedDeltaOut = await runChunkedUpload(
             encodedDeltaUpserts,
             'delta',
@@ -4481,7 +4816,8 @@ async function executePushWorkspaceToCloud(
     }
 
     // 2. Inline Full Push when wire payload fits safely within single-request chunk threshold
-    if (!options?.forceChunked && encodedFullWireBytes <= maxChunkBytes) {
+    if (!options?.forceChunked && getEncodedFull().wireBytes <= maxChunkBytes) {
+      recordUncertainPushBeforeWrite();
       const inlineRes = await postCloudSyncJson(
         {
           action: 'push',
@@ -4490,7 +4826,7 @@ async function executePushWorkspaceToCloud(
           deviceId: quota.deviceId,
           baseRevision,
           requestId,
-          entries: encodedFull,
+          entries: getEncodedFull().encoded,
           ...recoveryExtras,
         },
         timeoutMs,
@@ -4498,6 +4834,8 @@ async function executePushWorkspaceToCloud(
       );
 
       if (inlineRes.status === 409 && inlineRes.data?.conflict) {
+        const recovered = await tryRecoverVerifiedSelfCommitFromConflict(inlineRes.data);
+        if (recovered) return recovered;
         return await handleConflictFromServer(inlineRes.data, inlineRes.status);
       }
 
@@ -4511,6 +4849,7 @@ async function executePushWorkspaceToCloud(
       }
 
       if (!(inlineRes.status === 413 && inlineRes.data?.supportsChunkedUpload)) {
+        classifyWriteOutcome(inlineRes);
         return {
           ...buildCloudSyncFailureFields(
             'push',
@@ -4540,7 +4879,7 @@ async function executePushWorkspaceToCloud(
 
     // 3. Multi-Part Staged Chunked Upload for large workspaces / fallback on 413
     const chunkedOut = await runChunkedUpload(
-      encodedFull,
+      getEncodedFull().encoded,
       'full',
       [],
       currentDigests.entryCount
@@ -4802,8 +5141,15 @@ export async function pullWorkspaceFromCloud(
     const rawBytes = measureUtf8Bytes(pulledEntries);
 
     if (importRes.success) {
+      const effectiveScope = buildWorkspaceScope(licenseCode, effectivePinScope);
       autoSyncSuppressionMap.delete(scope);
-      autoSyncSuppressionMap.delete(buildWorkspaceScope(licenseCode, effectivePinScope));
+      autoSyncSuppressionMap.delete(effectiveScope);
+      // Free potentially multi-MB pending conflict payloads BEFORE updating revision metadata
+      savePendingCloudConflict(null);
+      setPendingUncertainPush(scope, null);
+      if (effectiveScope !== scope) {
+        setPendingUncertainPush(effectiveScope, null);
+      }
       setConfirmedClassSetup(true);
       setWorkspaceBaseRevision(licenseCode, effectivePinScope, serverRev);
       setWorkspaceBaseEntryHashes(licenseCode, effectivePinScope, serverRev, pulledDigests);
@@ -4811,7 +5157,6 @@ export async function pullWorkspaceFromCloud(
       if (nextPinTrimmed) {
         saveTeacherSyncPin(nextPinTrimmed);
       }
-      savePendingCloudConflict(null);
 
       if (cloudConfigured && typeof data.updatedAt === 'string') {
         setLastCloudSyncAt(data.updatedAt);
@@ -5064,6 +5409,9 @@ export async function resolveCloudConflict(
       };
     }
 
+    const resolvedScope = buildWorkspaceScope(pending.licenseCode, pending.teacherPin);
+    savePendingCloudConflict(null);
+    setPendingUncertainPush(resolvedScope, null);
     setConfirmedClassSetup(true);
     setWorkspaceBaseRevision(pending.licenseCode, pending.teacherPin, pending.serverRevision);
     setWorkspaceBaseEntryHashes(
@@ -5073,7 +5421,7 @@ export async function resolveCloudConflict(
       computeWorkspaceEntryDigests(pending.serverEntries)
     );
     setWorkspaceBaseSnapshot(pending.licenseCode, pending.teacherPin, pending.serverEntries);
-    autoSyncSuppressionMap.delete(buildWorkspaceScope(pending.licenseCode, pending.teacherPin));
+    autoSyncSuppressionMap.delete(resolvedScope);
     setInflightSyncState(null);
     setCloudConfiguredFlag(pending.cloudConfigured);
     if (pending.cloudConfigured && pending.serverUpdatedAt) {
@@ -5081,7 +5429,6 @@ export async function resolveCloudConflict(
     } else if (!pending.cloudConfigured) {
       setLastCloudSyncAt(null);
     }
-    savePendingCloudConflict(null);
     emitCloudSyncStatus(pending.cloudConfigured ? 'synced' : 'unconfigured', {
       revision: pending.serverRevision,
     });
