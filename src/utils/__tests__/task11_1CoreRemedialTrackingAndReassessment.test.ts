@@ -50,8 +50,10 @@ import {
   type SchoolProfile,
 } from '../schoolProfileStorage';
 import {
+  applyNewStudentRoster,
   generateAutoDeskripsiRapor,
   getKelasHarianData,
+  loadDemoKelasHarianData,
   saveKelasHarianData,
 } from '../kelasHarianStorage';
 import { analyzeStudentTPMastery, createBuktiAsesmenEntry } from '../learningMasteryEngine';
@@ -1120,5 +1122,137 @@ describe('Task 11.1 — Core Remedial Tracking & Non-Destructive Reassessment', 
     expect(modalHtml).toContain('Bukti Awal');
     expect(modalHtml).toContain('Reassessment');
     expect(modalHtml).toContain('Terhubung ke bukti awal (ev_sync_base)');
+  });
+
+  it('QA Note #2A: preserves blank scores for manually added student inside simulation_demo class on reload', () => {
+    const profile = makeSyntheticProfile({ kktpMinTuntas: 72 });
+    const tps = makeSyntheticTPs();
+    const tp = tps[0];
+    saveSchoolProfile(profile);
+    localStorage.setItem('asesmerdeka_onboarding_confirmed_v1', 'true');
+    saveCustomTPList(profile.mataPelajaranUtama, profile.kelasUtama, profile.semester, tps, profile);
+
+    const demo = loadDemoKelasHarianData(profile, tps);
+    expect(demo.dataSource).toBe('simulation_demo');
+    const addedStudent: SiswaItem = {
+      id: `siswa_${Date.now() + 1}`,
+      noUrut: demo.daftarSiswa.length + 1,
+      nis: '991102',
+      nama: 'Siswa Uji 11.1 B',
+      jenisKelamin: 'P',
+      statusAktif: 'aktif',
+    };
+    const updated = applyNewStudentRoster(
+      demo,
+      [...demo.daftarSiswa, addedStudent],
+      tps,
+      false,
+      { source: 'user_manual', initializeEmptyScores: true }
+    );
+    saveKelasHarianData(profile, updated);
+
+    const reloaded = getKelasHarianData(profile, tps);
+    const manualRow = reloaded.daftarNilai.find((r) => r.siswaId === addedStudent.id);
+    const dummyRow = reloaded.daftarNilai.find((r) => r.siswaId === 'siswa_1');
+
+    expect(manualRow).toBeDefined();
+    expect(manualRow?.nilaiFormatif[tp.id]).toBeUndefined();
+    expect(manualRow?.nilaiSTS).toBeNull();
+    expect(manualRow?.nilaiSAS).toBeNull();
+    expect(manualRow?.nilaiAkhir).toBeNull();
+    expect(manualRow?.statusNilai).toBe('belum_dinilai');
+    expect(dummyRow).toBeDefined();
+    expect(typeof dummyRow?.nilaiFormatif[tp.id]).toBe('number');
+  });
+
+  it('QA Note #2B: serializes and coalesces overlapping same-tab auto-sync pushes with zero HTTP 409', async () => {
+    const profile = makeSyntheticProfile({ kktpMinTuntas: 75 });
+    const tps = makeSyntheticTPs();
+    saveSchoolProfile(profile);
+    localStorage.setItem('asesmerdeka_onboarding_confirmed_v1', 'true');
+    saveCustomTPList(profile.mataPelajaranUtama, profile.kelasUtama, profile.semester, tps, profile);
+    const demo = loadDemoKelasHarianData(profile, tps);
+
+    localStorage.setItem('asesmerdeka_device_id', 'DEV-111-AUTO');
+    const lic = generateStagingLicenseCode('GM26', 'AUT111');
+    await invokeActivateApi({ licenseCode: lic, deviceId: 'DEV-111-AUTO' });
+    await licenseManager.verifyMayarLicenseOnline(lic);
+    expect(licenseManager.activateLicense(lic).success).toBe(true);
+
+    let serverRevision = 0;
+    let conflictCount = 0;
+    let pushCallCount = 0;
+    let maxConcurrent = 0;
+    let currentConcurrent = 0;
+    const origFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/cloud-sync')) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        if (body.action === 'push' || body.action === 'push_delta') {
+          pushCallCount += 1;
+          currentConcurrent += 1;
+          maxConcurrent = Math.max(maxConcurrent, currentConcurrent);
+          await new Promise((r) => setTimeout(r, 25));
+          try {
+            const clientBase = body.baseRevision ?? 0;
+            if (clientBase !== serverRevision) {
+              conflictCount += 1;
+              return new Response(
+                JSON.stringify({
+                  ok: false,
+                  conflict: true,
+                  serverRevision,
+                  serverEntries: {},
+                  message: 'OCC conflict',
+                }),
+                { status: 409, headers: { 'Content-Type': 'application/json' } }
+              );
+            }
+            serverRevision += 1;
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                cloudConfigured: true,
+                revision: serverRevision,
+                updatedAt: new Date().toISOString(),
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          } finally {
+            currentConcurrent -= 1;
+          }
+        }
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const p1 = pushWorkspaceToCloud(lic, '', { isAutoSync: true });
+      saveKelasHarianData(profile, {
+        ...demo,
+        daftarNilai: demo.daftarNilai.map((row, idx) =>
+          idx === 0 ? { ...row, nilaiSTS: 91 } : row
+        ),
+      });
+      const p2 = pushWorkspaceToCloud(lic, '', { isAutoSync: true });
+      saveKelasHarianData(profile, {
+        ...demo,
+        daftarNilai: demo.daftarNilai.map((row, idx) =>
+          idx === 0 ? { ...row, nilaiSTS: 95 } : row
+        ),
+      });
+      const p3 = pushWorkspaceToCloud(lic, '', { isAutoSync: true });
+
+      const results = await Promise.all([p1, p2, p3]);
+      expect(results.every((r) => r.ok && !r.conflict)).toBe(true);
+      expect(conflictCount).toBe(0);
+      expect(maxConcurrent).toBe(1);
+      expect(pushCallCount).toBe(2);
+      expect(serverRevision).toBe(2);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

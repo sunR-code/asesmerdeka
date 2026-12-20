@@ -3854,20 +3854,118 @@ async function fetchChunkedEntriesViaPullChunk(params: {
  * dengan Optimistic Concurrency Control (baseRevision + 409 Conflict detection),
  * delta sync, deduplikasi wire lossless, serta chunked staging upload.
  */
+export interface PushWorkspaceToCloudOptions {
+  requestId?: string;
+  baseRevisionOverride?: number | null;
+  entriesOverride?: Record<string, unknown>;
+  reverifyLegacyPin?: boolean;
+  newTeacherPin?: string;
+  isAutoSync?: boolean;
+  timeoutMs?: number;
+  maxChunkBytes?: number;
+  forceChunked?: boolean;
+}
+
+interface CoalescedAutoSyncEntry {
+  explicitLicenseCode?: string;
+  explicitTeacherPin?: string;
+  options?: PushWorkspaceToCloudOptions;
+  resolvers: Array<(res: CloudSyncPushResult) => void>;
+}
+
+const activeWorkspacePushByScope = new Map<string, Promise<CloudSyncPushResult>>();
+const queuedAutoSyncByScope = new Map<string, CoalescedAutoSyncEntry>();
+
 export async function pushWorkspaceToCloud(
   explicitLicenseCode?: string,
   explicitTeacherPin?: string,
-  options?: {
-    requestId?: string;
-    baseRevisionOverride?: number | null;
-    entriesOverride?: Record<string, unknown>;
-    reverifyLegacyPin?: boolean;
-    newTeacherPin?: string;
-    isAutoSync?: boolean;
-    timeoutMs?: number;
-    maxChunkBytes?: number;
-    forceChunked?: boolean;
+  options?: PushWorkspaceToCloudOptions
+): Promise<CloudSyncPushResult> {
+  if (
+    options?.baseRevisionOverride !== undefined ||
+    options?.entriesOverride !== undefined
+  ) {
+    return executePushWorkspaceToCloud(explicitLicenseCode, explicitTeacherPin, options);
   }
+
+  const quota = getUserQuota();
+  const licenseCode = normalizeLicenseCodeInput(explicitLicenseCode || quota.licenseKey || '');
+  const teacherPin = (
+    explicitTeacherPin !== undefined ? explicitTeacherPin : getSavedTeacherSyncPin()
+  ).trim();
+
+  if (!licenseCode) {
+    return executePushWorkspaceToCloud(explicitLicenseCode, explicitTeacherPin, options);
+  }
+
+  const scope = buildWorkspaceScope(licenseCode, teacherPin);
+
+  while (activeWorkspacePushByScope.has(scope)) {
+    if (options?.isAutoSync) {
+      return new Promise<CloudSyncPushResult>((resolve) => {
+        const existing = queuedAutoSyncByScope.get(scope);
+        if (existing) {
+          existing.explicitLicenseCode = explicitLicenseCode;
+          existing.explicitTeacherPin = explicitTeacherPin;
+          existing.options = options;
+          existing.resolvers.push(resolve);
+        } else {
+          queuedAutoSyncByScope.set(scope, {
+            explicitLicenseCode,
+            explicitTeacherPin,
+            options,
+            resolvers: [resolve],
+          });
+        }
+      });
+    }
+    try {
+      await activeWorkspacePushByScope.get(scope);
+    } catch {
+      // ignore previous push error before starting manual push
+    }
+  }
+
+  const runner = (async (): Promise<CloudSyncPushResult> => {
+    try {
+      return await executePushWorkspaceToCloud(
+        explicitLicenseCode,
+        explicitTeacherPin,
+        options
+      );
+    } finally {
+      while (queuedAutoSyncByScope.has(scope)) {
+        const next = queuedAutoSyncByScope.get(scope)!;
+        queuedAutoSyncByScope.delete(scope);
+        let followUpRes: CloudSyncPushResult;
+        try {
+          followUpRes = await executePushWorkspaceToCloud(
+            next.explicitLicenseCode,
+            next.explicitTeacherPin,
+            next.options
+          );
+        } catch {
+          followUpRes = {
+            ok: false,
+            message: 'Gagal menjalankan sinkronisasi otomatis lanjutan.',
+          };
+        }
+        for (const resolveQueued of next.resolvers) {
+          resolveQueued(followUpRes);
+        }
+      }
+      activeWorkspacePushByScope.delete(scope);
+    }
+  })();
+
+  activeWorkspacePushByScope.set(scope, runner);
+  return runner;
+}
+
+async function executePushWorkspaceToCloud(
+  explicitLicenseCode?: string,
+  explicitTeacherPin?: string,
+  options?: PushWorkspaceToCloudOptions
 ): Promise<CloudSyncPushResult> {
   const startedAt = Date.now();
   const quota = getUserQuota();

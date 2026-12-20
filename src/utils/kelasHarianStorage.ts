@@ -676,15 +676,23 @@ export function hasUntouchedDefaultRoster(daftarSiswa: SiswaItem[] | undefined):
   );
 }
 
+function isDefaultSimulatedStudentRow(student: {
+  id?: string;
+  siswaId?: string;
+  nama?: string;
+  nis?: string;
+}): boolean {
+  const id = student.siswaId || student.id || '';
+  const match = /^siswa_(\d+)$/.exec(id);
+  if (!match) return false;
+  const idx = Number(match[1]) - 1;
+  const ref = DEFAULT_SISWA_LIST[idx];
+  return Boolean(ref && ref.nama === student.nama && ref.nis === student.nis);
+}
+
 export function containsSimulatedDummyStudents(daftarSiswa: SiswaItem[] | undefined): boolean {
   if (!Array.isArray(daftarSiswa) || daftarSiswa.length === 0) return false;
-  return daftarSiswa.some((s) => {
-    const match = /^siswa_(\d+)$/.exec(s.id || '');
-    if (!match) return false;
-    const idx = Number(match[1]) - 1;
-    const ref = DEFAULT_SISWA_LIST[idx];
-    return Boolean(ref && ref.nama === s.nama && ref.nis === s.nis);
-  });
+  return daftarSiswa.some((s) => isDefaultSimulatedStudentRow(s));
 }
 
 export function resolveKelasHarianDataSource(
@@ -1001,13 +1009,17 @@ function normalizeStoredKelasHarian(
       const formatif: { [kodeTP: string]: number | null | undefined } = {
         ...(item.nilaiFormatif || {}),
       };
+      const canBackfillSimulatedTpSample =
+        inferredSource === 'simulation_demo' &&
+        isDefaultSimulatedStudentRow(item) &&
+        item.statusNilai !== 'belum_dinilai';
       safeTPList.forEach((tp) => {
         const existingScore = getFormatifScoreForTP(formatif, tp);
         const primaryKey = getPrimaryFormatifKey(tp);
         if (existingScore === undefined) {
-          // Hanya dataset simulasi yang boleh menambal TP baru dengan nilai contoh 80;
-          // dataset aktual harus mempertahankan sel kosong sebagai belum dinilai!
-          if (inferredSource === 'simulation_demo') {
+          // Hanya baris siswa dummy bawaan pada dataset simulasi yang boleh menambal TP baru dengan nilai contoh 80;
+          // siswa tambahan manual atau dataset aktual harus mempertahankan sel kosong sebagai belum dinilai!
+          if (canBackfillSimulatedTpSample) {
             formatif[primaryKey] = 80;
             updated = true;
           }
