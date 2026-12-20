@@ -6,6 +6,15 @@ import {
 } from './schoolProfileStorage';
 import { getUserQuota, isLicensed, normalizeLicenseCodeInput } from './licenseManager';
 import { computeNilaiAkhir, generateAutoDeskripsiRapor } from './kelasHarianStorage';
+import { detectFinalizedScoreTampering } from './gradeFinalizationGuard';
+import { GRADE_RECAP_LEDGER_V2_PREFIX } from './storageIdentity';
+import type {
+  GradeAssessmentDefinition,
+  GradeImportBatchRecord,
+  GradeLedgerAuditEvent,
+  GradeRecapLedgerV2,
+  GradeRecapRecord,
+} from '../types/gradeRecapLedger';
 import {
   computeCanonicalDigestHex,
   computeEntriesDelta,
@@ -140,11 +149,22 @@ export type CloudConflictLocator =
       itemId: string;
     }
   | {
+      kind: 'harian_nilai_row';
+      storageKey: string;
+      siswaId: string;
+    }
+  | {
       kind: 'roster_siswa';
       storageKey: string;
       collection: 'daftarSiswa' | 'archivedSiswa';
       siswaId: string;
       field: keyof SiswaItem;
+    }
+  | {
+      kind: 'rekap_ledger_collection';
+      storageKey: string;
+      collection: 'assessments' | 'records' | 'importBatches';
+      itemId: string;
     }
   | {
       kind: 'object_key';
@@ -1743,6 +1763,23 @@ function mergeNilaiSubRecordArray<T extends { id: string }>(params: {
   return { merged, addedOrUpdatedCount };
 }
 
+function stripFinalizationMetadataFromNilai(item: NilaiSiswaItem): Record<string, unknown> {
+  return {
+    siswaId: item.siswaId,
+    nilaiFormatif: item.nilaiFormatif || {},
+    nilaiSTS: item.nilaiSTS ?? null,
+    nilaiSAS: item.nilaiSAS ?? null,
+    nilaiPraktik: item.nilaiPraktik ?? null,
+    nilaiAkhir: item.nilaiAkhir ?? null,
+    predikatKKTP: item.predikatKKTP || '',
+    deskripsiRapor: item.deskripsiRapor || '',
+    catatanGuru: item.catatanGuru || '',
+    buktiAsesmenSubTP: (item.buktiAsesmenSubTP || []).filter(
+      (ev) => ev?.peranBukti !== 'reassessment'
+    ),
+  };
+}
+
 function mergeNilaiLists(params: {
   storageKey: string;
   baseList: NilaiSiswaItem[];
@@ -1794,12 +1831,54 @@ function mergeNilaiLists(params: {
     const s = serverById.get(sid);
 
     if (!l && s) {
-      if (hasBase && b && stableEqual(b, s)) continue;
+      if (hasBase && b && stableEqual(b, s)) {
+        if (s.statusRapor === 'final') {
+          merged.push(deepClone(s));
+          conflicts.push({
+            id: `${storageKey}::nilai::${sid}::finalized_protection`,
+            storageKey,
+            category: 'nilai',
+            label: `Perlindungan Nilai Final — ${s.nama || sid}`,
+            fieldLabel: 'Penghapusan siswa berstatus Final ditolak otomatis',
+            localValue: undefined,
+            serverValue: s,
+            baseValue: b,
+            defaultChoice: 'server',
+            locator: {
+              kind: 'harian_nilai_row',
+              storageKey,
+              siswaId: sid,
+            },
+          });
+        }
+        continue;
+      }
       merged.push(deepClone(s));
       continue;
     }
     if (l && !s) {
-      if (hasBase && b && stableEqual(b, l)) continue;
+      if (hasBase && b && stableEqual(b, l)) {
+        if (l.statusRapor === 'final') {
+          merged.push(deepClone(l));
+          conflicts.push({
+            id: `${storageKey}::nilai::${sid}::finalized_protection`,
+            storageKey,
+            category: 'nilai',
+            label: `Perlindungan Nilai Final — ${l.nama || sid}`,
+            fieldLabel: 'Penghapusan jarak jauh atas siswa Final ditolak otomatis',
+            localValue: l,
+            serverValue: undefined,
+            baseValue: b,
+            defaultChoice: 'local',
+            locator: {
+              kind: 'harian_nilai_row',
+              storageKey,
+              siswaId: sid,
+            },
+          });
+        }
+        continue;
+      }
       merged.push(deepClone(l));
       continue;
     }
@@ -1810,8 +1889,59 @@ function mergeNilaiLists(params: {
       continue;
     }
 
-    const out: NilaiSiswaItem = deepClone(l);
     const studentName = l.nama || s.nama || sid;
+    const localFinal = l.statusRapor === 'final';
+    const serverFinal = s.statusRapor === 'final';
+    const baseFinal = b?.statusRapor === 'final';
+
+    if (localFinal || serverFinal) {
+      const coreSameLocalServer = stableEqual(
+        stripFinalizationMetadataFromNilai(l),
+        stripFinalizationMetadataFromNilai(s)
+      );
+      const isCleanServerFinalization =
+        hasBase && Boolean(b) && !localFinal && serverFinal && stableEqual(l, b);
+      const isCleanLocalFinalization =
+        hasBase && Boolean(b) && localFinal && !serverFinal && stableEqual(s, b);
+      const isCleanServerReopen =
+        hasBase && Boolean(b) && baseFinal && localFinal && !serverFinal && stableEqual(l, b) && coreSameLocalServer;
+      const isCleanLocalReopen =
+        hasBase && Boolean(b) && baseFinal && !localFinal && serverFinal && stableEqual(s, b) && coreSameLocalServer;
+
+      if (isCleanServerFinalization || isCleanServerReopen) {
+        merged.push(deepClone(s));
+        continue;
+      }
+      if (isCleanLocalFinalization || isCleanLocalReopen) {
+        merged.push(deepClone(l));
+        continue;
+      }
+
+      if (!coreSameLocalServer || localFinal !== serverFinal || l.finalizedAt !== s.finalizedAt) {
+        const defaultChoice: ConflictChoice = localFinal ? 'local' : 'server';
+        const preservedRow = deepClone(defaultChoice === 'local' ? l : s);
+        merged.push(preservedRow);
+        conflicts.push({
+          id: `${storageKey}::nilai::${sid}::finalized_protection`,
+          storageKey,
+          category: 'nilai',
+          label: `Perlindungan Nilai Final — ${studentName}`,
+          fieldLabel: 'Siswa berstatus Final dilindungi dari penimpaan otomatis',
+          localValue: l,
+          serverValue: s,
+          baseValue: b,
+          defaultChoice,
+          locator: {
+            kind: 'harian_nilai_row',
+            storageKey,
+            siswaId: sid,
+          },
+        });
+        continue;
+      }
+    }
+
+    const out: NilaiSiswaItem = deepClone(l);
 
     // 1. Merge nilaiFormatif per TP secara granular
     const bFmt = b?.nilaiFormatif || {};
@@ -2183,6 +2313,418 @@ function mergeGenericObjectThreeWay(params: {
   return merged;
 }
 
+function isGradeRecapLedgerEntry(
+  storageKey: string,
+  val: unknown
+): val is GradeRecapLedgerV2 {
+  if (!storageKey.startsWith(GRADE_RECAP_LEDGER_V2_PREFIX)) return false;
+  if (!isPlainObject(val)) return false;
+  return (
+    val.schemaVersion === 2 &&
+    Array.isArray(val.assessments) &&
+    Array.isArray(val.records) &&
+    Array.isArray(val.importBatches)
+  );
+}
+
+function mergeGradeLedgerAuditTrailsThreeWay(
+  localTrail: GradeLedgerAuditEvent[] | undefined,
+  serverTrail: GradeLedgerAuditEvent[] | undefined
+): GradeLedgerAuditEvent[] {
+  const byId = new Map<string, GradeLedgerAuditEvent>();
+  for (const ev of Array.isArray(localTrail) ? localTrail : []) {
+    if (ev?.id) byId.set(ev.id, deepClone(ev));
+  }
+  for (const ev of Array.isArray(serverTrail) ? serverTrail : []) {
+    if (ev?.id && !byId.has(ev.id)) {
+      byId.set(ev.id, deepClone(ev));
+    }
+  }
+  const sorted = Array.from(byId.values()).sort((a, b) => {
+    const cmp = String(a.at || '').localeCompare(String(b.at || ''));
+    return cmp !== 0 ? cmp : String(a.id).localeCompare(String(b.id));
+  });
+  return sorted.length > 300 ? sorted.slice(sorted.length - 300) : sorted;
+}
+
+function pickEarlierIso(a?: string, b?: string): string | undefined {
+  const va = typeof a === 'string' && a.trim() ? a.trim() : undefined;
+  const vb = typeof b === 'string' && b.trim() ? b.trim() : undefined;
+  if (!va) return vb;
+  if (!vb) return va;
+  return va <= vb ? va : vb;
+}
+
+function pickLaterIso(a?: string, b?: string): string | undefined {
+  const va = typeof a === 'string' && a.trim() ? a.trim() : undefined;
+  const vb = typeof b === 'string' && b.trim() ? b.trim() : undefined;
+  if (!va) return vb;
+  if (!vb) return va;
+  return va >= vb ? va : vb;
+}
+
+function stripGradeLedgerVolatileMetadata(val: unknown): unknown {
+  if (!isPlainObject(val)) return val;
+  const cleaned: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (k === 'createdAt' || k === 'updatedAt') continue;
+    if (k === 'sourceRef' && isPlainObject(v)) {
+      const refClean: Record<string, unknown> = {};
+      for (const [rk, rv] of Object.entries(v)) {
+        if (rk === 'syncedAt') continue;
+        refClean[rk] = rv;
+      }
+      cleaned[k] = refClean;
+      continue;
+    }
+    cleaned[k] = v;
+  }
+  return cleaned;
+}
+
+function areGradeLedgerItemsSemanticallyEqual(a: unknown, b: unknown): boolean {
+  return stableEqual(stripGradeLedgerVolatileMetadata(a), stripGradeLedgerVolatileMetadata(b));
+}
+
+function reconcileSemanticallyEqualLedgerItem<T extends { id: string }>(l: T, s: T): T {
+  const lRec = l as unknown as Record<string, unknown>;
+  const sRec = s as unknown as Record<string, unknown>;
+  const lUpdated = typeof lRec.updatedAt === 'string' ? lRec.updatedAt : '';
+  const sUpdated = typeof sRec.updatedAt === 'string' ? sRec.updatedAt : '';
+  const base = deepClone(lUpdated >= sUpdated ? l : s) as unknown as Record<string, unknown>;
+
+  const earliestCreated = pickEarlierIso(
+    typeof lRec.createdAt === 'string' ? lRec.createdAt : undefined,
+    typeof sRec.createdAt === 'string' ? sRec.createdAt : undefined
+  );
+  if (earliestCreated !== undefined) {
+    base.createdAt = earliestCreated;
+  }
+  const latestUpdated = pickLaterIso(
+    typeof lRec.updatedAt === 'string' ? lRec.updatedAt : undefined,
+    typeof sRec.updatedAt === 'string' ? sRec.updatedAt : undefined
+  );
+  if (latestUpdated !== undefined) {
+    base.updatedAt = latestUpdated;
+  }
+  if (isPlainObject(base.sourceRef)) {
+    const lRef = isPlainObject(lRec.sourceRef) ? lRec.sourceRef : undefined;
+    const sRef = isPlainObject(sRec.sourceRef) ? sRec.sourceRef : undefined;
+    const latestSyncedAt = pickLaterIso(
+      typeof lRef?.syncedAt === 'string' ? lRef.syncedAt : undefined,
+      typeof sRef?.syncedAt === 'string' ? sRef.syncedAt : undefined
+    );
+    if (latestSyncedAt !== undefined) {
+      base.sourceRef = {
+        ...deepClone(base.sourceRef),
+        syncedAt: latestSyncedAt,
+      };
+    }
+  }
+  return base as unknown as T;
+}
+
+function collectFinalizedSiswaIdsFromHarian(val: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!isPlainObject(val) || !Array.isArray(val.daftarNilai)) return ids;
+  for (const row of val.daftarNilai) {
+    if (isPlainObject(row) && row.statusRapor === 'final' && typeof row.siswaId === 'string') {
+      ids.add(row.siswaId);
+    }
+  }
+  return ids;
+}
+
+interface LedgerFinalizedProtectionContext {
+  protectedFinalizedSiswaIds: ReadonlySet<string>;
+  localFinalizedSiswaIds: ReadonlySet<string>;
+  serverFinalizedSiswaIds: ReadonlySet<string>;
+  protectedAssessmentIds: ReadonlySet<string>;
+}
+
+function buildLedgerFinalizedProtectionContext(params: {
+  ledgerKey: string;
+  mergedEntries: Record<string, unknown>;
+  localEntries: Record<string, unknown>;
+  serverEntries: Record<string, unknown>;
+  localLedger?: GradeRecapLedgerV2;
+  serverLedger?: GradeRecapLedgerV2;
+}): LedgerFinalizedProtectionContext {
+  const suffix = params.ledgerKey.slice(GRADE_RECAP_LEDGER_V2_PREFIX.length);
+  const harianKey = `asesmerdeka_harian_v2__${suffix}`;
+  const localFinal = collectFinalizedSiswaIdsFromHarian(params.localEntries[harianKey]);
+  const serverFinal = collectFinalizedSiswaIdsFromHarian(params.serverEntries[harianKey]);
+  const mergedFinal = collectFinalizedSiswaIdsFromHarian(params.mergedEntries[harianKey]);
+  const protectedFinalizedSiswaIds = new Set<string>([
+    ...localFinal,
+    ...serverFinal,
+    ...mergedFinal,
+  ]);
+  const protectedAssessmentIds = new Set<string>();
+  for (const ledger of [params.localLedger, params.serverLedger]) {
+    if (!ledger || !Array.isArray(ledger.records)) continue;
+    for (const rec of ledger.records) {
+      if (rec && rec.assessmentId && protectedFinalizedSiswaIds.has(rec.siswaId)) {
+        protectedAssessmentIds.add(rec.assessmentId);
+      }
+    }
+  }
+  return {
+    protectedFinalizedSiswaIds,
+    localFinalizedSiswaIds: localFinal,
+    serverFinalizedSiswaIds: serverFinal,
+    protectedAssessmentIds,
+  };
+}
+
+function isFinalizedRecordProtectedFromMutation(
+  collection: 'assessments' | 'records' | 'importBatches',
+  l: unknown,
+  s: unknown,
+  protection?: LedgerFinalizedProtectionContext
+): { protected: boolean; keepServer: boolean } {
+  if (!protection || protection.protectedFinalizedSiswaIds.size === 0) {
+    return { protected: false, keepServer: false };
+  }
+  if (collection === 'records') {
+    const lRec = l as GradeRecapRecord | undefined;
+    const sRec = s as GradeRecapRecord | undefined;
+    const sid = lRec?.siswaId || sRec?.siswaId || '';
+    if (!sid || !protection.protectedFinalizedSiswaIds.has(sid)) {
+      return { protected: false, keepServer: false };
+    }
+    const isPureNewReassessment =
+      (!lRec && sRec?.attemptRole === 'reassessment') ||
+      (!sRec && lRec?.attemptRole === 'reassessment');
+    if (isPureNewReassessment) {
+      return { protected: false, keepServer: false };
+    }
+    const localOwnsFinal = protection.localFinalizedSiswaIds.has(sid);
+    const serverOwnsFinal = protection.serverFinalizedSiswaIds.has(sid);
+    return {
+      protected: true,
+      keepServer: !localOwnsFinal && serverOwnsFinal,
+    };
+  }
+  if (collection === 'assessments') {
+    const lAss = l as GradeAssessmentDefinition | undefined;
+    const sAss = s as GradeAssessmentDefinition | undefined;
+    const id = lAss?.id || sAss?.id || '';
+    if (!id || !protection.protectedAssessmentIds.has(id)) {
+      return { protected: false, keepServer: false };
+    }
+    const localHasFinal = protection.localFinalizedSiswaIds.size > 0;
+    const serverHasFinal = protection.serverFinalizedSiswaIds.size > 0;
+    return {
+      protected: true,
+      keepServer: !localHasFinal && serverHasFinal,
+    };
+  }
+  return { protected: false, keepServer: false };
+}
+
+function mergeGradeRecapLedgerCollectionThreeWay<T extends { id: string }>(params: {
+  storageKey: string;
+  collection: 'assessments' | 'records' | 'importBatches';
+  collectionLabel: string;
+  baseList: T[] | undefined;
+  localList: T[] | undefined;
+  serverList: T[] | undefined;
+  hasBase: boolean;
+  conflicts: CloudConflictItem[];
+  autoMergedSummary: string[];
+  getLabel: (item: T) => string;
+  finalizedProtection?: LedgerFinalizedProtectionContext;
+}): T[] {
+  const {
+    storageKey,
+    collection,
+    collectionLabel,
+    baseList,
+    localList,
+    serverList,
+    hasBase,
+    conflicts,
+    autoMergedSummary,
+    getLabel,
+    finalizedProtection,
+  } = params;
+
+  const bMap = new Map<string, T>((baseList || []).filter((x) => x?.id).map((x) => [x.id, x]));
+  const lMap = new Map<string, T>((localList || []).filter((x) => x?.id).map((x) => [x.id, x]));
+  const sMap = new Map<string, T>((serverList || []).filter((x) => x?.id).map((x) => [x.id, x]));
+
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  const pushId = (id: string) => {
+    if (!seen.has(id)) {
+      seen.add(id);
+      orderedIds.push(id);
+    }
+  };
+  (localList || []).forEach((x) => x?.id && pushId(x.id));
+  (serverList || []).forEach((x) => x?.id && pushId(x.id));
+  orderedIds.sort((a, b) => a.localeCompare(b));
+
+  const merged: T[] = [];
+  let addedFromCloud = 0;
+
+  for (const id of orderedIds) {
+    const b = bMap.get(id);
+    const l = lMap.get(id);
+    const s = sMap.get(id);
+
+    if (l && !s) {
+      if (hasBase && b && areGradeLedgerItemsSemanticallyEqual(b, l)) {
+        const prot = isFinalizedRecordProtectedFromMutation(collection, l, s, finalizedProtection);
+        if (prot.protected && !prot.keepServer) {
+          merged.push(deepClone(l));
+          conflicts.push({
+            id: `${storageKey}::rekap_ledger::${collection}::${id}::finalized_protection`,
+            storageKey,
+            category: 'nilai',
+            label: `Perlindungan Rekap Nilai Final (${collectionLabel}) · ${getLabel(l)}`,
+            fieldLabel: 'Penghapusan data siswa berstatus Final ditolak otomatis',
+            localValue: l,
+            serverValue: undefined,
+            baseValue: b,
+            defaultChoice: 'local',
+            locator: {
+              kind: 'rekap_ledger_collection',
+              storageKey,
+              collection,
+              itemId: id,
+            },
+          });
+        }
+        continue;
+      }
+      merged.push(deepClone(l));
+      continue;
+    }
+
+    if (!l && s) {
+      if (hasBase && b && areGradeLedgerItemsSemanticallyEqual(b, s)) {
+        const prot = isFinalizedRecordProtectedFromMutation(collection, l, s, finalizedProtection);
+        if (prot.protected && prot.keepServer) {
+          merged.push(deepClone(s));
+          conflicts.push({
+            id: `${storageKey}::rekap_ledger::${collection}::${id}::finalized_protection`,
+            storageKey,
+            category: 'nilai',
+            label: `Perlindungan Rekap Nilai Final (${collectionLabel}) · ${getLabel(s)}`,
+            fieldLabel: 'Penghapusan lokal atas data siswa berstatus Final ditolak otomatis',
+            localValue: undefined,
+            serverValue: s,
+            baseValue: b,
+            defaultChoice: 'server',
+            locator: {
+              kind: 'rekap_ledger_collection',
+              storageKey,
+              collection,
+              itemId: id,
+            },
+          });
+        }
+        continue;
+      }
+      const prot = isFinalizedRecordProtectedFromMutation(collection, l, s, finalizedProtection);
+      if (prot.protected && !prot.keepServer) {
+        conflicts.push({
+          id: `${storageKey}::rekap_ledger::${collection}::${id}::finalized_protection`,
+          storageKey,
+          category: 'nilai',
+          label: `Perlindungan Rekap Nilai Final (${collectionLabel}) · ${getLabel(s)}`,
+          fieldLabel: 'Penambahan nilai baru jarak jauh ke siswa berstatus Final ditolak otomatis',
+          localValue: undefined,
+          serverValue: s,
+          baseValue: b,
+          defaultChoice: 'local',
+          locator: {
+            kind: 'rekap_ledger_collection',
+            storageKey,
+            collection,
+            itemId: id,
+          },
+        });
+        continue;
+      }
+      merged.push(deepClone(s));
+      addedFromCloud++;
+      continue;
+    }
+
+    if (!l || !s) continue;
+
+    if (areGradeLedgerItemsSemanticallyEqual(l, s)) {
+      merged.push(reconcileSemanticallyEqualLedgerItem(l, s));
+      continue;
+    }
+
+    const prot = isFinalizedRecordProtectedFromMutation(collection, l, s, finalizedProtection);
+    if (prot.protected) {
+      const defaultChoice: ConflictChoice = prot.keepServer ? 'server' : 'local';
+      merged.push(deepClone(defaultChoice === 'server' ? s : l));
+      conflicts.push({
+        id: `${storageKey}::rekap_ledger::${collection}::${id}::finalized_protection`,
+        storageKey,
+        category: 'nilai',
+        label: `Perlindungan Rekap Nilai Final (${collectionLabel}) · ${getLabel(l || s)}`,
+        fieldLabel: 'Nilai / asesmen siswa berstatus Final tidak dapat ditimpa otomatis',
+        localValue: l,
+        serverValue: s,
+        baseValue: b,
+        defaultChoice,
+        locator: {
+          kind: 'rekap_ledger_collection',
+          storageKey,
+          collection,
+          itemId: id,
+        },
+      });
+      continue;
+    }
+
+    if (hasBase && b) {
+      if (areGradeLedgerItemsSemanticallyEqual(b, l)) {
+        merged.push(deepClone(s));
+        continue;
+      }
+      if (areGradeLedgerItemsSemanticallyEqual(b, s)) {
+        merged.push(deepClone(l));
+        continue;
+      }
+    }
+
+    merged.push(deepClone(l));
+    conflicts.push({
+      id: `${storageKey}::rekap_ledger::${collection}::${id}`,
+      storageKey,
+      category: 'nilai',
+      label: `Rekap Nilai Ledger (${collectionLabel}) · ${getLabel(l || s)}`,
+      fieldLabel: 'Catatan nilai / asesmen',
+      localValue: l,
+      serverValue: s,
+      baseValue: b,
+      defaultChoice: 'local',
+      locator: {
+        kind: 'rekap_ledger_collection',
+        storageKey,
+        collection,
+        itemId: id,
+      },
+    });
+  }
+
+  if (addedFromCloud > 0) {
+    autoMergedSummary.push(
+      `${addedFromCloud} entri ${collectionLabel} Rekap Nilai dari Cloud digabungkan otomatis.`
+    );
+  }
+
+  return merged;
+}
+
 export function analyzeWorkspaceConflict(
   baseEntries: Record<string, unknown> | null,
   localEntries: Record<string, unknown>,
@@ -2196,10 +2738,17 @@ export function analyzeWorkspaceConflict(
 
   const allKeys = new Set([...Object.keys(localEntries), ...Object.keys(serverEntries)]);
 
-  // Proses custom TP lebih awal agar tersedia untuk regenerasi deskripsi e-Rapor bila nilai digabung
+  // Proses custom TP lebih awal agar tersedia untuk regenerasi deskripsi e-Rapor bila nilai digabung,
+  // dan proses kelas harian sebelum ledger rekap nilai agar status Final siswa tersedia untuk proteksi 3-way merge.
   const orderedKeys = Array.from(allKeys).sort((a, b) => {
-    if (a === 'asesmerdeka_custom_tp_v2') return -1;
-    if (b === 'asesmerdeka_custom_tp_v2') return 1;
+    const rank = (k: string) => {
+      if (k === 'asesmerdeka_custom_tp_v2') return 0;
+      if (k.startsWith('asesmerdeka_harian_v2__')) return 1;
+      return 2;
+    };
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra !== rb) return ra - rb;
     return a.localeCompare(b);
   });
 
@@ -2233,7 +2782,29 @@ export function analyzeWorkspaceConflict(
       continue;
     }
 
-    if (hasKeyBase) {
+    const ledgerProtectionPrecheck =
+      isGradeRecapLedgerEntry(key, lVal) && isGradeRecapLedgerEntry(key, sVal)
+        ? buildLedgerFinalizedProtectionContext({
+            ledgerKey: key,
+            mergedEntries,
+            localEntries,
+            serverEntries,
+            localLedger: lVal,
+            serverLedger: sVal,
+          })
+        : undefined;
+
+    const bypassFastPathForFinalizedHarian =
+      isKelasHarianEntry(key, lVal) &&
+      isKelasHarianEntry(key, sVal) &&
+      ((stableEqual(lVal, bVal) && detectFinalizedScoreTampering(lVal, sVal).tampered) ||
+        (stableEqual(sVal, bVal) && detectFinalizedScoreTampering(sVal, lVal).tampered));
+
+    const bypassFastPathForFinalizedLedger = Boolean(
+      ledgerProtectionPrecheck && ledgerProtectionPrecheck.protectedFinalizedSiswaIds.size > 0
+    );
+
+    if (hasKeyBase && !bypassFastPathForFinalizedHarian && !bypassFastPathForFinalizedLedger) {
       if (stableEqual(lVal, bVal)) {
         mergedEntries[key] = deepClone(sVal);
         continue;
@@ -2413,6 +2984,79 @@ export function analyzeWorkspaceConflict(
       continue;
     }
 
+    // 2b. Merge granular GradeRecapLedgerV2 (multi-sumber, multi-TP, multi-attempt)
+    if (isGradeRecapLedgerEntry(key, lVal) && isGradeRecapLedgerEntry(key, sVal)) {
+      const bLedger = isGradeRecapLedgerEntry(key, bVal) ? bVal : undefined;
+      const finalizedProtection =
+        ledgerProtectionPrecheck ||
+        buildLedgerFinalizedProtectionContext({
+          ledgerKey: key,
+          mergedEntries,
+          localEntries,
+          serverEntries,
+          localLedger: lVal,
+          serverLedger: sVal,
+        });
+      const mergedAssessments = mergeGradeRecapLedgerCollectionThreeWay<GradeAssessmentDefinition>({
+        storageKey: key,
+        collection: 'assessments',
+        collectionLabel: 'Definisi Asesmen',
+        baseList: bLedger?.assessments,
+        localList: lVal.assessments,
+        serverList: sVal.assessments,
+        hasBase: Boolean(bLedger),
+        conflicts,
+        autoMergedSummary,
+        getLabel: (a) => a.title || a.id,
+        finalizedProtection,
+      });
+      const mergedRecords = mergeGradeRecapLedgerCollectionThreeWay<GradeRecapRecord>({
+        storageKey: key,
+        collection: 'records',
+        collectionLabel: 'Catatan Nilai',
+        baseList: bLedger?.records,
+        localList: lVal.records,
+        serverList: sVal.records,
+        hasBase: Boolean(bLedger),
+        conflicts,
+        autoMergedSummary,
+        getLabel: (r) => `${r.assessmentTitle || r.assessmentId} (${r.siswaId})`,
+        finalizedProtection,
+      });
+      const mergedBatches = mergeGradeRecapLedgerCollectionThreeWay<GradeImportBatchRecord>({
+        storageKey: key,
+        collection: 'importBatches',
+        collectionLabel: 'Riwayat Impor',
+        baseList: bLedger?.importBatches,
+        localList: lVal.importBatches,
+        serverList: sVal.importBatches,
+        hasBase: Boolean(bLedger),
+        conflicts,
+        autoMergedSummary,
+        getLabel: (b) => b.fileName || b.id,
+      });
+      const mergedAudit = mergeGradeLedgerAuditTrailsThreeWay(lVal.auditTrail, sVal.auditTrail);
+      const earliestCreatedAt =
+        pickEarlierIso(lVal.createdAt, sVal.createdAt) || lVal.createdAt || sVal.createdAt;
+      const latestUpdatedAt =
+        pickLaterIso(lVal.updatedAt, sVal.updatedAt) || lVal.updatedAt || sVal.updatedAt;
+      const latestSyncAt = pickLaterIso(lVal.lastLegacySyncAt, sVal.lastLegacySyncAt);
+      const mergedLedger: GradeRecapLedgerV2 = {
+        ...deepClone(lVal),
+        schemaVersion: 2,
+        context: deepClone(sVal.context || lVal.context),
+        assessments: mergedAssessments,
+        records: mergedRecords,
+        importBatches: mergedBatches,
+        auditTrail: mergedAudit,
+        createdAt: earliestCreatedAt,
+        lastLegacySyncAt: latestSyncAt,
+        updatedAt: latestUpdatedAt,
+      };
+      mergedEntries[key] = mergedLedger;
+      continue;
+    }
+
     // 3. Merge object entries (mis. profil sekolah, map TP per scope, draf modul ajar)
     if (isPlainObject(lVal) && isPlainObject(sVal)) {
       mergedEntries[key] = mergeGenericObjectThreeWay({
@@ -2517,6 +3161,23 @@ export function applyConflictChoicesToMergedEntries(
       continue;
     }
 
+    if (loc.kind === 'rekap_ledger_collection') {
+      const ledgerObj = result[loc.storageKey];
+      if (isGradeRecapLedgerEntry(loc.storageKey, ledgerObj)) {
+        const currentList = (ledgerObj[loc.collection] as Array<{ id: string }>).slice();
+        const existingIdx = currentList.findIndex((it) => it.id === loc.itemId);
+        if (chosenVal === undefined) {
+          if (existingIdx >= 0) currentList.splice(existingIdx, 1);
+        } else if (existingIdx >= 0) {
+          currentList[existingIdx] = deepClone(chosenVal as { id: string });
+        } else {
+          currentList.push(deepClone(chosenVal as { id: string }));
+        }
+        (ledgerObj as unknown as Record<string, unknown>)[loc.collection] = currentList;
+      }
+      continue;
+    }
+
     const harian = result[loc.storageKey];
     if (!isKelasHarianEntry(loc.storageKey, harian)) continue;
 
@@ -2579,6 +3240,19 @@ export function applyConflictChoicesToMergedEntries(
           list.push(chosenVal as never);
         }
         (target as unknown as Record<string, unknown>)[loc.collection] = list;
+        touchedHarianNilai.add(`${loc.storageKey}::${loc.siswaId}`);
+      }
+    } else if (loc.kind === 'harian_nilai_row') {
+      const idx = harian.daftarNilai.findIndex((n) => n.siswaId === loc.siswaId);
+      if (chosenVal === undefined) {
+        if (idx >= 0) harian.daftarNilai.splice(idx, 1);
+      } else if (idx >= 0) {
+        harian.daftarNilai[idx] = chosenVal as NilaiSiswaItem;
+      } else {
+        harian.daftarNilai.push(chosenVal as NilaiSiswaItem);
+      }
+      const resulting = harian.daftarNilai.find((n) => n.siswaId === loc.siswaId);
+      if (resulting && resulting.statusRapor !== 'final') {
         touchedHarianNilai.add(`${loc.storageKey}::${loc.siswaId}`);
       }
     }

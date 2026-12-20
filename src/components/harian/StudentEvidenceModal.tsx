@@ -20,6 +20,7 @@ import {
   JENIS_INTERVENSI_LABELS,
   STATUS_REMEDIAL_META,
 } from '../../utils/remedialTrackingEngine';
+import { isNilaiItemFinalized } from '../../utils/gradeFinalizationGuard';
 
 interface StudentEvidenceModalProps {
   isOpen: boolean;
@@ -90,6 +91,8 @@ export const StudentEvidenceModal: React.FC<StudentEvidenceModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
+  const isFinalLocked = isNilaiItemFinalized(siswaNilai);
+
   if (!isOpen || !siswaNilai || !overview) return null;
 
   const subTpOptions = Array.isArray(activeTp?.subTP) ? activeTp!.subTP : [];
@@ -97,7 +100,7 @@ export const StudentEvidenceModal: React.FC<StudentEvidenceModalProps> = ({
 
   const handleSubmitEvidence = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeTp) return;
+    if (!activeTp || isFinalLocked) return;
     const subTpObj = subTpOptions.find((s) => s.id === selectedSubTpId || s.kode === selectedSubTpId);
     const parsedScore = hasNumericInput ? Math.max(0, Number(skorRaw)) : null;
     const tpThresh = resolveEffectiveKKTPThreshold({ tp: activeTp, bobotPolicy, schoolProfile });
@@ -365,22 +368,24 @@ export const StudentEvidenceModal: React.FC<StudentEvidenceModalProps> = ({
                               type="button"
                               className="btn btn-sm btn-outline"
                               aria-label={`Hapus bukti ${v.evidence.id}`}
-                              disabled={deletionGuard.protected}
+                              disabled={deletionGuard.protected || isFinalLocked}
                               title={
-                                deletionGuard.protected
+                                isFinalLocked
+                                  ? 'Rapor berstatus Final (terkunci): bukti tidak dapat dihapus.'
+                                  : deletionGuard.protected
                                   ? deletionGuard.reason
                                   : 'Hapus bukti asesmen ini'
                               }
                               style={{
                                 padding: '2px 6px',
                                 fontSize: 11,
-                                color: deletionGuard.protected ? '#94a3b8' : '#b91c1c',
-                                opacity: deletionGuard.protected ? 0.55 : 1,
-                                cursor: deletionGuard.protected ? 'not-allowed' : 'pointer',
+                                color: deletionGuard.protected || isFinalLocked ? '#94a3b8' : '#b91c1c',
+                                opacity: deletionGuard.protected || isFinalLocked ? 0.55 : 1,
+                                cursor: deletionGuard.protected || isFinalLocked ? 'not-allowed' : 'pointer',
                                 flexShrink: 0,
                               }}
                               onClick={() => {
-                                if (!deletionGuard.protected) {
+                                if (!deletionGuard.protected && !isFinalLocked) {
                                   onRemoveEvidence(siswaNilai.siswaId, v.evidence.id);
                                 }
                               }}
@@ -462,163 +467,194 @@ export const StudentEvidenceModal: React.FC<StudentEvidenceModalProps> = ({
               <Plus size={14} color="#2563eb" aria-hidden="true" /> Catat Bukti Asesmen Baru
             </strong>
 
-            <div className="ws-two-col" style={{ gap: 8 }}>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>TP Terkait</span>
-                <select
-                  className="form-input"
-                  value={activeTp ? activeTp.id || activeTp.kode : selectedTpId}
-                  onChange={(e) => {
-                    setSelectedTpId(e.target.value);
-                    setSelectedSubTpId('');
-                  }}
-                >
-                  {tpList.map((tp) => (
-                    <option key={tp.id || tp.kode} value={tp.id || tp.kode}>
-                      {tp.kode} — {tp.materiPokok}
-                    </option>
-                  ))}
-                </select>
-              </label>
+            {isFinalLocked && (
+              <div
+                data-finalized-lock="true"
+                role="status"
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: '#e0f2fe',
+                  border: '1px solid #7dd3fc',
+                  color: '#0369a1',
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                }}
+              >
+                Rapor siswa berstatus Final · Penambahan atau penghapusan bukti asesmen awal dikunci. Untuk tindak lanjut remedial atau reassessment non-destruktif, gunakan panel Tindak Lanjut Remedial atau buka kunci di tab e-Rapor.
+              </div>
+            )}
 
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>Sub-TP (Opsional)</span>
-                <select
-                  className="form-input"
-                  value={selectedSubTpId}
-                  onChange={(e) => setSelectedSubTpId(e.target.value)}
-                >
-                  <option value="">(Umum tingkat TP)</option>
-                  {subTpOptions.map((sub) => (
-                    <option key={sub.id} value={sub.id}>
-                      {sub.kode} — {sub.fokusMateri}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            <div className="ws-two-col" style={{ gap: 8 }}>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>Jenis Bukti</span>
-                <select
-                  className="form-input"
-                  value={jenisBukti}
-                  onChange={(e) => setJenisBukti(e.target.value as JenisBuktiAsesmen)}
-                >
-                  {JENIS_BUKTI_LABELS.map((j) => (
-                    <option key={j.value} value={j.value}>
-                      {j.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>Sumber Bukti</span>
-                <select
-                  className="form-input"
-                  value={sumberBukti}
-                  onChange={(e) => setSumberBukti(e.target.value as SumberBuktiAsesmen)}
-                >
-                  {SUMBER_BUKTI_LABELS.map((s) => (
-                    <option key={s.value} value={s.value}>
-                      {s.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            <div className="ws-two-col" style={{ gap: 8 }}>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>
-                  Skor Mentah (kosongkan jika observasi tanpa skor)
-                </span>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  className="form-input"
-                  placeholder="Mis. 8 atau kosong"
-                  value={skorRaw}
-                  onChange={(e) => setSkorRaw(e.target.value)}
-                />
-              </label>
-
-              {hasNumericInput ? (
+            <fieldset
+              disabled={isFinalLocked}
+              style={{
+                border: 'none',
+                padding: 0,
+                margin: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+                opacity: isFinalLocked ? 0.6 : 1,
+              }}
+            >
+              <div className="ws-two-col" style={{ gap: 8 }}>
                 <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                  <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>Skala Maksimum</span>
-                  <input
-                    type="number"
-                    min={1}
-                    className="form-input"
-                    value={skalaSkor}
-                    onChange={(e) => setSkalaSkor(Math.max(1, Number(e.target.value) || 100))}
-                  />
-                </label>
-              ) : (
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                  <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>
-                    Status Observasi (tanpa skor)
-                  </span>
+                  <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>TP Terkait</span>
                   <select
                     className="form-input"
-                    value={manualStatus}
-                    onChange={(e) => setManualStatus(e.target.value as StatusKetercapaianBukti)}
+                    value={activeTp ? activeTp.id || activeTp.kode : selectedTpId}
+                    onChange={(e) => {
+                      setSelectedTpId(e.target.value);
+                      setSelectedSubTpId('');
+                    }}
                   >
-                    <option value="Belum Dinilai">Belum Dinilai (Bukti belum cukup)</option>
-                    <option value="Tercapai">Tercapai</option>
-                    <option value="Perlu Bimbingan">Perlu Bimbingan</option>
+                    {tpList.map((tp) => (
+                      <option key={tp.id || tp.kode} value={tp.id || tp.kode}>
+                        {tp.kode} — {tp.materiPokok}
+                      </option>
+                    ))}
                   </select>
                 </label>
-              )}
-            </div>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-              <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>Indikator yang Diamati</span>
-              <input
-                type="text"
-                className="form-input"
-                placeholder="Mis. Menyelesaikan soal penerapan dengan langkah benar"
-                value={indikatorYangDiamati}
-                onChange={(e) => setIndikatorYangDiamati(e.target.value)}
-              />
-            </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                  <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>Sub-TP (Opsional)</span>
+                  <select
+                    className="form-input"
+                    value={selectedSubTpId}
+                    onChange={(e) => setSelectedSubTpId(e.target.value)}
+                  >
+                    <option value="">(Umum tingkat TP)</option>
+                    {subTpOptions.map((sub) => (
+                      <option key={sub.id} value={sub.id}>
+                        {sub.kode} — {sub.fokusMateri}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
 
-            <div className="ws-two-col" style={{ gap: 8 }}>
+              <div className="ws-two-col" style={{ gap: 8 }}>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                  <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>Jenis Bukti</span>
+                  <select
+                    className="form-input"
+                    value={jenisBukti}
+                    onChange={(e) => setJenisBukti(e.target.value as JenisBuktiAsesmen)}
+                  >
+                    {JENIS_BUKTI_LABELS.map((j) => (
+                      <option key={j.value} value={j.value}>
+                        {j.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                  <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>Sumber Bukti</span>
+                  <select
+                    className="form-input"
+                    value={sumberBukti}
+                    onChange={(e) => setSumberBukti(e.target.value as SumberBuktiAsesmen)}
+                  >
+                    {SUMBER_BUKTI_LABELS.map((s) => (
+                      <option key={s.value} value={s.value}>
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="ws-two-col" style={{ gap: 8 }}>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                  <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>
+                    Skor Mentah (kosongkan jika observasi tanpa skor)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    className="form-input"
+                    placeholder="Mis. 8 atau kosong"
+                    value={skorRaw}
+                    onChange={(e) => setSkorRaw(e.target.value)}
+                  />
+                </label>
+
+                {hasNumericInput ? (
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                    <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>Skala Maksimum</span>
+                    <input
+                      type="number"
+                      min={1}
+                      className="form-input"
+                      value={skalaSkor}
+                      onChange={(e) => setSkalaSkor(Math.max(1, Number(e.target.value) || 100))}
+                    />
+                  </label>
+                ) : (
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                    <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>
+                      Status Observasi (tanpa skor)
+                    </span>
+                    <select
+                      className="form-input"
+                      value={manualStatus}
+                      onChange={(e) => setManualStatus(e.target.value as StatusKetercapaianBukti)}
+                    >
+                      <option value="Belum Dinilai">Belum Dinilai (Bukti belum cukup)</option>
+                      <option value="Tercapai">Tercapai</option>
+                      <option value="Perlu Bimbingan">Perlu Bimbingan</option>
+                    </select>
+                  </label>
+                )}
+              </div>
+
               <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>
-                  Catatan Miskonsepsi Guru (Opsional)
-                </span>
+                <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>Indikator yang Diamati</span>
                 <input
                   type="text"
                   className="form-input"
-                  placeholder="Mis. Masih tertukar antara rasio dan selisih"
-                  value={catatanMiskonsepsi}
-                  onChange={(e) => setCatatanMiskonsepsi(e.target.value)}
+                  placeholder="Mis. Menyelesaikan soal penerapan dengan langkah benar"
+                  value={indikatorYangDiamati}
+                  onChange={(e) => setIndikatorYangDiamati(e.target.value)}
                 />
               </label>
 
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>
-                  Catatan Guru (Opsional)
-                </span>
-                <input
-                  type="text"
-                  className="form-input"
-                  placeholder="Catatan tambahan tindak lanjut"
-                  value={catatanGuru}
-                  onChange={(e) => setCatatanGuru(e.target.value)}
-                />
-              </label>
-            </div>
+              <div className="ws-two-col" style={{ gap: 8 }}>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                  <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>
+                    Catatan Miskonsepsi Guru (Opsional)
+                  </span>
+                  <input
+                    type="text"
+                    className="form-input"
+                    placeholder="Mis. Masih tertukar antara rasio dan selisih"
+                    value={catatanMiskonsepsi}
+                    onChange={(e) => setCatatanMiskonsepsi(e.target.value)}
+                  />
+                </label>
 
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button type="submit" className="btn btn-sm btn-primary">
-                <Plus size={13} aria-hidden="true" /> Simpan Bukti Asesmen
-              </button>
-            </div>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                  <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>
+                    Catatan Guru (Opsional)
+                  </span>
+                  <input
+                    type="text"
+                    className="form-input"
+                    placeholder="Catatan tambahan tindak lanjut"
+                    value={catatanGuru}
+                    onChange={(e) => setCatatanGuru(e.target.value)}
+                  />
+                </label>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="submit" className="btn btn-sm btn-primary" disabled={isFinalLocked}>
+                  <Plus size={13} aria-hidden="true" /> Simpan Bukti Asesmen
+                </button>
+              </div>
+            </fieldset>
           </form>
         </div>
       </div>

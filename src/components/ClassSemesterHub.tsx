@@ -42,6 +42,7 @@ import {
   saveKelasHarianData,
   createSeparateDemoDataset,
   isKelasHarianSimulated,
+  FinalizedScoreLockedError,
 } from '../utils/kelasHarianStorage';
 import { pushWorkspaceToCloud } from '../utils/cloudSyncManager';
 import type { KelasHarianData } from '../types/kelasHarian';
@@ -189,9 +190,17 @@ export const ClassSemesterHub: React.FC<ClassSemesterHubProps> = ({
       setDemoPreviewData(updated);
       return;
     }
+    try {
+      saveKelasHarianData(schoolProfile, updated);
+    } catch (err) {
+      if (err instanceof FinalizedScoreLockedError) {
+        triggerToast(err.message);
+        return;
+      }
+      throw err;
+    }
     setDemoPreviewData(null);
     setKelasHarian(updated);
-    saveKelasHarianData(schoolProfile, updated);
     pushWorkspaceToCloud(undefined, undefined, { isAutoSync: true }).catch(() => {});
   };
 

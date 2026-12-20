@@ -97,6 +97,9 @@ const NaskahUjianSemesterView = lazy(() =>
 const P5ProjectView = lazy(() =>
   import('./components/p5/P5ProjectView').then((m) => ({ default: m.P5ProjectView }))
 );
+const RekapNilaiPage = lazy(() =>
+  import('./components/rekap/RekapNilaiPage').then((m) => ({ default: m.RekapNilaiPage }))
+);
 
 export type AppTab =
   | 'tp_list'
@@ -106,6 +109,7 @@ export type AppTab =
   | 'presensi'
   | 'jurnal'
   | 'nilai'
+  | 'rekap_nilai'
   | 'rapor'
   | 'supervisi'
   | 'bank'
@@ -907,6 +911,22 @@ export function App() {
               </div>
             }
           >
+            {activeTab === 'rekap_nilai' && (
+              <div className="animate-view-enter" key="rekap_nilai">
+                <RekapNilaiPage
+                  schoolProfile={schoolProfile}
+                  onUpdateProfile={syncProfileUpdate}
+                  onOpenClassModal={() => setIsClassModalOpen(true)}
+                  onNavigateTab={(tab) => {
+                    handleConfirmClassChange(true);
+                    setActiveTab(tab as AppTab);
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  onToast={triggerAppToast}
+                />
+              </div>
+            )}
+
             {activeTab === 'supervisi' && (
               <div className="animate-view-enter" key="supervisi">
                 <PaketSupervisiDashboard

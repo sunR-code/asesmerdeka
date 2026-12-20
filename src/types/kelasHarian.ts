@@ -95,6 +95,7 @@ export interface BuktiAsesmenSubTP {
   peranBukti?: PeranBuktiAsesmen;
   remedialRecordId?: string;
   originalEvidenceId?: string;
+  attemptNumber?: number;
   siswaId?: string;
   schoolId?: string;
   classId?: string;
@@ -242,7 +243,18 @@ export interface StudentValidationResult {
 export interface ImportPreviewRow {
   rowIndex: number;
   siswa: SiswaItem;
-  status: 'valid' | 'duplicate_nis' | 'duplicate_nisn' | 'duplicate_in_file' | 'invalid';
+  status:
+    | 'valid'
+    | 'matched_existing'
+    | 'duplicate_nis'
+    | 'duplicate_nisn'
+    | 'duplicate_in_file'
+    | 'ambiguous_identity'
+    | 'identity_conflict'
+    | 'invalid';
+  matchedSiswaId?: string;
+  matchedExistingName?: string;
+  resolutionAction?: 'matched_existing' | 'new_student' | 'skip' | 'blocked';
   message?: string;
 }
 

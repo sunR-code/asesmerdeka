@@ -15,7 +15,6 @@ import type {
   BuktiAsesmenSubTP,
   KelasHarianData,
   SiswaItem,
-  StatusFinalisasiRapor,
 } from '../../types/kelasHarian';
 import { exportDaftarNilaiToDocx } from '../../utils/docxExporter';
 import { requireActiveLicenseForAction } from '../../utils/licenseManager';
@@ -25,7 +24,6 @@ import {
   validateBobotKebijakan,
   computeNilaiAkhir,
   computeClassGradeSummary,
-  generateAutoDeskripsiRapor,
   applyNewStudentRoster,
   applySampleScoresSafely,
   createEmptyKelasHarianData,
@@ -33,9 +31,14 @@ import {
   confirmLegacyKelasHarianAsActual,
   confirmSimulationExportIfNeeded,
   isKelasHarianSimulated,
+  isNilaiItemFinalized,
   getFormatifScoreForTP,
   getActiveFormatifScores,
-  setFormatifScoreForTP,
+  updateStudentFormatifScoreSafely,
+  updateStudentSumatifScoreSafely,
+  updateClassBobotPolicySafely,
+  addStudentEvidenceSafely,
+  removeStudentEvidenceSafely,
 } from '../../utils/kelasHarianStorage';
 import {
   analyzeClassLearningMastery,
@@ -44,7 +47,6 @@ import {
 } from '../../utils/learningMasteryEngine';
 import {
   evaluateClassRemedialOverview,
-  isEvidenceProtectedFromDeletion,
   recordNonDestructiveReassessment,
   upsertStudentRemedialPlan,
   type RecordReassessmentInput,
@@ -130,112 +132,44 @@ export const BukuNilaiTab: React.FC<BukuNilaiTabProps> = ({
     return Math.min(100, Math.max(0, Math.round(num)));
   };
 
-  // Update score formatif inline (selalu disimpan memakai immutable TP ID; kosong != 0)
+  // Update score formatif inline melalui domain guard (selalu disimpan memakai immutable TP ID; kosong != 0)
   const handleScoreChange = (siswaId: string, tp: CustomTPItem, rawVal: string) => {
     const parsedScore = parseScoreInput(rawVal);
-
-    const updatedNilai = kelasHarian.daftarNilai.map((item) => {
-      if (item.siswaId !== siswaId) return item;
-
-      const newFormatif = setFormatifScoreForTP(item.nilaiFormatif, tp, parsedScore);
-
-      const { na, predikat, statusNilai } = computeNilaiAkhir(
-        newFormatif,
-        item.nilaiSTS,
-        item.nilaiSAS,
-        tpList,
-        activeBobot,
-        item.nilaiPraktik
-      );
-      const deskripsi = generateAutoDeskripsiRapor(newFormatif, tpList, item.nama, {
-        bobotPolicy: activeBobot,
-        schoolProfile,
-        nilaiSTS: item.nilaiSTS,
-        nilaiSAS: item.nilaiSAS,
-        nilaiPraktik: item.nilaiPraktik,
-        buktiAsesmenSubTP: item.buktiAsesmenSubTP,
-        riwayatRemedial: item.riwayatRemedial,
-      });
-
-      return {
-        ...item,
-        nilaiFormatif: newFormatif,
-        nilaiAkhir: na,
-        predikatKKTP: predikat,
-        statusNilai,
-        statusRapor: (
-          statusNilai === 'lengkap'
-            ? item.statusRapor === 'final'
-              ? 'final'
-              : 'draf'
-            : 'belum_lengkap'
-        ) as StatusFinalisasiRapor,
-        deskripsiRapor: deskripsi,
-      };
-    });
-
-    onUpdateKelasHarian({
-      ...kelasHarian,
-      daftarNilai: updatedNilai,
-    });
+    const res = updateStudentFormatifScoreSafely(
+      kelasHarian,
+      siswaId,
+      tp,
+      parsedScore,
+      tpList,
+      { schoolProfile }
+    );
+    if (res.blocked) {
+      onToast(res.message);
+      return;
+    }
+    onUpdateKelasHarian(res.updated);
   };
 
-  // Update STS / SAS / Praktik inline (kosong disimpan null, 0 disimpan 0)
+  // Update STS / SAS / Praktik inline melalui domain guard (kosong disimpan null, 0 disimpan 0)
   const handleSumatifChange = (
     siswaId: string,
     type: 'STS' | 'SAS' | 'PRAKTIK',
     rawVal: string
   ) => {
     const parsedScore = parseScoreInput(rawVal);
-
-    const updatedNilai = kelasHarian.daftarNilai.map((item) => {
-      if (item.siswaId !== siswaId) return item;
-
-      const newSTS = type === 'STS' ? parsedScore : item.nilaiSTS;
-      const newSAS = type === 'SAS' ? parsedScore : item.nilaiSAS;
-      const newPraktik = type === 'PRAKTIK' ? parsedScore : item.nilaiPraktik;
-
-      const { na, predikat, statusNilai } = computeNilaiAkhir(
-        item.nilaiFormatif,
-        newSTS,
-        newSAS,
-        tpList,
-        activeBobot,
-        newPraktik
-      );
-      const deskripsi = generateAutoDeskripsiRapor(item.nilaiFormatif, tpList, item.nama, {
-        bobotPolicy: activeBobot,
-        schoolProfile,
-        nilaiSTS: newSTS,
-        nilaiSAS: newSAS,
-        nilaiPraktik: newPraktik,
-        buktiAsesmenSubTP: item.buktiAsesmenSubTP,
-        riwayatRemedial: item.riwayatRemedial,
-      });
-
-      return {
-        ...item,
-        nilaiSTS: newSTS,
-        nilaiSAS: newSAS,
-        nilaiPraktik: newPraktik,
-        nilaiAkhir: na,
-        predikatKKTP: predikat,
-        statusNilai,
-        statusRapor: (
-          statusNilai === 'lengkap'
-            ? item.statusRapor === 'final'
-              ? 'final'
-              : 'draf'
-            : 'belum_lengkap'
-        ) as StatusFinalisasiRapor,
-        deskripsiRapor: deskripsi,
-      };
-    });
-
-    onUpdateKelasHarian({
-      ...kelasHarian,
-      daftarNilai: updatedNilai,
-    });
+    const res = updateStudentSumatifScoreSafely(
+      kelasHarian,
+      siswaId,
+      type,
+      parsedScore,
+      tpList,
+      { schoolProfile }
+    );
+    if (res.blocked) {
+      onToast(res.message);
+      return;
+    }
+    onUpdateKelasHarian(res.updated);
   };
 
   const bobotCheck = validateBobotKebijakan(draftBobot);
@@ -247,95 +181,35 @@ export const BukuNilaiTab: React.FC<BukuNilaiTabProps> = ({
       return;
     }
 
-    const recalculated = kelasHarian.daftarNilai.map((item) => {
-      const { na, predikat, statusNilai } = computeNilaiAkhir(
-        item.nilaiFormatif,
-        item.nilaiSTS,
-        item.nilaiSAS,
-        tpList,
-        draftBobot,
-        item.nilaiPraktik
-      );
-      return {
-        ...item,
-        nilaiAkhir: na,
-        predikatKKTP: predikat,
-        statusNilai,
-        statusRapor: (
-          statusNilai === 'lengkap'
-            ? item.statusRapor === 'final'
-              ? 'final'
-              : 'draf'
-            : 'belum_lengkap'
-        ) as StatusFinalisasiRapor,
-        deskripsiRapor:
-          item.statusRapor === 'final'
-            ? item.deskripsiRapor
-            : generateAutoDeskripsiRapor(item.nilaiFormatif, tpList, item.nama, {
-                bobotPolicy: draftBobot,
-                schoolProfile,
-                nilaiSTS: item.nilaiSTS,
-                nilaiSAS: item.nilaiSAS,
-                nilaiPraktik: item.nilaiPraktik,
-                buktiAsesmenSubTP: item.buktiAsesmenSubTP,
-                riwayatRemedial: item.riwayatRemedial,
-              }),
-      };
-    });
+    const res = updateClassBobotPolicySafely(kelasHarian, draftBobot, tpList, { schoolProfile });
+    if (res.blocked) {
+      onToast(res.message);
+      return;
+    }
 
-    onUpdateKelasHarian({
-      ...kelasHarian,
-      bobotNilai: draftBobot,
-      daftarNilai: recalculated,
-    });
+    onUpdateKelasHarian(res.updated);
     setShowBobotEditor(false);
-    onToast('Kebijakan bobot & KKTP diperbarui; seluruh status ketercapaian dihitung ulang tanpa mengubah nilai mentah.');
+    onToast(res.message);
   };
 
   const handleAddEvidence = (siswaId: string, entry: BuktiAsesmenSubTP) => {
-    const updatedNilai = kelasHarian.daftarNilai.map((item) => {
-      if (item.siswaId !== siswaId) return item;
-      const nextEvidences = [...(item.buktiAsesmenSubTP || []), entry];
-      return {
-        ...item,
-        buktiAsesmenSubTP: nextEvidences,
-        deskripsiRapor:
-          item.statusRapor === 'final'
-            ? item.deskripsiRapor
-            : generateAutoDeskripsiRapor(item.nilaiFormatif, tpList, item.nama, {
-                bobotPolicy: activeBobot,
-                schoolProfile,
-                nilaiSTS: item.nilaiSTS,
-                nilaiSAS: item.nilaiSAS,
-                nilaiPraktik: item.nilaiPraktik,
-                buktiAsesmenSubTP: nextEvidences,
-                riwayatRemedial: item.riwayatRemedial,
-              }),
-      };
-    });
-    onUpdateKelasHarian({ ...kelasHarian, daftarNilai: updatedNilai });
-    onToast('Bukti asesmen TP/Sub-TP disimpan.');
+    const res = addStudentEvidenceSafely(kelasHarian, siswaId, entry, tpList, { schoolProfile });
+    if (res.blocked) {
+      onToast(res.message);
+      return;
+    }
+    onUpdateKelasHarian(res.updated);
+    onToast(res.message);
   };
 
   const handleRemoveEvidence = (siswaId: string, evidenceId: string) => {
-    const targetRow = kelasHarian.daftarNilai.find((n) => n.siswaId === siswaId);
-    if (targetRow) {
-      const protection = isEvidenceProtectedFromDeletion(targetRow, evidenceId);
-      if (protection.protected) {
-        onToast(protection.reason || 'Bukti penilaian ini dilindungi dan tidak dapat dihapus.');
-        return;
-      }
+    const res = removeStudentEvidenceSafely(kelasHarian, siswaId, evidenceId);
+    if (res.blocked) {
+      onToast(res.message);
+      return;
     }
-    const updatedNilai = kelasHarian.daftarNilai.map((item) => {
-      if (item.siswaId !== siswaId) return item;
-      const nextEvidences = (item.buktiAsesmenSubTP || []).filter((e) => e.id !== evidenceId);
-      return {
-        ...item,
-        buktiAsesmenSubTP: nextEvidences,
-      };
-    });
-    onUpdateKelasHarian({ ...kelasHarian, daftarNilai: updatedNilai });
-    onToast('Bukti asesmen dihapus.');
+    onUpdateKelasHarian(res.updated);
+    onToast(res.message);
   };
 
   const handleSaveRemedialPlan = (
@@ -1034,6 +908,7 @@ export const BukuNilaiTab: React.FC<BukuNilaiTabProps> = ({
               );
               const displayNA = computed.na;
               const isBlankStudent = computed.statusNilai === 'belum_dinilai' || displayNA === null;
+              const isRowFinalized = isNilaiItemFinalized(item);
 
               return (
                 <tr key={item.siswaId} style={{ background: idx % 2 === 0 ? '#ffffff' : '#f8fafc' }}>
@@ -1042,7 +917,24 @@ export const BukuNilaiTab: React.FC<BukuNilaiTabProps> = ({
                     {item.nis || '—'}
                   </td>
                   <td style={{ padding: '6px 8px', border: '1px solid #e2e8f0', fontWeight: 600, color: '#1e293b' }}>
-                    {item.nama}
+                    <div>{item.nama}</div>
+                    {isRowFinalized && (
+                      <div
+                        data-finalized-lock="true"
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 700,
+                          color: '#0369a1',
+                          background: '#e0f2fe',
+                          display: 'inline-block',
+                          padding: '1px 6px',
+                          borderRadius: 99,
+                          marginTop: 2,
+                        }}
+                      >
+                        Final · Terkunci
+                      </div>
+                    )}
                   </td>
 
                   {/* Input Formatif per TP (kosong ditampilkan '-', bukan angka bayangan 75) */}
@@ -1067,6 +959,9 @@ export const BukuNilaiTab: React.FC<BukuNilaiTabProps> = ({
                           placeholder="-"
                           aria-label={`Nilai formatif ${tp.kode} untuk ${item.nama}`}
                           value={hasScore ? score : ''}
+                          disabled={isRowFinalized}
+                          readOnly={isRowFinalized}
+                          title={isRowFinalized ? 'e-Rapor berstatus Final (terkunci)' : undefined}
                           onChange={(e) => handleScoreChange(item.siswaId, tp, e.target.value)}
                           style={{
                             width: 44,
@@ -1077,6 +972,8 @@ export const BukuNilaiTab: React.FC<BukuNilaiTabProps> = ({
                             fontSize: 12,
                             fontWeight: 700,
                             color: cellColor,
+                            background: isRowFinalized ? '#f1f5f9' : '#ffffff',
+                            cursor: isRowFinalized ? 'not-allowed' : undefined,
                           }}
                         />
                       </td>
@@ -1097,6 +994,9 @@ export const BukuNilaiTab: React.FC<BukuNilaiTabProps> = ({
                       placeholder="-"
                       aria-label={`Nilai STS untuk ${item.nama}`}
                       value={typeof item.nilaiSTS === 'number' ? item.nilaiSTS : ''}
+                      disabled={isRowFinalized}
+                      readOnly={isRowFinalized}
+                      title={isRowFinalized ? 'e-Rapor berstatus Final (terkunci)' : undefined}
                       onChange={(e) => handleSumatifChange(item.siswaId, 'STS', e.target.value)}
                       style={{
                         width: 44,
@@ -1106,6 +1006,8 @@ export const BukuNilaiTab: React.FC<BukuNilaiTabProps> = ({
                         borderRadius: 4,
                         fontSize: 12,
                         fontWeight: 700,
+                        background: isRowFinalized ? '#f1f5f9' : '#ffffff',
+                        cursor: isRowFinalized ? 'not-allowed' : undefined,
                       }}
                     />
                   </td>
@@ -1119,6 +1021,9 @@ export const BukuNilaiTab: React.FC<BukuNilaiTabProps> = ({
                       placeholder="-"
                       aria-label={`Nilai SAS untuk ${item.nama}`}
                       value={typeof item.nilaiSAS === 'number' ? item.nilaiSAS : ''}
+                      disabled={isRowFinalized}
+                      readOnly={isRowFinalized}
+                      title={isRowFinalized ? 'e-Rapor berstatus Final (terkunci)' : undefined}
                       onChange={(e) => handleSumatifChange(item.siswaId, 'SAS', e.target.value)}
                       style={{
                         width: 44,
@@ -1128,6 +1033,8 @@ export const BukuNilaiTab: React.FC<BukuNilaiTabProps> = ({
                         borderRadius: 4,
                         fontSize: 12,
                         fontWeight: 700,
+                        background: isRowFinalized ? '#f1f5f9' : '#ffffff',
+                        cursor: isRowFinalized ? 'not-allowed' : undefined,
                       }}
                     />
                   </td>
@@ -1141,6 +1048,9 @@ export const BukuNilaiTab: React.FC<BukuNilaiTabProps> = ({
                         placeholder="-"
                         aria-label={`Nilai Praktik untuk ${item.nama}`}
                         value={typeof item.nilaiPraktik === 'number' ? item.nilaiPraktik : ''}
+                        disabled={isRowFinalized}
+                        readOnly={isRowFinalized}
+                        title={isRowFinalized ? 'e-Rapor berstatus Final (terkunci)' : undefined}
                         onChange={(e) => handleSumatifChange(item.siswaId, 'PRAKTIK', e.target.value)}
                         style={{
                           width: 44,
@@ -1150,6 +1060,8 @@ export const BukuNilaiTab: React.FC<BukuNilaiTabProps> = ({
                           borderRadius: 4,
                           fontSize: 12,
                           fontWeight: 700,
+                          background: isRowFinalized ? '#f1f5f9' : '#ffffff',
+                          cursor: isRowFinalized ? 'not-allowed' : undefined,
                         }}
                       />
                     </td>
@@ -1301,6 +1213,8 @@ export const BukuNilaiTab: React.FC<BukuNilaiTabProps> = ({
         currentCount={kelasHarian.daftarSiswa.length}
         rombelName={schoolProfile.rombelAktif}
         existingStudents={kelasHarian.daftarSiswa}
+        existingArchivedStudents={kelasHarian.archivedSiswa}
+        isExistingSimulated={isSimulationDataset}
       />
 
       {/* Modal Bukti Asesmen & Rincian Ketercapaian TP/Sub-TP */}

@@ -220,7 +220,7 @@ export const MobileBottomNav: React.FC<{
   onOpenMobileMenu: () => void;
 }> = ({ activeTab, onSelectTab, onOpenMobileMenu }) => {
   const isPersiapan = ['tp_list', 'atp', 'prota', 'promes', 'modul_ajar', 'lkpd'].includes(activeTab);
-  const isHarian = ['presensi', 'jurnal', 'nilai', 'rapor'].includes(activeTab);
+  const isHarian = ['presensi', 'jurnal', 'nilai', 'rekap_nilai', 'rapor'].includes(activeTab);
   const isSoalAi = ['generator', 'rangkuman_gen', 'worksheet', 'kisi_kisi', 'teacher_guide', 'rangkuman_view', 'bank'].includes(activeTab);
   const isSupervisi = activeTab === 'supervisi' || activeTab === 'ujian_semester' || activeTab === 'p5_project';
 

@@ -180,16 +180,37 @@ export function syncKelasHarianWithClassRoster(
   });
 
   const existingById = new Map<string, NilaiSiswaItem>();
-  const existingByIdentity = new Map<string, NilaiSiswaItem>();
+  const nisnCounts = new Map<string, number>();
+  const nisCounts = new Map<string, number>();
   (data.daftarNilai || []).forEach((n) => {
     existingById.set(n.siswaId, n);
-    existingByIdentity.set(`${(n.nis || '').trim()}|${(n.nama || '').trim().toLowerCase()}`, n);
+    const cleanNisn = (n.nisn || '').trim();
+    if (cleanNisn) nisnCounts.set(cleanNisn, (nisnCounts.get(cleanNisn) || 0) + 1);
+    const cleanNis = (n.nis || '').trim();
+    if (cleanNis) nisCounts.set(cleanNis, (nisCounts.get(cleanNis) || 0) + 1);
+  });
+
+  const existingByUniqueNisn = new Map<string, NilaiSiswaItem>();
+  const existingByUniqueNis = new Map<string, NilaiSiswaItem>();
+  (data.daftarNilai || []).forEach((n) => {
+    const cleanNisn = (n.nisn || '').trim();
+    if (cleanNisn && nisnCounts.get(cleanNisn) === 1) {
+      existingByUniqueNisn.set(cleanNisn, n);
+    }
+    const cleanNis = (n.nis || '').trim();
+    if (cleanNis && nisCounts.get(cleanNis) === 1) {
+      existingByUniqueNis.set(cleanNis, n);
+    }
   });
 
   const nextNilai: NilaiSiswaItem[] = targetStudents.map((siswa) => {
+    const cleanNisn = (siswa.nisn || '').trim();
+    const cleanNis = (siswa.nis || '').trim();
+    // Hanya cocokkan lewat ID stabil internal -> NISN unik -> NIS unik (dilarang mencocokkan nama saja tanpa ID).
     const matched =
       existingById.get(siswa.id) ||
-      existingByIdentity.get(`${(siswa.nis || '').trim()}|${(siswa.nama || '').trim().toLowerCase()}`);
+      (cleanNisn ? existingByUniqueNisn.get(cleanNisn) : undefined) ||
+      (cleanNis ? existingByUniqueNis.get(cleanNis) : undefined);
 
     if (matched) {
       return {
