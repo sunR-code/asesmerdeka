@@ -9,7 +9,11 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import type { SiswaItem } from '../../types/kelasHarian';
-import { parseAndValidateStudentImport } from '../../utils/kelasHarianStorage';
+import {
+  hasUntouchedDefaultRoster,
+  parseAndValidateStudentImport,
+  resolveStudentRosterImport,
+} from '../../utils/kelasHarianStorage';
 
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024; // 2 MB
 const ALLOWED_UPLOAD_EXTENSIONS = ['.txt', '.csv', '.tsv'];
@@ -25,6 +29,8 @@ interface ImportSiswaModalProps {
   currentCount: number;
   rombelName: string;
   existingStudents?: SiswaItem[];
+  existingArchivedStudents?: SiswaItem[];
+  isExistingSimulated?: boolean;
 }
 
 export const ImportSiswaModal: React.FC<ImportSiswaModalProps> = ({
@@ -34,6 +40,8 @@ export const ImportSiswaModal: React.FC<ImportSiswaModalProps> = ({
   currentCount,
   rombelName,
   existingStudents = [],
+  existingArchivedStudents = [],
+  isExistingSimulated,
 }) => {
   const [rawText, setRawText] = useState('');
   const [resetScores, setResetScores] = useState(false);
@@ -59,9 +67,42 @@ export const ImportSiswaModal: React.FC<ImportSiswaModalProps> = ({
     [rawText, importMode, existingStudents]
   );
 
+  const identityResolution = useMemo(
+    () =>
+      resolveStudentRosterImport(
+        validationSummary.validRows.map((r) => r.siswa),
+        existingStudents,
+        {
+          mode: importMode,
+          existingArchived: existingArchivedStudents,
+          isExistingSimulated: isExistingSimulated ?? hasUntouchedDefaultRoster(existingStudents),
+        }
+      ),
+    [
+      validationSummary.validRows,
+      existingStudents,
+      existingArchivedStudents,
+      importMode,
+      isExistingSimulated,
+    ]
+  );
+
+  const resolvedByRowIndex = useMemo(() => {
+    const map = new Map<number, (typeof identityResolution.rows)[number]>();
+    validationSummary.validRows.forEach((validRow, idx) => {
+      const resolvedRow = identityResolution.rows[idx];
+      if (resolvedRow) {
+        map.set(validRow.rowIndex, resolvedRow);
+      }
+    });
+    return map;
+  }, [validationSummary.validRows, identityResolution.rows]);
+
   if (!isOpen) return null;
 
-  const validStudents = validationSummary.validRows.map((r) => r.siswa);
+  const validStudents = identityResolution.resolvedStudents;
+  const hasIdentityBlockers =
+    identityResolution.ambiguousRows.length > 0 || identityResolution.conflictRows.length > 0;
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -102,19 +143,19 @@ export const ImportSiswaModal: React.FC<ImportSiswaModalProps> = ({
   };
 
   const handleSubmit = () => {
+    if (hasIdentityBlockers) {
+      alert(
+        identityResolution.errors[0] ||
+          'Impor ditahan karena terdapat identitas siswa yang ambigu atau konflik NIS/NISN.'
+      );
+      return;
+    }
     if (validStudents.length === 0) {
       alert('Tidak ada data siswa yang valid untuk diimpor. Periksa kembali format atau duplikasi NIS/NISN.');
       return;
     }
-    const ts = Date.now();
-    const stampedStudents = validStudents.map((s, idx) => ({
-      ...s,
-      id: `siswa_imp_${ts}_${idx + 1}`,
-      noUrut: idx + 1,
-      statusAktif: 'aktif' as const,
-    }));
     onImport(
-      stampedStudents,
+      validStudents,
       importMode === 'merge' ? false : resetScores,
       importMode
     );
@@ -481,6 +522,48 @@ export const ImportSiswaModal: React.FC<ImportSiswaModalProps> = ({
                 >
                   {validStudents.length} Valid Siap Diimpor
                 </span>
+                {identityResolution.matchedCount > 0 && (
+                  <span
+                    style={{
+                      background: '#e0f2fe',
+                      color: '#0369a1',
+                      fontSize: 11.5,
+                      fontWeight: 800,
+                      padding: '2px 9px',
+                      borderRadius: 99,
+                    }}
+                  >
+                    {identityResolution.matchedCount} ID Dipertahankan
+                  </span>
+                )}
+                {identityResolution.ambiguousRows.length > 0 && (
+                  <span
+                    style={{
+                      background: '#fee2e2',
+                      color: '#b91c1c',
+                      fontSize: 11.5,
+                      fontWeight: 800,
+                      padding: '2px 9px',
+                      borderRadius: 99,
+                    }}
+                  >
+                    {identityResolution.ambiguousRows.length} Ambigu (Diblokir)
+                  </span>
+                )}
+                {identityResolution.conflictRows.length > 0 && (
+                  <span
+                    style={{
+                      background: '#fee2e2',
+                      color: '#b91c1c',
+                      fontSize: 11.5,
+                      fontWeight: 800,
+                      padding: '2px 9px',
+                      borderRadius: 99,
+                    }}
+                  >
+                    {identityResolution.conflictRows.length} Konflik Identitas
+                  </span>
+                )}
                 {validationSummary.duplicateRows.length > 0 && (
                   <span
                     style={{
@@ -515,6 +598,24 @@ export const ImportSiswaModal: React.FC<ImportSiswaModalProps> = ({
               </span>
             </div>
 
+            {hasIdentityBlockers && (
+              <div
+                role="alert"
+                style={{
+                  marginBottom: 8,
+                  padding: '8px 12px',
+                  borderRadius: 8,
+                  background: '#fef2f2',
+                  border: '1px solid #fecaca',
+                  color: '#991b1b',
+                  fontSize: 12,
+                  fontWeight: 600,
+                }}
+              >
+                {identityResolution.errors.join(' ')} Pencocokan otomatis berbasis nama saja dinonaktifkan agar nilai dan riwayat siswa tidak tertukar.
+              </div>
+            )}
+
             {validationSummary.allRows.length > 0 ? (
               <div
                 style={{
@@ -539,11 +640,25 @@ export const ImportSiswaModal: React.FC<ImportSiswaModalProps> = ({
                   </thead>
                   <tbody>
                     {validationSummary.allRows.map((row) => {
-                      const isOk = row.status === 'valid';
+                      const resolvedInfo = resolvedByRowIndex.get(row.rowIndex);
+                      const isIdentityError =
+                        resolvedInfo?.status === 'ambiguous_identity' ||
+                        resolvedInfo?.status === 'identity_conflict';
+                      const isResolvedDup =
+                        resolvedInfo?.status === 'duplicate_in_file' ||
+                        resolvedInfo?.status === 'duplicate_nis' ||
+                        resolvedInfo?.status === 'duplicate_nisn';
+                      const isOk =
+                        row.status === 'valid' &&
+                        !isIdentityError &&
+                        !isResolvedDup &&
+                        resolvedInfo?.status !== 'invalid';
                       const isDup =
                         row.status === 'duplicate_nis' ||
                         row.status === 'duplicate_nisn' ||
-                        row.status === 'duplicate_in_file';
+                        row.status === 'duplicate_in_file' ||
+                        isResolvedDup;
+                      const displayMsg = resolvedInfo?.message || row.message;
                       return (
                         <tr
                           key={row.rowIndex}
@@ -569,7 +684,16 @@ export const ImportSiswaModal: React.FC<ImportSiswaModalProps> = ({
                           </td>
                           <td style={{ padding: '5px 10px', fontSize: 11.5 }}>
                             {isOk ? (
-                              <span style={{ color: '#15803d', fontWeight: 700 }}>Siap diimpor</span>
+                              <span
+                                style={{
+                                  color: resolvedInfo?.status === 'matched_existing' ? '#0369a1' : '#15803d',
+                                  fontWeight: 700,
+                                }}
+                              >
+                                {resolvedInfo?.status === 'matched_existing' && displayMsg
+                                  ? displayMsg
+                                  : 'Siap diimpor'}
+                              </span>
                             ) : (
                               <span
                                 style={{
@@ -581,7 +705,7 @@ export const ImportSiswaModal: React.FC<ImportSiswaModalProps> = ({
                                 }}
                               >
                                 <AlertTriangle size={12} aria-hidden="true" />
-                                {row.message}
+                                {displayMsg}
                               </span>
                             )}
                           </td>
@@ -668,7 +792,7 @@ export const ImportSiswaModal: React.FC<ImportSiswaModalProps> = ({
             <button
               type="button"
               onClick={handleSubmit}
-              disabled={validStudents.length === 0}
+              disabled={validStudents.length === 0 || hasIdentityBlockers}
               className="btn btn-primary"
               style={{
                 fontSize: 13,
@@ -677,9 +801,9 @@ export const ImportSiswaModal: React.FC<ImportSiswaModalProps> = ({
                 display: 'flex',
                 alignItems: 'center',
                 gap: 7,
-                background: validStudents.length > 0 ? '#059669' : '#94a3b8',
-                borderColor: validStudents.length > 0 ? '#059669' : '#94a3b8',
-                cursor: validStudents.length > 0 ? 'pointer' : 'not-allowed',
+                background: validStudents.length > 0 && !hasIdentityBlockers ? '#059669' : '#94a3b8',
+                borderColor: validStudents.length > 0 && !hasIdentityBlockers ? '#059669' : '#94a3b8',
+                cursor: validStudents.length > 0 && !hasIdentityBlockers ? 'pointer' : 'not-allowed',
               }}
             >
               <Check size={16} /> Terapkan ke Kelas {rombelName}

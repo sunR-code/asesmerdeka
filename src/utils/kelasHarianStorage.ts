@@ -34,6 +34,38 @@ import {
   saveClassRosterRecord,
   syncKelasHarianWithClassRoster,
 } from './rosterStorage';
+import { isEvidenceProtectedFromDeletion } from './remedialTrackingEngine';
+import {
+  FinalizedScoreLockedError,
+  assertScoreMutationAllowed,
+  checkScoreMutationAllowed,
+  detectFinalizedScoreTampering,
+  isNilaiItemFinalized,
+  type FinalizationGuardDecision,
+  type ScoreMutationResult,
+} from './gradeFinalizationGuard';
+import {
+  generateStableStudentId,
+  resolveStudentRosterImport,
+  type RosterIdentityResolutionResult,
+  type RosterImportMode,
+  type StudentManualResolutionChoice,
+} from './studentIdentityResolver';
+
+export {
+  FinalizedScoreLockedError,
+  assertScoreMutationAllowed,
+  checkScoreMutationAllowed,
+  detectFinalizedScoreTampering,
+  isNilaiItemFinalized,
+  generateStableStudentId,
+  resolveStudentRosterImport,
+  type FinalizationGuardDecision,
+  type ScoreMutationResult,
+  type RosterIdentityResolutionResult,
+  type RosterImportMode,
+  type StudentManualResolutionChoice,
+};
 
 export const DEFAULT_BOBOT_NILAI: BobotNilaiKebijakan = {
   bobotFormatif: 50,
@@ -352,8 +384,9 @@ export function generateAutoDeskripsiRapor(
     if (score === undefined && Array.isArray(options?.buktiAsesmenSubTP)) {
       const tpEvs = options.buktiAsesmenSubTP.filter(
         (ev) =>
-          (ev.tpId && tp.id && ev.tpId === tp.id) ||
-          (ev.tpKode && tp.kode && ev.tpKode.trim().toLowerCase() === tp.kode.trim().toLowerCase())
+          ev.peranBukti !== 'reassessment' &&
+          ((ev.tpId && tp.id && ev.tpId === tp.id) ||
+            (ev.tpKode && tp.kode && ev.tpKode.trim().toLowerCase() === tp.kode.trim().toLowerCase()))
       );
       const normScores = tpEvs
         .map((ev) => normalizeEvidenceScoreToScale100(ev.skor, ev.skalaSkor))
@@ -384,7 +417,9 @@ export function generateAutoDeskripsiRapor(
 
   const subTpNotes: string[] = [];
   if (Array.isArray(options?.buktiAsesmenSubTP) && options.buktiAsesmenSubTP.length > 0) {
-    const specificSubEvs = options.buktiAsesmenSubTP.filter((ev) => Boolean(ev.subTpKode || ev.subTpId));
+    const specificSubEvs = options.buktiAsesmenSubTP.filter(
+      (ev) => ev.peranBukti !== 'reassessment' && Boolean(ev.subTpKode || ev.subTpId)
+    );
     if (specificSubEvs.length > 0) {
       const achievedSubs: string[] = [];
       const guidedSubs: string[] = [];
@@ -641,15 +676,23 @@ export function hasUntouchedDefaultRoster(daftarSiswa: SiswaItem[] | undefined):
   );
 }
 
+function isDefaultSimulatedStudentRow(student: {
+  id?: string;
+  siswaId?: string;
+  nama?: string;
+  nis?: string;
+}): boolean {
+  const id = student.siswaId || student.id || '';
+  const match = /^siswa_(\d+)$/.exec(id);
+  if (!match) return false;
+  const idx = Number(match[1]) - 1;
+  const ref = DEFAULT_SISWA_LIST[idx];
+  return Boolean(ref && ref.nama === student.nama && ref.nis === student.nis);
+}
+
 export function containsSimulatedDummyStudents(daftarSiswa: SiswaItem[] | undefined): boolean {
   if (!Array.isArray(daftarSiswa) || daftarSiswa.length === 0) return false;
-  return daftarSiswa.some((s) => {
-    const match = /^siswa_(\d+)$/.exec(s.id || '');
-    if (!match) return false;
-    const idx = Number(match[1]) - 1;
-    const ref = DEFAULT_SISWA_LIST[idx];
-    return Boolean(ref && ref.nama === s.nama && ref.nis === s.nis);
-  });
+  return daftarSiswa.some((s) => isDefaultSimulatedStudentRow(s));
 }
 
 export function resolveKelasHarianDataSource(
@@ -747,6 +790,9 @@ export function fillEmptyScoreCellsOnly(
   let filledCellCount = 0;
 
   const updatedNilai = data.daftarNilai.map((item) => {
+    if (isNilaiItemFinalized(item)) {
+      return item;
+    }
     let rowChanged = false;
     const formatif: { [kodeTP: string]: number | null | undefined } = {
       ...(item.nilaiFormatif || {}),
@@ -852,7 +898,12 @@ export function applySampleScoresSafely(
     };
   }
 
-  const regenerated = generateDefaultNilai(data.daftarSiswa, Array.isArray(tpList) ? tpList : []);
+  const regenerated = generateDefaultNilai(data.daftarSiswa, Array.isArray(tpList) ? tpList : []).map(
+    (freshRow) => {
+      const prevRow = (data.daftarNilai || []).find((n) => n.siswaId === freshRow.siswaId);
+      return isNilaiItemFinalized(prevRow) ? (prevRow as NilaiSiswaItem) : freshRow;
+    }
+  );
   return {
     updated: {
       ...data,
@@ -958,13 +1009,17 @@ function normalizeStoredKelasHarian(
       const formatif: { [kodeTP: string]: number | null | undefined } = {
         ...(item.nilaiFormatif || {}),
       };
+      const canBackfillSimulatedTpSample =
+        inferredSource === 'simulation_demo' &&
+        isDefaultSimulatedStudentRow(item) &&
+        item.statusNilai !== 'belum_dinilai';
       safeTPList.forEach((tp) => {
         const existingScore = getFormatifScoreForTP(formatif, tp);
         const primaryKey = getPrimaryFormatifKey(tp);
         if (existingScore === undefined) {
-          // Hanya dataset simulasi yang boleh menambal TP baru dengan nilai contoh 80;
-          // dataset aktual harus mempertahankan sel kosong sebagai belum dinilai!
-          if (inferredSource === 'simulation_demo') {
+          // Hanya baris siswa dummy bawaan pada dataset simulasi yang boleh menambal TP baru dengan nilai contoh 80;
+          // siswa tambahan manual atau dataset aktual harus mempertahankan sel kosong sebagai belum dinilai!
+          if (canBackfillSimulatedTpSample) {
             formatif[primaryKey] = 80;
             updated = true;
           }
@@ -988,6 +1043,17 @@ function normalizeStoredKelasHarian(
         bobot,
         item.nilaiPraktik
       );
+      const isVerifiedConsolidatedFinal =
+        item.statusRapor === 'final' &&
+        (statusNilai === 'lengkap' ||
+          (typeof item.finalizedAt === 'string' &&
+            item.finalizedAt.trim().length > 0 &&
+            typeof item.nilaiAkhir === 'number' &&
+            Number.isFinite(item.nilaiAkhir)));
+      if (isVerifiedConsolidatedFinal) {
+        return updated ? { ...item, nilaiFormatif: formatif } : item;
+      }
+
       if (
         updated ||
         !item.deskripsiRapor ||
@@ -1001,14 +1067,13 @@ function normalizeStoredKelasHarian(
           nilaiAkhir: na,
           predikatKKTP: predikat,
           statusNilai,
-          statusRapor:
-            item.statusRapor === 'final' && statusNilai === 'lengkap'
-              ? 'final'
-              : statusNilai === 'lengkap'
-              ? item.statusRapor && item.statusRapor !== 'belum_lengkap'
-                ? item.statusRapor
-                : 'draf'
-              : 'belum_lengkap',
+          statusRapor: isVerifiedConsolidatedFinal
+            ? 'final'
+            : statusNilai === 'lengkap'
+            ? item.statusRapor && item.statusRapor !== 'belum_lengkap'
+              ? item.statusRapor
+              : 'draf'
+            : 'belum_lengkap',
           deskripsiRapor:
             item.deskripsiRapor && !updated
               ? item.deskripsiRapor
@@ -1168,7 +1233,7 @@ export function getKelasHarianData(
 export function saveKelasHarianData(
   profile: SchoolProfile,
   data: KelasHarianData,
-  options?: { skipRosterSync?: boolean }
+  options?: { skipRosterSync?: boolean; throwOnStorageError?: boolean }
 ): void {
   const v2Key = buildKelasHarianStorageKeyV2(profile);
   try {
@@ -1178,7 +1243,31 @@ export function saveKelasHarianData(
       isSimulated: resolvedSource === 'simulation_demo',
       dataSource: resolvedSource,
     };
-    localStorage.setItem(v2Key, JSON.stringify(normalized));
+
+    if (typeof localStorage !== 'undefined') {
+      const existingRaw = localStorage.getItem(v2Key);
+      if (existingRaw) {
+        try {
+          const persisted = JSON.parse(existingRaw) as KelasHarianData;
+          const tamperCheck = detectFinalizedScoreTampering(persisted, normalized);
+          if (tamperCheck.tampered) {
+            throw new FinalizedScoreLockedError(
+              tamperCheck.reason ||
+                'Perubahan nilai pada siswa berstatus Final ditolak.',
+              {
+                siswaId: tamperCheck.siswaId || '',
+                action: 'update_formatif',
+              }
+            );
+          }
+        } catch (parseOrLockErr) {
+          if (parseOrLockErr instanceof FinalizedScoreLockedError) {
+            throw parseOrLockErr;
+          }
+        }
+      }
+      localStorage.setItem(v2Key, JSON.stringify(normalized));
+    }
 
     if (!options?.skipRosterSync) {
       saveClassRosterRecord(profile, {
@@ -1193,6 +1282,9 @@ export function saveKelasHarianData(
       window.dispatchEvent(new Event('asesmerdeka:kelas-harian-updated'));
     }
   } catch (e) {
+    if (e instanceof FinalizedScoreLockedError || options?.throwOnStorageError) {
+      throw e;
+    }
     console.error('Failed to save kelas harian data:', e);
   }
 }
@@ -1235,11 +1327,60 @@ export function applyNewStudentRoster(
   }
 ): KelasHarianData {
   const safeTPList = Array.isArray(tpList) ? tpList : [];
-  const daftarSiswa = newStudents.map((s, idx) => ({
-    ...s,
-    noUrut: idx + 1,
-    statusAktif: s.statusAktif || 'aktif',
-  }));
+  const isSimulatedCurrent = isKelasHarianSimulated(currentData);
+
+  // Bila bukan dataset simulasi dan tidak mereset nilai, pertahankan ID internal yang ada lewat ID / NISN unik / NIS unik.
+  let daftarSiswa: SiswaItem[];
+  if (!resetExistingScores && !isSimulatedCurrent) {
+    const existingPool = [...(currentData.daftarSiswa || []), ...(currentData.archivedSiswa || [])];
+    const byId = new Map<string, SiswaItem>(existingPool.map((s) => [s.id, s]));
+    const nisnCounts = new Map<string, number>();
+    const nisCounts = new Map<string, number>();
+    existingPool.forEach((s) => {
+      const cNisn = (s.nisn || '').trim();
+      if (cNisn) nisnCounts.set(cNisn, (nisnCounts.get(cNisn) || 0) + 1);
+      const cNis = (s.nis || '').trim();
+      if (cNis) nisCounts.set(cNis, (nisCounts.get(cNis) || 0) + 1);
+    });
+    const byUniqueNisn = new Map<string, SiswaItem>();
+    const byUniqueNis = new Map<string, SiswaItem>();
+    existingPool.forEach((s) => {
+      const cNisn = (s.nisn || '').trim();
+      if (cNisn && nisnCounts.get(cNisn) === 1) byUniqueNisn.set(cNisn, s);
+      const cNis = (s.nis || '').trim();
+      if (cNis && nisCounts.get(cNis) === 1) byUniqueNis.set(cNis, s);
+    });
+
+    const claimedIds = new Set<string>();
+    daftarSiswa = newStudents.map((s, idx) => {
+      const cId = (s.id || '').trim();
+      const cNisn = (s.nisn || '').trim();
+      const cNis = (s.nis || '').trim();
+      let matched: SiswaItem | undefined;
+      if (cId && byId.has(cId) && !claimedIds.has(cId)) {
+        matched = byId.get(cId);
+      } else if (cNisn && byUniqueNisn.has(cNisn) && !claimedIds.has(byUniqueNisn.get(cNisn)!.id)) {
+        matched = byUniqueNisn.get(cNisn);
+      } else if (cNis && byUniqueNis.has(cNis) && !claimedIds.has(byUniqueNis.get(cNis)!.id)) {
+        matched = byUniqueNis.get(cNis);
+      }
+      const stableId = matched ? matched.id : s.id;
+      if (matched) claimedIds.add(matched.id);
+      return {
+        ...s,
+        id: stableId,
+        noUrut: idx + 1,
+        nisn: cNisn || matched?.nisn || undefined,
+        statusAktif: s.statusAktif || 'aktif',
+      };
+    });
+  } else {
+    daftarSiswa = newStudents.map((s, idx) => ({
+      ...s,
+      noUrut: idx + 1,
+      statusAktif: s.statusAktif || 'aktif',
+    }));
+  }
 
   // Update presensi: ganti penuh dengan daftar siswa baru (pertahankan catatan siswa arsip non-dummy jika ada)
   const archivedIds = new Set((currentData.archivedSiswa || []).map((s) => s.id));
@@ -1264,20 +1405,93 @@ export function applyNewStudentRoster(
   // Update nilai: ganti penuh dengan daftar siswa baru (hapus semua nilai siswa dummy lama)
   let updatedNilai: NilaiSiswaItem[] = [];
   if (resetExistingScores) {
-    updatedNilai = options?.initializeEmptyScores
+    const baselineNilai = options?.initializeEmptyScores
       ? daftarSiswa.map((s) => createBlankNilaiItem(s, safeTPList))
       : generateDefaultNilai(daftarSiswa, safeTPList);
-  } else {
-    updatedNilai = daftarSiswa.map((siswa) => {
-      // Hanya pertahankan nilai lama jika ID sama ATAU (NIS & Nama sama persis, bukan bentrok NIS dummy)
-      const existing = currentData.daftarNilai.find(
-        (n) =>
-          n.siswaId === siswa.id ||
-          (Boolean(siswa.nis) &&
-            n.nis === siswa.nis &&
-            n.nama.trim().toLowerCase() === siswa.nama.trim().toLowerCase())
+
+    const finalizedRows = !isSimulatedCurrent
+      ? (currentData.daftarNilai || []).filter((n) => isNilaiItemFinalized(n))
+      : [];
+    if (finalizedRows.length > 0) {
+      const finById = new Map<string, NilaiSiswaItem>(
+        finalizedRows.map((n) => [n.siswaId, n])
       );
+      const finNisnCounts = new Map<string, number>();
+      const finNisCounts = new Map<string, number>();
+      (currentData.daftarNilai || []).forEach((n) => {
+        const cNisn = (n.nisn || '').trim();
+        if (cNisn) finNisnCounts.set(cNisn, (finNisnCounts.get(cNisn) || 0) + 1);
+        const cNis = (n.nis || '').trim();
+        if (cNis) finNisCounts.set(cNis, (finNisCounts.get(cNis) || 0) + 1);
+      });
+      const finByUniqueNisn = new Map<string, NilaiSiswaItem>();
+      const finByUniqueNis = new Map<string, NilaiSiswaItem>();
+      finalizedRows.forEach((n) => {
+        const cNisn = (n.nisn || '').trim();
+        if (cNisn && finNisnCounts.get(cNisn) === 1) finByUniqueNisn.set(cNisn, n);
+        const cNis = (n.nis || '').trim();
+        if (cNis && finNisCounts.get(cNis) === 1) finByUniqueNis.set(cNis, n);
+      });
+
+      const preservedFinIds = new Set<string>();
+      updatedNilai = baselineNilai.map((item) => {
+        const cNisn = (item.nisn || '').trim();
+        const cNis = (item.nis || '').trim();
+        const locked =
+          finById.get(item.siswaId) ||
+          (cNisn ? finByUniqueNisn.get(cNisn) : undefined) ||
+          (cNis ? finByUniqueNis.get(cNis) : undefined);
+        if (!locked) return item;
+        preservedFinIds.add(locked.siswaId);
+        return locked;
+      });
+      finalizedRows.forEach((fin) => {
+        if (!preservedFinIds.has(fin.siswaId)) {
+          updatedNilai.push(fin);
+        }
+      });
+    } else {
+      updatedNilai = baselineNilai;
+    }
+  } else {
+    const existingById = new Map<string, NilaiSiswaItem>();
+    const nisnValCounts = new Map<string, number>();
+    const nisValCounts = new Map<string, number>();
+    (currentData.daftarNilai || []).forEach((n) => {
+      existingById.set(n.siswaId, n);
+      const cNisn = (n.nisn || '').trim();
+      if (cNisn) nisnValCounts.set(cNisn, (nisnValCounts.get(cNisn) || 0) + 1);
+      const cNis = (n.nis || '').trim();
+      if (cNis) nisValCounts.set(cNis, (nisValCounts.get(cNis) || 0) + 1);
+    });
+    const byUniqueNisnVal = new Map<string, NilaiSiswaItem>();
+    const byUniqueNisVal = new Map<string, NilaiSiswaItem>();
+    (currentData.daftarNilai || []).forEach((n) => {
+      const cNisn = (n.nisn || '').trim();
+      if (cNisn && nisnValCounts.get(cNisn) === 1) byUniqueNisnVal.set(cNisn, n);
+      const cNis = (n.nis || '').trim();
+      if (cNis && nisValCounts.get(cNis) === 1) byUniqueNisVal.set(cNis, n);
+    });
+
+    updatedNilai = daftarSiswa.map((siswa) => {
+      const cNisn = (siswa.nisn || '').trim();
+      const cNis = (siswa.nis || '').trim();
+      // Dilarang mencocokkan nilai berdasarkan nama semata tanpa ID/NISN/NIS unik; kecualikan data simulasi.
+      const existing =
+        existingById.get(siswa.id) ||
+        (!isSimulatedCurrent && cNisn ? byUniqueNisnVal.get(cNisn) : undefined) ||
+        (!isSimulatedCurrent && cNis ? byUniqueNisVal.get(cNis) : undefined);
+
       if (existing) {
+        if (isNilaiItemFinalized(existing)) {
+          return {
+            ...existing,
+            siswaId: siswa.id,
+            nama: siswa.nama,
+            nis: siswa.nis,
+            nisn: siswa.nisn ?? existing.nisn,
+          };
+        }
         return {
           ...existing,
           siswaId: siswa.id,
@@ -1474,7 +1688,16 @@ export function updateStudentIdentity(
       nama: cleanNama,
       nis: cleanNis,
       nisn: cleanNisn !== undefined ? cleanNisn || undefined : n.nisn,
-      deskripsiRapor: generateAutoDeskripsiRapor(n.nilaiFormatif || {}, tpList, cleanNama),
+      deskripsiRapor: isNilaiItemFinalized(n)
+        ? n.deskripsiRapor
+        : generateAutoDeskripsiRapor(n.nilaiFormatif || {}, tpList, cleanNama, {
+            bobotPolicy: currentData.bobotNilai,
+            nilaiSTS: n.nilaiSTS,
+            nilaiSAS: n.nilaiSAS,
+            nilaiPraktik: n.nilaiPraktik,
+            buktiAsesmenSubTP: n.buktiAsesmenSubTP,
+            riwayatRemedial: n.riwayatRemedial,
+          }),
     };
   });
 
@@ -2235,8 +2458,54 @@ export function finalizeERaporStudent(
   nilaiItem: NilaiSiswaItem,
   daftarPresensi: PresensiPertemuan[],
   tpList: CustomTPItem[],
-  bobotPolicy?: Partial<BobotNilaiKebijakan> | null
+  bobotPolicy?: Partial<BobotNilaiKebijakan> | null,
+  options?: {
+    consolidatedGradeRecap?: {
+      finalScore: number;
+      predikatKKTP: PredikatKKTP;
+      finalizedAt?: string;
+    };
+  }
 ): { success: boolean; updated: NilaiSiswaItem; message: string } {
+  if (options?.consolidatedGradeRecap) {
+    if (nilaiItem.statusRapor === 'final') {
+      return {
+        success: false,
+        updated: nilaiItem,
+        message: `Nilai ${nilaiItem.nama} sudah berstatus Final.`,
+      };
+    }
+    const { finalScore, predikatKKTP, finalizedAt } = options.consolidatedGradeRecap;
+    if (
+      typeof finalScore !== 'number' ||
+      !Number.isFinite(finalScore) ||
+      finalScore < 0 ||
+      finalScore > 100 ||
+      predikatKKTP === 'Belum Dinilai'
+    ) {
+      return {
+        success: false,
+        updated: {
+          ...nilaiItem,
+          statusRapor: 'belum_lengkap',
+        },
+        message: `Gagal finalisasi Rekap Nilai ${nilaiItem.nama}: hasil nilai akhir mata pelajaran belum valid untuk difinalisasi.`,
+      };
+    }
+    return {
+      success: true,
+      updated: {
+        ...nilaiItem,
+        nilaiAkhir: Math.round(finalScore),
+        predikatKKTP,
+        statusNilai: 'lengkap',
+        statusRapor: 'final',
+        finalizedAt: finalizedAt || new Date().toISOString(),
+      },
+      message: `Rekap Nilai ${nilaiItem.nama} berhasil difinalisasi.`,
+    };
+  }
+
   const summary = computeERaporStudentSummary(
     undefined,
     nilaiItem,
@@ -2330,5 +2599,580 @@ export function finalizeClassERapor(
     },
     finalizedCount,
     blockedStudents,
+  };
+}
+
+// ============================================================================
+// RN-01B: CENTRALIZED FINALIZED-SCORE GUARDED MUTATORS & SAFE ROSTER IMPORT
+// ============================================================================
+
+function normalizeValidatedScoreValue(
+  rawScore: number | null | undefined
+): { valid: boolean; value: number | null } {
+  if (rawScore === null || rawScore === undefined) {
+    return { valid: true, value: null };
+  }
+  if (typeof rawScore !== 'number' || !Number.isFinite(rawScore) || rawScore < 0 || rawScore > 100) {
+    return { valid: false, value: null };
+  }
+  return { valid: true, value: Math.round(rawScore) };
+}
+
+export function updateStudentFormatifScoreSafely(
+  data: KelasHarianData,
+  siswaId: string,
+  tp: Pick<CustomTPItem, 'id' | 'kode' | 'materiPokok' | 'kktpMinTuntas' | 'subTP'>,
+  rawScore: number | null | undefined,
+  tpList: CustomTPItem[],
+  options?: { schoolProfile?: Pick<SchoolProfile, 'kktpMinTuntas'> | null }
+): ScoreMutationResult {
+  const target = (data.daftarNilai || []).find((item) => item.siswaId === siswaId);
+  if (!target) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'STUDENT_NOT_FOUND',
+      message: `Data nilai siswa (${siswaId}) tidak ditemukan di kelas ini.`,
+      updated: data,
+    };
+  }
+
+  const isDelete = rawScore === null || rawScore === undefined;
+  const guard = checkScoreMutationAllowed(
+    target,
+    isDelete ? 'delete_formatif' : 'update_formatif'
+  );
+  if (!guard.allowed) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'FINALIZED_SCORE_LOCKED',
+      message: guard.reason || 'Nilai siswa berstatus Final dan terkunci.',
+      updated: data,
+    };
+  }
+
+  const normalizedScore = normalizeValidatedScoreValue(rawScore);
+  if (!normalizedScore.valid) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'INVALID_SCORE',
+      message: 'Skor formatif tidak valid. Nilai harus berupa angka 0 sampai 100 atau kosong.',
+      updated: data,
+    };
+  }
+
+  const activeBobot = normalizeBobotKebijakan(data.bobotNilai || DEFAULT_BOBOT_NILAI);
+  const updatedNilai = data.daftarNilai.map((item) => {
+    if (item.siswaId !== siswaId) return item;
+    const newFormatif = setFormatifScoreForTP(item.nilaiFormatif, tp, normalizedScore.value);
+    const { na, predikat, statusNilai } = computeNilaiAkhir(
+      newFormatif,
+      item.nilaiSTS,
+      item.nilaiSAS,
+      tpList,
+      activeBobot,
+      item.nilaiPraktik
+    );
+    const deskripsi = generateAutoDeskripsiRapor(newFormatif, tpList, item.nama, {
+      bobotPolicy: activeBobot,
+      schoolProfile: options?.schoolProfile,
+      nilaiSTS: item.nilaiSTS,
+      nilaiSAS: item.nilaiSAS,
+      nilaiPraktik: item.nilaiPraktik,
+      buktiAsesmenSubTP: item.buktiAsesmenSubTP,
+      riwayatRemedial: item.riwayatRemedial,
+    });
+    return {
+      ...item,
+      nilaiFormatif: newFormatif,
+      nilaiAkhir: na,
+      predikatKKTP: predikat,
+      statusNilai,
+      statusRapor: (statusNilai === 'lengkap' ? 'draf' : 'belum_lengkap') as StatusFinalisasiRapor,
+      deskripsiRapor: deskripsi,
+    };
+  });
+
+  return {
+    ok: true,
+    blocked: false,
+    message: isDelete
+      ? `Nilai formatif ${tp.kode} untuk ${target.nama} dikosongkan.`
+      : `Nilai formatif ${tp.kode} untuk ${target.nama} disimpan.`,
+    updated: {
+      ...data,
+      daftarNilai: updatedNilai,
+    },
+    affectedSiswaIds: [siswaId],
+  };
+}
+
+export function updateStudentSumatifScoreSafely(
+  data: KelasHarianData,
+  siswaId: string,
+  type: 'STS' | 'SAS' | 'PRAKTIK',
+  rawScore: number | null | undefined,
+  tpList: CustomTPItem[],
+  options?: { schoolProfile?: Pick<SchoolProfile, 'kktpMinTuntas'> | null }
+): ScoreMutationResult {
+  const target = (data.daftarNilai || []).find((item) => item.siswaId === siswaId);
+  if (!target) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'STUDENT_NOT_FOUND',
+      message: `Data nilai siswa (${siswaId}) tidak ditemukan di kelas ini.`,
+      updated: data,
+    };
+  }
+
+  const isDelete = rawScore === null || rawScore === undefined;
+  const guard = checkScoreMutationAllowed(
+    target,
+    isDelete ? 'delete_sumatif' : 'update_sumatif'
+  );
+  if (!guard.allowed) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'FINALIZED_SCORE_LOCKED',
+      message: guard.reason || 'Nilai siswa berstatus Final dan terkunci.',
+      updated: data,
+    };
+  }
+
+  const normalizedScore = normalizeValidatedScoreValue(rawScore);
+  if (!normalizedScore.valid) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'INVALID_SCORE',
+      message: `Skor ${type} tidak valid. Nilai harus berupa angka 0 sampai 100 atau kosong.`,
+      updated: data,
+    };
+  }
+
+  const activeBobot = normalizeBobotKebijakan(data.bobotNilai || DEFAULT_BOBOT_NILAI);
+  const updatedNilai = data.daftarNilai.map((item) => {
+    if (item.siswaId !== siswaId) return item;
+    const newSTS = type === 'STS' ? normalizedScore.value : item.nilaiSTS;
+    const newSAS = type === 'SAS' ? normalizedScore.value : item.nilaiSAS;
+    const newPraktik = type === 'PRAKTIK' ? normalizedScore.value : item.nilaiPraktik;
+
+    const { na, predikat, statusNilai } = computeNilaiAkhir(
+      item.nilaiFormatif,
+      newSTS,
+      newSAS,
+      tpList,
+      activeBobot,
+      newPraktik
+    );
+    const deskripsi = generateAutoDeskripsiRapor(item.nilaiFormatif, tpList, item.nama, {
+      bobotPolicy: activeBobot,
+      schoolProfile: options?.schoolProfile,
+      nilaiSTS: newSTS,
+      nilaiSAS: newSAS,
+      nilaiPraktik: newPraktik,
+      buktiAsesmenSubTP: item.buktiAsesmenSubTP,
+      riwayatRemedial: item.riwayatRemedial,
+    });
+
+    return {
+      ...item,
+      nilaiSTS: newSTS,
+      nilaiSAS: newSAS,
+      nilaiPraktik: newPraktik,
+      nilaiAkhir: na,
+      predikatKKTP: predikat,
+      statusNilai,
+      statusRapor: (statusNilai === 'lengkap' ? 'draf' : 'belum_lengkap') as StatusFinalisasiRapor,
+      deskripsiRapor: deskripsi,
+    };
+  });
+
+  return {
+    ok: true,
+    blocked: false,
+    message: isDelete
+      ? `Nilai ${type} untuk ${target.nama} dikosongkan.`
+      : `Nilai ${type} untuk ${target.nama} disimpan.`,
+    updated: {
+      ...data,
+      daftarNilai: updatedNilai,
+    },
+    affectedSiswaIds: [siswaId],
+  };
+}
+
+export function deleteStudentScoreSafely(
+  data: KelasHarianData,
+  siswaId: string,
+  target:
+    | { kind: 'formatif'; tp: Pick<CustomTPItem, 'id' | 'kode' | 'materiPokok' | 'kktpMinTuntas' | 'subTP'> }
+    | { kind: 'sumatif'; component: 'STS' | 'SAS' | 'PRAKTIK' },
+  tpList: CustomTPItem[],
+  options?: { schoolProfile?: Pick<SchoolProfile, 'kktpMinTuntas'> | null }
+): ScoreMutationResult {
+  if (target.kind === 'formatif') {
+    return updateStudentFormatifScoreSafely(data, siswaId, target.tp, null, tpList, options);
+  }
+  return updateStudentSumatifScoreSafely(data, siswaId, target.component, null, tpList, options);
+}
+
+export function updateClassBobotPolicySafely(
+  data: KelasHarianData,
+  draftBobot: BobotNilaiKebijakan,
+  tpList: CustomTPItem[],
+  options?: { schoolProfile?: Pick<SchoolProfile, 'kktpMinTuntas'> | null }
+): ScoreMutationResult {
+  const bobotCheck = validateBobotKebijakan(draftBobot);
+  if (!bobotCheck.valid) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'INVALID_WEIGHT_POLICY',
+      message: bobotCheck.message || 'Total bobot harus 100%.',
+      updated: data,
+    };
+  }
+
+  const skippedFinalizedSiswaIds: string[] = [];
+  const affectedSiswaIds: string[] = [];
+
+  const recalculated = data.daftarNilai.map((item) => {
+    if (isNilaiItemFinalized(item)) {
+      skippedFinalizedSiswaIds.push(item.siswaId);
+      return item;
+    }
+    affectedSiswaIds.push(item.siswaId);
+    const { na, predikat, statusNilai } = computeNilaiAkhir(
+      item.nilaiFormatif,
+      item.nilaiSTS,
+      item.nilaiSAS,
+      tpList,
+      draftBobot,
+      item.nilaiPraktik
+    );
+    return {
+      ...item,
+      nilaiAkhir: na,
+      predikatKKTP: predikat,
+      statusNilai,
+      statusRapor: (statusNilai === 'lengkap' ? 'draf' : 'belum_lengkap') as StatusFinalisasiRapor,
+      deskripsiRapor: generateAutoDeskripsiRapor(item.nilaiFormatif, tpList, item.nama, {
+        bobotPolicy: draftBobot,
+        schoolProfile: options?.schoolProfile,
+        nilaiSTS: item.nilaiSTS,
+        nilaiSAS: item.nilaiSAS,
+        nilaiPraktik: item.nilaiPraktik,
+        buktiAsesmenSubTP: item.buktiAsesmenSubTP,
+        riwayatRemedial: item.riwayatRemedial,
+      }),
+    };
+  });
+
+  const lockNote =
+    skippedFinalizedSiswaIds.length > 0
+      ? ` (${skippedFinalizedSiswaIds.length} rapor Final tetap dikunci dan tidak diubah).`
+      : '';
+
+  return {
+    ok: true,
+    blocked: false,
+    message: `Kebijakan bobot & KKTP diperbarui${lockNote}`,
+    updated: {
+      ...data,
+      bobotNilai: draftBobot,
+      daftarNilai: recalculated,
+    },
+    affectedSiswaIds,
+    skippedFinalizedSiswaIds,
+  };
+}
+
+export function addStudentEvidenceSafely(
+  data: KelasHarianData,
+  siswaId: string,
+  entry: BuktiAsesmenSubTP,
+  tpList: CustomTPItem[],
+  options?: { schoolProfile?: Pick<SchoolProfile, 'kktpMinTuntas'> | null }
+): ScoreMutationResult {
+  const target = (data.daftarNilai || []).find((item) => item.siswaId === siswaId);
+  if (!target) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'STUDENT_NOT_FOUND',
+      message: `Data nilai siswa (${siswaId}) tidak ditemukan di kelas ini.`,
+      updated: data,
+    };
+  }
+
+  const guard = checkScoreMutationAllowed(target, 'add_initial_evidence', {
+    isNonDestructiveReassessment: entry.peranBukti === 'reassessment',
+  });
+  if (!guard.allowed) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'FINALIZED_SCORE_LOCKED',
+      message: guard.reason || 'Rapor siswa berstatus Final sehingga bukti asesmen awal terkunci.',
+      updated: data,
+    };
+  }
+
+  const activeBobot = normalizeBobotKebijakan(data.bobotNilai || DEFAULT_BOBOT_NILAI);
+  const updatedNilai = data.daftarNilai.map((item) => {
+    if (item.siswaId !== siswaId) return item;
+    const nextEvidences = [...(item.buktiAsesmenSubTP || []), entry];
+    return {
+      ...item,
+      buktiAsesmenSubTP: nextEvidences,
+      deskripsiRapor: isNilaiItemFinalized(item)
+        ? item.deskripsiRapor
+        : generateAutoDeskripsiRapor(item.nilaiFormatif, tpList, item.nama, {
+            bobotPolicy: activeBobot,
+            schoolProfile: options?.schoolProfile,
+            nilaiSTS: item.nilaiSTS,
+            nilaiSAS: item.nilaiSAS,
+            nilaiPraktik: item.nilaiPraktik,
+            buktiAsesmenSubTP: nextEvidences,
+            riwayatRemedial: item.riwayatRemedial,
+          }),
+    };
+  });
+
+  return {
+    ok: true,
+    blocked: false,
+    message: 'Bukti asesmen TP/Sub-TP disimpan.',
+    updated: {
+      ...data,
+      daftarNilai: updatedNilai,
+    },
+    affectedSiswaIds: [siswaId],
+  };
+}
+
+export function removeStudentEvidenceSafely(
+  data: KelasHarianData,
+  siswaId: string,
+  evidenceId: string
+): ScoreMutationResult {
+  const target = (data.daftarNilai || []).find((item) => item.siswaId === siswaId);
+  if (!target) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'STUDENT_NOT_FOUND',
+      message: `Data nilai siswa (${siswaId}) tidak ditemukan di kelas ini.`,
+      updated: data,
+    };
+  }
+
+  const guard = checkScoreMutationAllowed(target, 'delete_evidence');
+  if (!guard.allowed) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'FINALIZED_SCORE_LOCKED',
+      message: guard.reason || 'Rapor siswa berstatus Final terkunci sehingga bukti tidak dapat dihapus.',
+      updated: data,
+    };
+  }
+
+  const protection = isEvidenceProtectedFromDeletion(target, evidenceId);
+  if (protection.protected) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'EVIDENCE_PROTECTED',
+      message: protection.reason || 'Bukti penilaian ini dilindungi dan tidak dapat dihapus.',
+      updated: data,
+    };
+  }
+
+  const updatedNilai = data.daftarNilai.map((item) => {
+    if (item.siswaId !== siswaId) return item;
+    return {
+      ...item,
+      buktiAsesmenSubTP: (item.buktiAsesmenSubTP || []).filter((e) => e.id !== evidenceId),
+    };
+  });
+
+  return {
+    ok: true,
+    blocked: false,
+    message: 'Bukti asesmen dihapus.',
+    updated: {
+      ...data,
+      daftarNilai: updatedNilai,
+    },
+    affectedSiswaIds: [siswaId],
+  };
+}
+
+export function reopenFinalizedERaporStudent(
+  data: KelasHarianData,
+  siswaId: string,
+  tpList: CustomTPItem[],
+  options?: {
+    requireFinalized?: boolean;
+    reason?: string;
+    preserveStatusAsDraftWhenConsolidated?: boolean;
+  }
+): ScoreMutationResult {
+  const target = (data.daftarNilai || []).find((item) => item.siswaId === siswaId);
+  if (!target) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'STUDENT_NOT_FOUND',
+      message: `Data siswa (${siswaId}) tidak ditemukan.`,
+      updated: data,
+    };
+  }
+
+  if (options?.requireFinalized && target.statusRapor !== 'final') {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'NOT_FINALIZED',
+      message: `Data nilai ${target.nama} saat ini tidak berstatus Final.`,
+      updated: data,
+    };
+  }
+
+  if (options?.reason !== undefined && options.reason.trim().length === 0) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'REOPEN_REASON_REQUIRED',
+      message: 'Alasan pembukaan kembali finalisasi wajib diisi.',
+      updated: data,
+    };
+  }
+
+  const studentObj = (data.daftarSiswa || []).find((s) => s.id === siswaId);
+  const summary = computeERaporStudentSummary(
+    studentObj,
+    target,
+    data.daftarPresensi,
+    tpList,
+    data.bobotNilai
+  );
+
+  const updatedNilai = data.daftarNilai.map((row) => {
+    if (row.siswaId !== siswaId) return row;
+    return {
+      ...row,
+      statusRapor: (
+        summary.canFinalize || options?.preserveStatusAsDraftWhenConsolidated
+          ? 'draf'
+          : 'belum_lengkap'
+      ) as StatusFinalisasiRapor,
+      finalizedAt: undefined,
+    };
+  });
+
+  return {
+    ok: true,
+    blocked: false,
+    message: `Kunci e-Rapor ${target.nama} dibuka kembali ke mode Draf.`,
+    updated: {
+      ...data,
+      daftarNilai: updatedNilai,
+    },
+    affectedSiswaIds: [siswaId],
+  };
+}
+
+export function applyValidatedStudentRosterImport(
+  currentData: KelasHarianData,
+  incomingStudents: SiswaItem[],
+  tpList: CustomTPItem[],
+  options?: {
+    mode?: RosterImportMode;
+    resetExistingScores?: boolean;
+    initializeEmptyScores?: boolean;
+    manualResolutions?: Record<number, StudentManualResolutionChoice>;
+  }
+): {
+  ok: boolean;
+  blocked: boolean;
+  code?: 'AMBIGUOUS_STUDENT_IDENTITY' | 'FINALIZED_SCORE_LOCKED';
+  updated: KelasHarianData;
+  resolution: RosterIdentityResolutionResult;
+  message: string;
+} {
+  const mode: RosterImportMode = options?.mode === 'merge' ? 'merge' : 'replace';
+  const resetScores = mode === 'merge' ? false : Boolean(options?.resetExistingScores);
+  const isSimulated = isKelasHarianSimulated(currentData);
+
+  const resolution = resolveStudentRosterImport(
+    incomingStudents,
+    currentData.daftarSiswa || [],
+    {
+      mode,
+      existingArchived: currentData.archivedSiswa || [],
+      isExistingSimulated: isSimulated,
+      manualResolutions: options?.manualResolutions,
+    }
+  );
+
+  if (!resolution.canApplySafely || resolution.resolvedStudents.length === 0) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'AMBIGUOUS_STUDENT_IDENTITY',
+      updated: currentData,
+      resolution,
+      message:
+        resolution.errors[0] ||
+        'Impor roster ditahan karena identitas siswa belum dapat dipastikan secara aman.',
+    };
+  }
+
+  if (resetScores && !isSimulated) {
+    const finalizedStudent = (currentData.daftarNilai || []).find(isNilaiItemFinalized);
+    if (finalizedStudent) {
+      return {
+        ok: false,
+        blocked: true,
+        code: 'FINALIZED_SCORE_LOCKED',
+        updated: currentData,
+        resolution,
+        message: `Reset nilai saat impor roster ditolak karena siswa "${finalizedStudent.nama}" memiliki rapor berstatus Final.`,
+      };
+    }
+  }
+
+  const finalRoster =
+    mode === 'merge'
+      ? [...(currentData.daftarSiswa || []), ...resolution.resolvedStudents]
+      : resolution.resolvedStudents;
+
+  const updated = applyNewStudentRoster(
+    currentData,
+    finalRoster,
+    tpList,
+    resetScores,
+    {
+      source: 'user_imported',
+      initializeEmptyScores: options?.initializeEmptyScores ?? true,
+    }
+  );
+
+  return {
+    ok: true,
+    blocked: false,
+    updated,
+    resolution,
+    message:
+      mode === 'merge'
+        ? `${resolution.resolvedStudents.length} siswa baru ditambahkan dengan ID stabil.`
+        : `${resolution.resolvedStudents.length} siswa diterapkan (${resolution.matchedCount} ID lama dipertahankan, ${resolution.newCount} siswa baru).`,
   };
 }

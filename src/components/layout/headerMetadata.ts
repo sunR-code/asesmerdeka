@@ -83,6 +83,12 @@ export function getTabHeaderInfo(
         title: 'Buku nilai asesmen',
         subtitle: `Kelas ${schoolProfile.rombelAktif} · ${schoolProfile.mataPelajaranUtama}`,
       };
+    case 'rekap_nilai':
+      return {
+        section: 'Kelas Harian',
+        title: 'Rekap nilai',
+        subtitle: `Kelas ${schoolProfile.rombelAktif} · ${schoolProfile.mataPelajaranUtama} · ${semesterLabel}`,
+      };
     case 'rapor':
       return {
         section: 'Kelas Harian',

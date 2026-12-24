@@ -1553,4 +1553,330 @@ describe('Task 12.4.6 — Cloud Sync Payload Reliability, Chunking, Delta Sync &
       expect(getCloudSyncUiStatus()).toBe('synced');
     });
   });
+
+  describe('4. Ambiguous Commit Recovery, Body-Read Timeout & Quota Hardening (Fase 1 Opsi B)', () => {
+    it('Case 1a & 1b: recovers cleanly from HTTP 200 with unreadable JSON body after server commits Rev N+1 (both identical retry and subsequent edit)', async () => {
+      const lic = await issueAndActivateTestLicense('DEV-SAME-OPSI-B', 'OPSIB1');
+      const profile = makeSyntheticProfile({ schoolId: 'sch_opsi_b_1' });
+      populateWorkspaceFixture({
+        profile,
+        tpCount: 5,
+        modulCount: 1,
+        modulMeetings: 4,
+        lkpdCount: 1,
+        studentCount: 5,
+      });
+
+      // Seed Rev #1 cleanly
+      const rev1 = await pushWorkspaceToCloud(lic);
+      expect(rev1.ok).toBe(true);
+      expect(rev1.revision).toBe(1);
+
+      // Edit A -> D2; server commits Rev #2, then response .json() rejects (aborted/truncated body)
+      saveSchoolProfile({ ...profile, kotaSekolah: 'Bandung Edit A' });
+      const wrappedFetch = globalThis.fetch;
+      let corruptOnce = true;
+      let capturedRequestIds: string[] = [];
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        if (urlStr === '/api/cloud-sync' && init?.body) {
+          const parsed = JSON.parse(String(init.body)) as Record<string, unknown>;
+          if (parsed.action === 'push_delta' || parsed.action === 'push') {
+            if (typeof parsed.requestId === 'string') {
+              capturedRequestIds.push(parsed.requestId);
+            }
+            const realRes = await wrappedFetch(input, init);
+            if (corruptOnce) {
+              corruptOnce = false;
+              expect(realRes.ok).toBe(true);
+              return {
+                ok: true,
+                status: 200,
+                json: async () => {
+                  throw new SyntaxError('Unexpected end of JSON input');
+                },
+              } as unknown as Response;
+            }
+            return realRes;
+          }
+        }
+        return wrappedFetch(input, init);
+      }) as typeof fetch;
+
+      try {
+        const ambiguousA = await pushWorkspaceToCloud(lic);
+        expect(ambiguousA.ok).toBe(false);
+        expect(getCloudSyncUiStatus()).toBe('sync_error');
+
+        // Case 1a: retry without further edits reuses requestId -> 200 idempotent rev #2
+        const retryA = await pushWorkspaceToCloud(lic);
+        expect(retryA.ok).toBe(true);
+        expect(retryA.idempotent).toBe(true);
+        expect(retryA.revision).toBe(2);
+        expect(capturedRequestIds.length).toBeGreaterThanOrEqual(2);
+        expect(capturedRequestIds[1]).toBe(capturedRequestIds[0]);
+        expect(getCloudSyncUiStatus()).toBe('synced');
+        expect(getPendingCloudConflict()).toBeNull();
+
+        // Case 1b: exact step_49 -> step_57 sequence (edit B happens BEFORE retry of ambiguous commit Rev #3)
+        saveSchoolProfile({ ...profile, kotaSekolah: 'Bandung Edit B1' });
+        corruptOnce = true;
+        capturedRequestIds = [];
+        const ambiguousB1 = await pushWorkspaceToCloud(lic);
+        expect(ambiguousB1.ok).toBe(false);
+        expect(getCloudSyncUiStatus()).toBe('sync_error');
+        expect(getWorkspaceBaseRevision(lic, '')).toBe(2);
+
+        // User edits again BEFORE retrying ambiguous Rev #3
+        saveSchoolProfile({ ...profile, kotaSekolah: 'Bandung Edit B2' });
+        const pushB2 = await pushWorkspaceToCloud(lic);
+        expect(pushB2.ok).toBe(true);
+        expect(pushB2.conflict).toBeUndefined();
+        expect(pushB2.revision).toBe(4);
+        expect(getWorkspaceBaseRevision(lic, '')).toBe(4);
+        expect(getCloudSyncUiStatus()).toBe('synced');
+        expect(getPendingCloudConflict()).toBeNull();
+        expect(getSchoolProfile().kotaSekolah).toBe('Bandung Edit B2');
+      } finally {
+        globalThis.fetch = wrappedFetch;
+      }
+    });
+
+    it('Case 2: still raises HTTP 409 conflict for second tab same-device, different device, or newer server revision', async () => {
+      const lic = await issueAndActivateTestLicense('DEV-SAME-TAB1', 'OPSIB2');
+      const profile = makeSyntheticProfile({ schoolId: 'sch_opsi_b_2' });
+      populateWorkspaceFixture({
+        profile,
+        tpCount: 4,
+        modulCount: 1,
+        modulMeetings: 2,
+        lkpdCount: 1,
+        studentCount: 4,
+      });
+
+      const rev1 = await pushWorkspaceToCloud(lic);
+      expect(rev1.ok).toBe(true);
+      expect(rev1.revision).toBe(1);
+
+      // Sub-case 2a: same deviceId from a second tab commits Rev #2 with unknown digest
+      const serverEntriesFromTab2 = {
+        ...collectWorkspaceSyncEntries(),
+        asesmerdeka_school_profile_v2: { ...profile, kotaSekolah: 'Surabaya Tab 2' },
+      };
+      const tab2Res = await invokeCloudSyncApi({
+        action: 'push',
+        licenseCode: lic,
+        deviceId: 'DEV-SAME-TAB1',
+        baseRevision: 1,
+        requestId: 'req-tab-2',
+        entries: encodeEntriesForCloudSync(serverEntriesFromTab2),
+      });
+      expect(tab2Res.statusCode).toBe(200);
+      expect(tab2Res.body.revision).toBe(2);
+
+      saveSchoolProfile({ ...profile, kotaSekolah: 'Bandung Tab 1' });
+      const conflictTab2 = await pushWorkspaceToCloud(lic);
+      expect(conflictTab2.ok).toBe(false);
+      expect(conflictTab2.conflict).toBe(true);
+      expect(conflictTab2.serverRevision).toBe(2);
+      expect(getPendingCloudConflict()).not.toBeNull();
+
+      // Clear conflict for sub-case 2b (different device with matching digest must NOT auto-recover)
+      localStorage.removeItem('asesmerdeka_cloud_pending_conflict_v1');
+      const otherProfile = { ...profile, kotaSekolah: 'Medan Other Device' };
+      const otherEntries = {
+        ...collectWorkspaceSyncEntries(),
+        asesmerdeka_school_profile_v2: otherProfile,
+      };
+      // Seed pending uncertain push matching current local edit digest from Rev #2 -> #3,
+      // but server Rev #3 was committed by DEV-OTHER
+      localStorage.setItem(
+        'asesmerdeka_cloud_base_revision_map_v1',
+        JSON.stringify({ [`${lic}::MAIN`]: 2 })
+      );
+      localStorage.setItem(
+        'asesmerdeka_cloud_uncertain_push_map_v1',
+        JSON.stringify({
+          [`${lic}::MAIN`]: {
+            scope: `${lic}::MAIN`,
+            deviceId: 'DEV-SAME-TAB1',
+            requestId: 'req-uncertain-other',
+            baseRevision: 2,
+            workspaceDigest: computeCanonicalDigestHex(otherEntries),
+            entryDigests: {},
+            entryCount: Object.keys(otherEntries).length,
+            recordedAt: new Date().toISOString(),
+          },
+        })
+      );
+      const otherDevRes = await invokeCloudSyncApi({
+        action: 'push',
+        licenseCode: lic,
+        deviceId: 'DEV-OTHER-99',
+        baseRevision: 2,
+        requestId: 'req-other-dev',
+        entries: encodeEntriesForCloudSync(otherEntries),
+      });
+      expect(otherDevRes.statusCode).toBe(200);
+      expect(otherDevRes.body.revision).toBe(3);
+
+      saveSchoolProfile({ ...profile, kotaSekolah: 'Yogyakarta Local Conflict' });
+      const conflictOther = await pushWorkspaceToCloud(lic);
+      expect(conflictOther.ok).toBe(false);
+      expect(conflictOther.conflict).toBe(true);
+      expect(conflictOther.serverRevision).toBe(3);
+      expect(getPendingCloudConflict()).not.toBeNull();
+
+      // Sub-case 2c: same deviceId but server is at Rev #5 (newer than expected Rev #4)
+      localStorage.removeItem('asesmerdeka_cloud_pending_conflict_v1');
+      const rev4Entries = {
+        ...collectWorkspaceSyncEntries(),
+        asesmerdeka_school_profile_v2: { ...profile, kotaSekolah: 'Semarang Rev 4' },
+      };
+      const rev4 = await invokeCloudSyncApi({
+        action: 'push',
+        licenseCode: lic,
+        deviceId: 'DEV-SAME-TAB1',
+        baseRevision: 3,
+        requestId: 'req-rev-4',
+        entries: encodeEntriesForCloudSync(rev4Entries),
+      });
+      expect(rev4.statusCode).toBe(200);
+      expect(rev4.body.revision).toBe(4);
+      const rev5Entries = {
+        ...collectWorkspaceSyncEntries(),
+        asesmerdeka_school_profile_v2: { ...profile, kotaSekolah: 'Semarang Rev 5' },
+      };
+      const rev5 = await invokeCloudSyncApi({
+        action: 'push',
+        licenseCode: lic,
+        deviceId: 'DEV-SAME-TAB1',
+        baseRevision: 4,
+        requestId: 'req-rev-5',
+        entries: encodeEntriesForCloudSync(rev5Entries),
+      });
+      expect(rev5.statusCode).toBe(200);
+      expect(rev5.body.revision).toBe(5);
+
+      localStorage.setItem(
+        'asesmerdeka_cloud_base_revision_map_v1',
+        JSON.stringify({ [`${lic}::MAIN`]: 3 })
+      );
+      localStorage.setItem(
+        'asesmerdeka_cloud_uncertain_push_map_v1',
+        JSON.stringify({
+          [`${lic}::MAIN`]: {
+            scope: `${lic}::MAIN`,
+            deviceId: 'DEV-SAME-TAB1',
+            requestId: 'req-uncertain-rev4',
+            baseRevision: 3,
+            workspaceDigest: computeCanonicalDigestHex(rev5Entries),
+            entryDigests: {},
+            entryCount: Object.keys(rev5Entries).length,
+            recordedAt: new Date().toISOString(),
+          },
+        })
+      );
+      const conflictNewer = await pushWorkspaceToCloud(lic);
+      expect(conflictNewer.ok).toBe(false);
+      expect(conflictNewer.conflict).toBe(true);
+      expect(conflictNewer.serverRevision).toBe(5);
+      expect(getPendingCloudConflict()).not.toBeNull();
+    });
+
+    it('Case 3: clears fetch timeout once response headers arrive so body read does not abort at timeoutMs', async () => {
+      const lic = await issueAndActivateTestLicense('DEV-TIMEOUT-BODY', 'OPSIB3');
+      const profile = makeSyntheticProfile({ schoolId: 'sch_opsi_b_3' });
+      populateWorkspaceFixture({
+        profile,
+        tpCount: 4,
+        modulCount: 1,
+        modulMeetings: 2,
+        lkpdCount: 1,
+        studentCount: 4,
+      });
+
+      const wrappedFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        if (urlStr === '/api/cloud-sync') {
+          await new Promise((r) => setTimeout(r, 40));
+          const realRes = await wrappedFetch(input, init);
+          const payload = await realRes.json();
+          return {
+            ok: realRes.ok,
+            status: realRes.status,
+            json: async () => {
+              await new Promise((r) => setTimeout(r, 40));
+              if (init?.signal?.aborted) {
+                const err = new Error('The operation was aborted.');
+                err.name = 'AbortError';
+                throw err;
+              }
+              return payload;
+            },
+          } as unknown as Response;
+        }
+        return wrappedFetch(input, init);
+      }) as typeof fetch;
+
+      try {
+        const res = await pushWorkspaceToCloud(lic, '', { timeoutMs: 60 });
+        expect(res.ok).toBe(true);
+        expect(res.timedOut).toBeUndefined();
+        expect(res.revision).toBe(1);
+        expect(getCloudSyncUiStatus()).toBe('synced');
+      } finally {
+        globalThis.fetch = wrappedFetch;
+      }
+    });
+
+    it('Case 4: evicts optional base snapshot cache on QuotaExceededError so baseRevision persists and prevents self-409', async () => {
+      const lic = await issueAndActivateTestLicense('DEV-QUOTA-1', 'OPSIB4');
+      const profile = makeSyntheticProfile({ schoolId: 'sch_opsi_b_4' });
+      populateWorkspaceFixture({
+        profile,
+        tpCount: 4,
+        modulCount: 1,
+        modulMeetings: 2,
+        lkpdCount: 1,
+        studentCount: 4,
+      });
+
+      // Seed heavy optional snapshot cache
+      localStorage.setItem(
+        'asesmerdeka_cloud_base_snapshot_map_v1',
+        JSON.stringify({ stale_scope: { blob: 'x'.repeat(20_000) } })
+      );
+
+      const origSetItem = localStorage.setItem.bind(localStorage);
+      let quotaTriggered = false;
+      vi.spyOn(localStorage, 'setItem').mockImplementation((k: string, v: string) => {
+        if (
+          k === 'asesmerdeka_cloud_base_revision_map_v1' &&
+          localStorage.getItem('asesmerdeka_cloud_base_snapshot_map_v1') !== null
+        ) {
+          quotaTriggered = true;
+          const err = new DOMException('Quota exceeded', 'QuotaExceededError');
+          throw err;
+        }
+        origSetItem(k, v);
+      });
+
+      const first = await pushWorkspaceToCloud(lic);
+      expect(first.ok).toBe(true);
+      expect(first.revision).toBe(1);
+      expect(quotaTriggered).toBe(true);
+      expect(getWorkspaceBaseRevision(lic, '')).toBe(1);
+
+      // Next edit pushes cleanly with baseRevision = 1 -> revision = 2 (no self-409!)
+      saveSchoolProfile({ ...profile, kotaSekolah: 'Malang After Quota Evict' });
+      const second = await pushWorkspaceToCloud(lic);
+      expect(second.ok).toBe(true);
+      expect(second.conflict).toBeUndefined();
+      expect(second.revision).toBe(2);
+      expect(getWorkspaceBaseRevision(lic, '')).toBe(2);
+      expect(getPendingCloudConflict()).toBeNull();
+    });
+  });
 });

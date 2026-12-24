@@ -31,8 +31,11 @@ import {
   finalizeClassERapor,
   finalizeERaporStudent,
   generateAutoDeskripsiRapor,
+  isKelasHarianSimulated,
+  isNilaiItemFinalized,
   loadDemoKelasHarianData,
   normalizeBobotKebijakan,
+  reopenFinalizedERaporStudent,
   type ERaporStudentSummary,
 } from '../../utils/kelasHarianStorage';
 import { computeDynamicKKTPBands } from '../../utils/learningMasteryEngine';
@@ -295,6 +298,16 @@ export const AutoDeskripsiRaporTab: React.FC<AutoDeskripsiRaporTabProps> = ({
     summary: ERaporStudentSummary,
     targetStatus: StatusFinalisasiRapor
   ) => {
+    if (targetStatus === 'draf' && isNilaiItemFinalized(item)) {
+      const res = reopenFinalizedERaporStudent(kelasHarian, item.siswaId, tpList);
+      if (res.blocked) {
+        onToast(res.message);
+        return;
+      }
+      onUpdateKelasHarian(res.updated);
+      onToast(res.message);
+      return;
+    }
     const updatedNilai = kelasHarian.daftarNilai.map((row) => {
       if (row.siswaId !== item.siswaId) return row;
       if (targetStatus === 'draf') {
@@ -1178,6 +1191,8 @@ export const AutoDeskripsiRaporTab: React.FC<AutoDeskripsiRaporTabProps> = ({
         currentCount={kelasHarian.daftarSiswa.length}
         rombelName={schoolProfile.rombelAktif}
         existingStudents={kelasHarian.daftarSiswa}
+        existingArchivedStudents={kelasHarian.archivedSiswa}
+        isExistingSimulated={isKelasHarianSimulated(kelasHarian)}
       />
     </div>
   );

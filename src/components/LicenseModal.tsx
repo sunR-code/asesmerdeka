@@ -15,10 +15,12 @@ import {
   Users,
   ArrowLeft,
   Info,
+  LogOut,
 } from 'lucide-react';
 import type { UserQuota } from '../types/assessment';
 import {
   activateLicense,
+  deactivateLicenseOnThisDevice,
   saveGeminiKey,
   getSavedGeminiKey,
   getConfiguredIndividuMaxDevices,
@@ -139,6 +141,8 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   const [copiedLicenseKey, setCopiedLicenseKey] = useState(false);
   const [isActivating, setIsActivating] = useState(false);
   const [showChangeLicense, setShowChangeLicense] = useState(false);
+  const [confirmLogoutDevice, setConfirmLogoutDevice] = useState(false);
+  const [showOptionalIndividualPinInput, setShowOptionalIndividualPinInput] = useState(false);
 
   const [selectedPlanId, setSelectedPlanId] = useState<OneTimePlanId>('pro_individu');
   const [whatsAppModalPlanId, setWhatsAppModalPlanId] = useState<OneTimePlanId | null>(
@@ -183,6 +187,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   useEffect(() => {
     if (!isOpen) {
       setWhatsAppModalPlanId(null);
+      setConfirmLogoutDevice(false);
       return;
     }
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -312,6 +317,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
         onUpdateQuota(res.quota);
         setLicenseInput('');
         setShowChangeLicense(false);
+        setConfirmLogoutDevice(false);
         if (teacherPinInput.trim()) {
           saveTeacherSyncPin(teacherPinInput.trim());
         }
@@ -332,10 +338,21 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
             text: `${res.message} ${pullRes.message} Selesaikan verifikasi PIN pada panel pemulihan di bawah (lisensi Anda tetap aktif).`,
             isError: true,
           });
+        } else if (!pullRes.ok) {
+          if (pullRes.statusCode === 403) {
+            setShowOptionalIndividualPinInput(true);
+          }
+          setStatusMessage({
+            text: `${res.message} (${pullRes.message})`,
+            isError: true,
+          });
         } else {
-          // Jika belum ada data di cloud, unggah data perangkat saat ini sebagai data awal lisensi
+          // Hanya unggah data awal jika Cloud memang belum memiliki riwayat (pullRes.ok && !pullRes.found)
           const pushRes = await pushWorkspaceToCloud(trimmed, teacherPinInput.trim());
           refreshCloudSyncSnapshot();
+          if (pushRes.statusCode === 403) {
+            setShowOptionalIndividualPinInput(true);
+          }
           if (pushRes.conflict) {
             setStatusMessage({
               text: `${res.message} Konflik sinkronisasi terdeteksi! Silakan pilih strategi penggabungan pada Panel Resolusi Konflik di bawah.`,
@@ -911,25 +928,75 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                       </div>
                     )}
 
-                    {(quota.tier === 'sekolah' ||
-                      quota.tier === 'sekolah_pro' ||
-                      isSchoolCollectiveLicenseCode(quota.licenseKey)) && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <span style={{ fontSize: 11.5, fontWeight: 700, color: '#475569' }}>ID/PIN Pribadi Guru:</span>
-                        <input
-                          type="password"
-                          autoComplete="off"
-                          className="form-input"
-                          placeholder="Misal: FAJAR88"
-                          value={teacherPinInput}
-                          onChange={(e) => {
-                            setTeacherPinInput(e.target.value);
-                            saveTeacherSyncPin(e.target.value);
-                          }}
-                          style={{ fontSize: 12, padding: '5px 10px', maxWidth: 180 }}
-                        />
-                      </div>
-                    )}
+                    {(() => {
+                      const isSchoolLicenseActive =
+                        quota.tier === 'sekolah' ||
+                        quota.tier === 'sekolah_pro' ||
+                        isSchoolCollectiveLicenseCode(quota.licenseKey);
+                      const shouldShowCloudPinInput =
+                        isSchoolLicenseActive ||
+                        showOptionalIndividualPinInput ||
+                        teacherPinInput.trim().length > 0 ||
+                        lastSyncErrorDetail?.statusCode === 403;
+
+                      if (!shouldShowCloudPinInput) {
+                        return (
+                          <div style={{ display: 'flex', alignItems: 'center' }}>
+                            <button
+                              type="button"
+                              data-testid="cloud-sync-show-optional-pin-btn"
+                              onClick={() => setShowOptionalIndividualPinInput(true)}
+                              style={{
+                                background: 'transparent',
+                                border: 'none',
+                                padding: 0,
+                                fontSize: 11.5,
+                                fontWeight: 700,
+                                color: '#2563eb',
+                                cursor: 'pointer',
+                                textDecoration: 'underline',
+                              }}
+                            >
+                              Punya PIN Cloud Sync? Masukkan PIN
+                            </button>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: 11.5, fontWeight: 700, color: '#475569' }}>
+                              {isSchoolLicenseActive
+                                ? 'ID/PIN Pribadi Guru:'
+                                : 'PIN Cloud Sync (Opsional / Kunci Workspace):'}
+                            </span>
+                            <input
+                              type="password"
+                              autoComplete="off"
+                              data-testid="cloud-sync-teacher-pin-input"
+                              className="form-input"
+                              placeholder={
+                                isSchoolLicenseActive
+                                  ? 'Misal: FAJAR88'
+                                  : 'Masukkan PIN jika workspace dikunci PIN'
+                              }
+                              value={teacherPinInput}
+                              onChange={(e) => {
+                                setTeacherPinInput(e.target.value);
+                                saveTeacherSyncPin(e.target.value);
+                              }}
+                              style={{ fontSize: 12, padding: '5px 10px', maxWidth: 220 }}
+                            />
+                          </div>
+                          {!isSchoolLicenseActive && lastSyncErrorDetail?.statusCode === 403 && (
+                            <span style={{ fontSize: 11, color: '#b45309', lineHeight: 1.4 }}>
+                              Workspace Cloud pada lisensi ini sebelumnya dikunci PIN. Masukkan PIN Cloud Sync Anda lalu klik Simpan/Ambil Riwayat.
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       <button
@@ -940,6 +1007,9 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                           setIsSyncingCloud(true);
                           try {
                             const res = await pushWorkspaceToCloud(quota.licenseKey, teacherPinInput);
+                            if (!res.ok && res.statusCode === 403) {
+                              setShowOptionalIndividualPinInput(true);
+                            }
                             refreshCloudSyncSnapshot();
                             setStatusMessage({ text: res.message, isError: !res.ok });
                           } finally {
@@ -960,6 +1030,9 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                           setIsSyncingCloud(true);
                           try {
                             const res = await pullWorkspaceFromCloud(quota.licenseKey, teacherPinInput);
+                            if (!res.ok && res.statusCode === 403) {
+                              setShowOptionalIndividualPinInput(true);
+                            }
                             refreshCloudSyncSnapshot();
                             setStatusMessage({ text: res.message, isError: !res.ok });
                             if (res.ok && res.found && onRestoredFromCloud) {
@@ -1444,19 +1517,43 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                   </div>
                 )}
 
-                {/* 3. Tombol Selesai & Opsi Ganti Kode / Upgrade Paket (Tersembunyi Rapi Secara Default) */}
+                {/* 3. Tombol Selesai & Opsi Ganti Kode / Keluar Lisensi Lokal */}
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-                  <button
-                    type="button"
-                    onClick={() => setShowChangeLicense((prev) => !prev)}
-                    className="btn btn-outline btn-sm"
-                    style={{ fontSize: 11.5, color: '#475569' }}
-                  >
-                    <Key size={13} />
-                    {showChangeLicense
-                      ? 'Sembunyikan Opsi Ganti Kode / Paket Lain'
-                      : 'Ganti Kode Lisensi / Lihat Paket Sekolah'}
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowChangeLicense((prev) => !prev);
+                        setConfirmLogoutDevice(false);
+                      }}
+                      className="btn btn-outline btn-sm"
+                      style={{ fontSize: 11.5, color: '#475569' }}
+                    >
+                      <Key size={13} />
+                      {showChangeLicense
+                        ? 'Sembunyikan Opsi Ganti Kode / Paket Lain'
+                        : 'Ganti Kode Lisensi / Lihat Paket Sekolah'}
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="license-logout-device-btn"
+                      onClick={() => {
+                        setConfirmLogoutDevice((prev) => !prev);
+                        setShowChangeLicense(false);
+                      }}
+                      className="btn btn-outline btn-sm"
+                      style={{
+                        fontSize: 11.5,
+                        color: '#9f1239',
+                        borderColor: '#fecdd3',
+                        background: '#fff1f2',
+                      }}
+                    >
+                      <LogOut size={13} aria-hidden="true" />
+                      Keluar Lisensi di Perangkat Ini
+                    </button>
+                  </div>
 
                   <button
                     type="button"
@@ -1467,6 +1564,79 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                     ✓ Selesai & Lanjutkan Buat Perangkat Ajar
                   </button>
                 </div>
+
+                {confirmLogoutDevice && (
+                  <div
+                    data-testid="license-logout-confirm-panel"
+                    style={{
+                      background: '#fff1f2',
+                      border: '1px solid #fecdd3',
+                      borderRadius: 'var(--radius-md)',
+                      padding: '12px 14px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ fontSize: 12.5, fontWeight: 800, color: '#9f1239' }}>
+                      Konfirmasi Keluar Lisensi di Peramban Ini
+                    </div>
+                    <ul
+                      style={{
+                        margin: 0,
+                        paddingLeft: 18,
+                        fontSize: 11.5,
+                        color: '#881337',
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      <li>Peramban ini akan kembali ke <strong>Mode Pratinjau</strong>.</li>
+                      <li>
+                        Data sekolah, siswa, presensi, jurnal, nilai, dan bank soal lokal <strong>tetap aman</strong> (tidak dihapus).
+                      </li>
+                      <li>
+                        Demi kebijakan anti-berbagi, kuota perangkat pada server tetap tercatat; kode lisensi yang sama dapat diaktifkan kembali di perangkat ini kapan saja.
+                      </li>
+                    </ul>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmLogoutDevice(false)}
+                        className="btn btn-outline btn-sm"
+                        style={{ fontSize: 11.5, background: '#ffffff' }}
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="license-logout-confirm-btn"
+                        onClick={() => {
+                          saveTeacherSyncPin('');
+                          setTeacherPinInput('');
+                          const previewQuota = deactivateLicenseOnThisDevice();
+                          onUpdateQuota(previewQuota);
+                          setShowChangeLicense(false);
+                          setConfirmLogoutDevice(false);
+                          refreshCloudSyncSnapshot();
+                          setStatusMessage({
+                            text: 'Lisensi berhasil dinonaktifkan pada peramban ini (Mode Pratinjau). Data akademik lokal tetap aman dan tidak dihapus.',
+                            isError: false,
+                          });
+                        }}
+                        className="btn btn-sm"
+                        style={{
+                          fontSize: 11.5,
+                          fontWeight: 800,
+                          background: '#be123c',
+                          color: '#ffffff',
+                          border: '1px solid #9f1239',
+                        }}
+                      >
+                        Ya, Keluar ke Mode Pratinjau
+                      </button>
+                    </div>
+                  </div>
+                )}
               </>
             )}
 

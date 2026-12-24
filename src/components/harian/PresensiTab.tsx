@@ -29,6 +29,8 @@ import {
   confirmLegacyKelasHarianAsActual,
   confirmSimulationExportIfNeeded,
   isKelasHarianLegacyUnverified,
+  isKelasHarianSimulated,
+  isNilaiItemFinalized,
   validateStudentInput,
   updateStudentIdentity,
   transferStudentRombel,
@@ -403,6 +405,13 @@ export const PresensiTab: React.FC<PresensiTabProps> = ({
   };
 
   const handleDeleteSiswa = (siswaId: string, nama: string) => {
+    const nilaiRow = kelasHarian.daftarNilai.find((n) => n.siswaId === siswaId);
+    if (isNilaiItemFinalized(nilaiRow)) {
+      onToast(
+        `Siswa "${nama}" memiliki e-Rapor berstatus Final (terkunci) dan tidak dapat dihapus langsung. Buka kunci di tab e-Rapor atau gunakan arsip/mutasi rombel.`
+      );
+      return;
+    }
     if (!confirm(`Hapus data siswa "${nama}" dari daftar kelas?`)) return;
 
     const filtered = kelasHarian.daftarSiswa
@@ -1897,6 +1906,8 @@ export const PresensiTab: React.FC<PresensiTabProps> = ({
         currentCount={kelasHarian.daftarSiswa.length}
         rombelName={schoolProfile.rombelAktif}
         existingStudents={kelasHarian.daftarSiswa}
+        existingArchivedStudents={kelasHarian.archivedSiswa}
+        isExistingSimulated={isKelasHarianSimulated(kelasHarian)}
       />
     </div>
   );

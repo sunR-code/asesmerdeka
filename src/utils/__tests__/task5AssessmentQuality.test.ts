@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import JSZip from 'jszip';
 import { Packer, Document } from 'docx';
 import React from 'react';
-import { render } from '@testing-library/react';
+import { render } from './reactSsrTestShim';
 import type { AsesmenDokumen, SoalPilihanGanda } from '../../types/assessment';
 import type { CustomTPItem, SchoolProfile } from '../schoolProfileStorage';
 import {

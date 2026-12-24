@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { render, screen } from '@testing-library/react';
+import { render, screen } from './reactSsrTestShim';
 import JSZip from 'jszip';
 import {
   getSchoolProfile,

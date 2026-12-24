@@ -1851,6 +1851,30 @@ export function revokeLicenseToPreviewMode(options?: {
 }
 
 /**
+ * Menonaktifkan lisensi aktif hanya pada peramban/perangkat saat ini secara non-destruktif
+ * (misalnya untuk keluar di komputer bersama atau menguji Mode Pratinjau).
+ * - Mempertahankan deviceId agar aktivasi ulang kode yang sama memakai slot kursi yang sama (anti-share tetap utuh).
+ * - Tidak melepas kursi server secara sepihak (hanya Administrator yang dapat me-reset kursi).
+ * - Tidak menghapus data sekolah, siswa, presensi, jurnal, nilai, atau bank soal lokal.
+ * - Tidak menyetel status "dicabut oleh Administrator" dan tidak memicu event license-revoked.
+ */
+export function deactivateLicenseOnThisDevice(): UserQuota {
+  const deviceId = getOrCreateDeviceId();
+  clearActiveLicenseEntitlementKeysOnly();
+  saveLastLicenseStatusMetadata(null);
+
+  const previewQuota: UserQuota = {
+    tier: 'free',
+    remainingCredits: 0,
+    maxCredits: 0,
+    deviceId,
+    lastResetDate: getTodayDateStr(),
+  };
+  saveQuotaWithSignature(previewQuota);
+  return previewQuota;
+}
+
+/**
  * Memvalidasi apakah lisensi aktif pada perangkat ini masih sah di server
  * (Mendeteksi jika lisensi dicabut, ditangguhkan, atau melewati masa berlaku).
  */

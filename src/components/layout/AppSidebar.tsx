@@ -8,6 +8,7 @@ import {
   Users,
   FileText,
   Award,
+  ClipboardCheck,
   ShieldCheck,
   FolderOpen,
   PlusCircle,
@@ -31,6 +32,7 @@ export type SidebarTabId =
   | 'presensi'
   | 'jurnal'
   | 'nilai'
+  | 'rekap_nilai'
   | 'rapor'
   | 'supervisi'
   | 'bank'
@@ -155,6 +157,11 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
           id: 'nilai',
           label: 'Buku Nilai Asesmen',
           icon: <Award size={16} />,
+        },
+        {
+          id: 'rekap_nilai',
+          label: 'Rekap Nilai',
+          icon: <ClipboardCheck size={16} />,
         },
         {
           id: 'rapor',

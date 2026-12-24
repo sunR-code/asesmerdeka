@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { render, screen } from './reactSsrTestShim';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   resolveCPReferenceMetadata,

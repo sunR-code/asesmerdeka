@@ -49,6 +49,7 @@ import {
 import {
   createEmptyKelasHarianData,
   getKelasHarianData,
+  reopenFinalizedERaporStudent,
   saveKelasHarianData,
 } from '../kelasHarianStorage';
 import type { SiswaItem } from '../../types/kelasHarian';
@@ -569,9 +570,13 @@ describe('Task 6.4.2 — Legacy PIN Recovery UX & Production Pepper Policy Consi
       expect(getSavedCustomTPList(profile.mataPelajaranUtama, profile.kelasUtama, profile.semester, profile)).toHaveLength(2);
       expect(getSchoolProfile().namaKepalaSekolah).toBe('Dra. Siti Aminah, M.Pd.');
 
-      // Push normal baru setelah migrasi (tanpa flag recovery) harus berhasil mulus
-      restoredHarian.daftarNilai[0].nilaiPraktik = 95;
-      saveKelasHarianData(profile, restoredHarian);
+      // Push normal baru setelah migrasi (buka kunci e-Rapor secara sah terlebih dahulu sebelum memperbarui nilai)
+      const reopenRes = reopenFinalizedERaporStudent(restoredHarian, 's-1', tps);
+      expect(reopenRes.ok).toBe(true);
+      const unlockedHarian = reopenRes.updated;
+      saveKelasHarianData(profile, unlockedHarian);
+      unlockedHarian.daftarNilai[0].nilaiPraktik = 95;
+      saveKelasHarianData(profile, unlockedHarian);
       const nextPush = await pushWorkspaceToCloud();
       expect(nextPush.ok).toBe(true);
       expect(nextPush.revision).toBe(2);
