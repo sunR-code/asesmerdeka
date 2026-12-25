@@ -491,7 +491,7 @@ export function formatReportsForAiMarkdown(reports: FeedbackReport[]): string {
         `  - Mata Pelajaran: ${context.mapel || '-'}`,
         `  - Jenjang / Kelas: ${context.jenjang || '-'} / ${context.kelas || '-'}`,
         `  - Device ID: ${context.deviceId || '-'}`,
-        `  - Status Lisensi: ${context.isPro ? 'Guru Pro' : 'Free / Preview'}`,
+        `  - Status Lisensi: ${context.isPro ? 'Lisensi Aktif' : 'Mode Pratinjau'}`,
         `- **Deskripsi Kendala:**`,
         `  > ${(item.description || '').replace(/\n/g, '\n  > ')}`,
         ''

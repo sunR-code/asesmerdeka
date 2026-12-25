@@ -28,9 +28,9 @@ export function getTierDisplayName(tier?: LicenseTier | string): string {
   switch (tier) {
     case 'guru':
     case 'biasa':
-      return 'AsesMerdeka Biasa';
+      return 'AsesMerdeka Personal';
     case 'reseller':
-      return 'AsesMerdeka Reseller';
+      return 'AsesMerdeka Mitra';
     case 'sekolah':
       return 'Kolektif Sekolah (25 Guru)';
     case 'pro':
@@ -47,9 +47,9 @@ export function getTierBadgeLabel(tier?: LicenseTier | string): string {
   switch (tier) {
     case 'guru':
     case 'biasa':
-      return 'BIASA';
+      return 'PERSONAL';
     case 'reseller':
-      return 'RESELLER';
+      return 'MITRA';
     case 'sekolah':
       return 'SEKOLAH';
     case 'pro':
@@ -796,7 +796,7 @@ export function checkAndClaimLicenseSeat(
       usedSeats: registeredDevices.length,
       maxSeats,
       seatLimitExceeded: true,
-      message: `Aktivasi Ditolak! Kode lisensi ini telah mencapai batas maksimal perangkat (${registeredDevices.length}/${maxSeats} perangkat) dan telah terkunci pada perangkat pemilik pertama. Kode tidak dapat digunakan ulang atau diperjualbelikan ke perangkat lain.`,
+      message: `Kode lisensi ini telah mencapai batas maksimal perangkat (${registeredDevices.length}/${maxSeats} perangkat). Hubungi Admin atau mitra tempat Anda membeli apabila berganti perangkat.`,
     };
   }
 
@@ -1889,7 +1889,7 @@ export function activateLicense(
     if (!serverVerified || serverVerified.entitlementType !== 'reseller_customer' || !serverVerified.resellerOwnerId) {
       return {
         success: false,
-        message: 'Kode lisensi pelanggan reseller wajib terverifikasi oleh server resmi.',
+        message: 'Kode lisensi Anda memerlukan verifikasi online melalui server resmi sebelum dapat diaktifkan.',
         quota: getUserQuota(),
       };
     }

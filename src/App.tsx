@@ -19,7 +19,8 @@ import { LicenseModal } from './components/LicenseModal';
 import { SchoolProfileModal } from './components/SchoolProfileModal';
 import { HelpFeedbackModal } from './components/HelpFeedbackModal';
 import { TeacherGuideView } from './components/TeacherGuideView';
-import { AdminPortal } from './components/admin/AdminPortal';
+import { LegalDocumentsModal } from './components/LegalDocumentsModal';
+import type { LegalDocumentTabId } from './data/legalDocuments';
 import type { AsesmenDokumen, GenerationRequest, UserQuota } from './types/assessment';
 import type { RangkumanDokumen, RangkumanRequest } from './types/summary';
 import type { ModulAjarDokumen, LKPDDokumen, LKPDPresetType } from './types/perangkatAjar';
@@ -67,6 +68,9 @@ import {
   type HonestCloudStatus,
 } from './utils/cloudSyncManager';
 
+const AdminPortal = lazy(() =>
+  import('./components/admin/AdminPortal').then((m) => ({ default: m.AdminPortal }))
+);
 const GeneratorForm = lazy(() =>
   import('./components/GeneratorForm').then((m) => ({ default: m.GeneratorForm }))
 );
@@ -151,6 +155,10 @@ export function App() {
   const [isSchoolModalOpen, setIsSchoolModalOpen] = useState(false);
   const [isClassModalOpen, setIsClassModalOpen] = useState(false);
   const [isHelpModalOpen, setIsHelpModalOpen] = useState(false);
+  const [legalModalState, setLegalModalState] = useState<{
+    isOpen: boolean;
+    tab: LegalDocumentTabId;
+  }>({ isOpen: false, tab: 'terms' });
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lastFailedGen, setLastFailedGen] = useState<
@@ -756,7 +764,15 @@ export function App() {
   if (isAdminPortalOpen) {
     return (
       <MotionConfig reducedMotion="user">
-        <AdminPortal onBack={handleCloseAdminPortal} />
+        <Suspense
+          fallback={
+            <div style={{ padding: 32, textAlign: 'center', fontSize: 13, color: '#64748b' }}>
+              Memuat Portal Admin...
+            </div>
+          }
+        >
+          <AdminPortal onBack={handleCloseAdminPortal} />
+        </Suspense>
       </MotionConfig>
     );
   }
@@ -1058,7 +1074,7 @@ export function App() {
           onOpenLicenseModal={() => setIsLicenseModalOpen(true)}
           onOpenGuideModal={handleOpenPanduanPage}
           onOpenHelpModal={() => setIsHelpModalOpen(true)}
-          onOpenAdminPortal={handleOpenAdminPortal}
+          onOpenLegalModal={(tab) => setLegalModalState({ isOpen: true, tab })}
         />
       </div>
 
@@ -1107,6 +1123,13 @@ export function App() {
           }
         }}
         onRestoredFromCloud={handleReloadFromCloudRestore}
+        onOpenLegalModal={(tab) => setLegalModalState({ isOpen: true, tab })}
+      />
+
+      <LegalDocumentsModal
+        isOpen={legalModalState.isOpen}
+        initialTab={legalModalState.tab}
+        onClose={() => setLegalModalState((prev) => ({ ...prev, isOpen: false }))}
       />
 
       <HelpFeedbackModal

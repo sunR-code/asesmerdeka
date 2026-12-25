@@ -680,7 +680,7 @@ describe('Task 7.1.3B — Live Contract Audit, Outage & Recovery Matrix, dan Syn
     const profile = getSchoolProfile();
     const expectedLabels: Array<[HonestCloudStatus, string]> = [
       ['local', 'Tersimpan lokal'],
-      ['unconfigured', 'Cloud belum dikonfigurasi'],
+      ['unconfigured', 'Sinkronisasi cloud nonaktif'],
       ['syncing', 'Menyinkronkan...'],
       ['synced', 'Lokal &amp; cloud'],
       ['conflict', 'Konflik Cloud'],

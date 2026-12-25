@@ -524,7 +524,9 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
               style={{ fontSize: 11.5, color: '#64748b', marginTop: 3 }}
             >
               {isUnlocked
-                ? `Kuota AI: ${quota.remainingCredits} / ${quota.maxCredits}`
+                ? quota.maxCredits >= 999999 || quota.remainingCredits >= 999999
+                  ? 'Akses Fitur & Ekspor Penuh Aktif'
+                  : `Kuota AI: ${quota.remainingCredits} / ${quota.maxCredits}`
                 : 'Ekspor Word & ZIP terkunci'}
             </div>
 

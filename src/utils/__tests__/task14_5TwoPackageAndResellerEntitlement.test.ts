@@ -278,7 +278,7 @@ describe('Task 14.5 — Two-Package Reset & One-Time Unlimited Reseller Entitlem
     expect(actClient.quota.tier).toBe('guru');
     expect(actClient.quota.entitlementType).toBe('regular_annual');
     expect(actClient.quota.resellerRights).toBe(false);
-    expect(getTierDisplayName(actClient.quota.tier)).toBe('AsesMerdeka Biasa');
+    expect(getTierDisplayName(actClient.quota.tier)).toBe('AsesMerdeka Personal');
 
     // Simulasi manipulasi localStorage untuk mengangkat akun Biasa -> Reseller ditolak signature check
     const rawQuota = JSON.parse(localStorage.getItem('asesmerdeka_user_quota') || '{}');
@@ -344,9 +344,9 @@ describe('Task 14.5 — Two-Package Reset & One-Time Unlimited Reseller Entitlem
     expect(plan.resellerRights).toBe(true);
     expect(plan.monthlyFee).toBe(0);
     expect(plan.perCustomerFee).toBe(0);
-    expect(plan.wholesalePrice).toBe(0);
-    expect(plan.platformCommissionRate).toBe(0);
-    expect(plan.revenueDeductionRate).toBe(0);
+    expect('wholesalePrice' in plan).toBe(false);
+    expect('platformCommissionRate' in plan).toBe(false);
+    expect('revenueDeductionRate' in plan).toBe(false);
     expect(plan.customerLimit).toBeNull();
     expect(plan.pricingAuthority).toBe('RESELLER');
 
@@ -692,12 +692,12 @@ describe('Task 14.5 — Two-Package Reset & One-Time Unlimited Reseller Entitlem
       })
     );
     expect((pricingHtml.match(/data-testid="license-plan-card-/g) || [])).toHaveLength(2);
-    expect(pricingHtml).toContain('AsesMerdeka Biasa');
+    expect(pricingHtml).toContain('AsesMerdeka Personal');
     expect(pricingHtml).toContain('Rp149.000');
-    expect(pricingHtml).toContain('Untuk Guru');
-    expect(pricingHtml).toContain('AsesMerdeka Reseller');
+    expect(pricingHtml).toContain('Lisensi Pribadi Guru');
+    expect(pricingHtml).toContain('AsesMerdeka Mitra');
     expect(pricingHtml).toContain('Rp999.000');
-    expect(pricingHtml).toContain('Untuk Guru yang Ingin Menjual AsesMerdeka');
+    expect(pricingHtml).toContain('Program Mitra');
     expect(pricingHtml).toContain('bukan deposit atau saldo');
     expect(pricingHtml).not.toContain('Rp 99.000');
     expect(pricingHtml).not.toContain('Rp 749.000');
@@ -707,9 +707,9 @@ describe('Task 14.5 — Two-Package Reset & One-Time Unlimited Reseller Entitlem
 
     // panduan.html tidak menampilkan harga paket lama di luar Rp149.000 / Rp999.000
     const panduanHtml = fs.readFileSync(path.join(process.cwd(), 'public', 'panduan.html'), 'utf8');
-    expect(panduanHtml).toContain('AsesMerdeka Biasa');
+    expect(panduanHtml).toContain('AsesMerdeka Personal');
     expect(panduanHtml).toContain('Rp149.000');
-    expect(panduanHtml).toContain('AsesMerdeka Reseller');
+    expect(panduanHtml).toContain('AsesMerdeka Mitra');
     expect(panduanHtml).toContain('Rp999.000');
     expect(panduanHtml).not.toMatch(/(?<!9)99\.000/);
     expect(panduanHtml).not.toContain('749.000');
@@ -764,22 +764,22 @@ describe('Task 14.5 — Two-Package Reset & One-Time Unlimited Reseller Entitlem
     expect(okOrderRsl.body.order.baseAmount).toBe(999000);
     expect(okOrderRsl.body.order.resellerRights).toBe(true);
 
-    // WhatsApp Checkout Admin mempertahankan kontak resmi & menyusun SKU + ketentuan akurat
+    // WhatsApp Checkout Admin mempertahankan kontak resmi & menyusun pesan bersih tanpa SKU/istilah Inggris
     expect(getAdminWhatsAppNumber()).toBe('6282114625243');
     const waMsgReg = buildWhatsAppPurchaseMessage('regular_annual');
-    expect(waMsgReg).toContain('AsesMerdeka Biasa');
-    expect(waMsgReg).toContain('regular_annual');
+    expect(waMsgReg).toContain('AsesMerdeka Personal');
+    expect(waMsgReg).not.toContain('SKU:');
     expect(waMsgReg).toContain('Rp149.000');
-    expect(waMsgReg).toContain('12 bulan');
+    expect(waMsgReg).toMatch(/12 bulan/i);
 
     const waMsgRsl = buildWhatsAppPurchaseMessage('reseller_one_time');
-    expect(waMsgRsl).toContain('AsesMerdeka Reseller');
-    expect(waMsgRsl).toContain('reseller_one_time');
+    expect(waMsgRsl).toContain('AsesMerdeka Mitra');
+    expect(waMsgRsl).not.toContain('SKU:');
     expect(waMsgRsl).toContain('Rp999.000');
-    expect(waMsgRsl).toContain('One-time');
-    expect(waMsgRsl).toContain('Renewal: None');
-    expect(waMsgRsl).toContain('Per-customer fee: None');
-    expect(waMsgRsl).toContain('Monthly fee: None');
+    expect(waMsgRsl).toContain('Sekali Bayar');
+    expect(waMsgRsl).toContain('bukan deposit atau saldo');
+    expect(waMsgRsl).not.toContain('One-time');
+    expect(waMsgRsl).not.toContain('Per-customer fee:');
 
     expect(buildAdminWhatsAppPurchaseUrl('regular_annual')).toMatch(/^https:\/\/wa\.me\/6282114625243\?text=/);
     expect(buildAdminWhatsAppPurchaseUrl('reseller_one_time')).toMatch(/^https:\/\/wa\.me\/6282114625243\?text=/);

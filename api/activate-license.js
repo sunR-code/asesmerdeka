@@ -272,7 +272,7 @@ export function validateStagingBranchContext(options = {}) {
         runtimeEnv,
         gitBranch,
         reason: 'STAGING_BRANCH_MISMATCH',
-        message: `Operasi lisensi staging pada Preview hanya diizinkan pada branch '${REQUIRED_STAGING_GIT_BRANCH}' (terdeteksi '${gitBranch}'). Pastikan Anda membuka deployment Preview dari branch 'staging' (asesmerdeka-git-staging-sun-r.vercel.app), bukan Preview hasil redeploy dari branch '${gitBranch}'.`,
+        message: `Operasi lisensi staging pada Preview hanya diizinkan pada branch '${REQUIRED_STAGING_GIT_BRANCH}' (terdeteksi '${gitBranch}'). Pastikan Anda membuka deployment Preview resmi dari branch 'staging'.`,
       };
     }
     return { allowed: true, runtimeEnv, gitBranch, isLocalMode: false };
@@ -2467,7 +2467,7 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
             lifecycleState: 'unverified',
             usedSeats: 0,
             maxSeats: Number(maxSeats) || 2,
-            message: 'Hak reseller belum diaktifkan melalui proses otorisasi resmi server.',
+            message: 'Kode akses mitra belum diaktifkan melalui proses otorisasi resmi server.',
           };
         }
         if (existing.resellerRights !== true || existing.entitlementType !== 'reseller_entitlement') {
@@ -2479,7 +2479,7 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
             lifecycleState: existing.lifecycleState || 'unverified',
             usedSeats: 0,
             maxSeats: Number(existing.maxSeats) || 2,
-            message: 'Catatan lisensi ini tidak memiliki hak reseller resmi yang sah.',
+            message: 'Catatan lisensi ini tidak memiliki hak kemitraan resmi yang sah.',
           };
         }
         if (
@@ -2496,9 +2496,7 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
             reason: 'RESELLER_SUSPENDED',
             usedSeats: getEffectiveUsedSeatCount(existing),
             maxSeats: Number(existing.maxSeats) || 2,
-            message: existing.suspensionReason
-              ? `Akun reseller sedang ditangguhkan oleh Administrator: ${existing.suspensionReason}`
-              : 'Akun reseller sedang ditangguhkan sementara oleh Administrator.',
+            message: 'Status akun mitra saat ini sedang ditangguhkan oleh Administrator. Hubungi Admin resmi untuk informasi lebih lanjut.',
           };
         }
       }
@@ -2512,7 +2510,7 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
             lifecycleState: 'unverified',
             usedSeats: 0,
             maxSeats: Number(maxSeats) || 2,
-            message: 'Lisensi pelanggan reseller belum terdaftar melalui proses provisioning resmi.',
+            message: 'Kode lisensi belum terdaftar atau belum diaktifkan. Hubungi Admin atau mitra tempat Anda membeli.',
           };
         }
         if (existing.entitlementType !== 'reseller_customer' || !existing.resellerOwnerId) {
@@ -2889,7 +2887,7 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
           usedSeats: devices.length,
           maxSeats: effectiveMaxSeats,
           devices,
-          message: `Aktivasi Ditolak! Kode lisensi ini telah mencapai batas maksimal perangkat (${devices.length}/${effectiveMaxSeats} perangkat: 1 Laptop + 1 HP) dan sudah terkunci pada perangkat pemilik pertama. Kode tidak dapat digunakan di perangkat ke-${devices.length + 1}.`,
+          message: `Kode lisensi ini telah mencapai batas maksimal perangkat (${devices.length}/${effectiveMaxSeats} perangkat: 1 Laptop + 1 HP). Hubungi Admin atau mitra tempat Anda membeli apabila berganti perangkat.`,
         };
       }
 
@@ -3316,7 +3314,7 @@ export default async function handler(req, res) {
           retired: true,
           reason: 'LEGACY_PLAN_RETIRED',
           retiredPlanId: planId,
-          message: `Paket lama '${planId}' sudah tidak tersedia untuk pembelian baru. Pilih 'regular_annual' (AsesMerdeka Biasa) atau 'reseller_one_time' (AsesMerdeka Reseller).`,
+          message: `Paket lama '${planId}' sudah tidak tersedia untuk pembelian baru. Pilih 'regular_annual' (AsesMerdeka Personal) atau 'reseller_one_time' (AsesMerdeka Mitra).`,
         });
       }
       const planSpec = SERVER_PLAN_CATALOG[planId];
@@ -3733,7 +3731,7 @@ export default async function handler(req, res) {
         return res.status(403).json({
           valid: false,
           reason: 'CUSTOMER_LICENSE_NOT_PROVISIONED',
-          message: 'Lisensi pelanggan reseller belum terdaftar melalui provisioning resmi server.',
+          message: 'Kode lisensi belum terdaftar atau belum diaktifkan. Hubungi Admin atau mitra tempat Anda membeli.',
         });
       }
 
@@ -4050,11 +4048,11 @@ export default async function handler(req, res) {
       if (resolvedPlanType === 'sekolah' || resolvedPlanType === 'sekolah_pro') {
         activeMessage = `Lisensi Kolektif Sekolah aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Kursi Guru${seatCheck.teacherUsedDevices ? ` • Perangkat Anda: ${seatCheck.teacherUsedDevices}/${seatCheck.teacherMaxDevices}` : ''}).`;
       } else if (resolvedEntitlement === 'reseller_entitlement') {
-        activeMessage = `Hak Reseller AsesMerdeka & akses pribadi aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Perangkat).`;
+        activeMessage = `Program AsesMerdeka Mitra & akses pribadi aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Perangkat).`;
       } else if (resolvedEntitlement === 'regular_annual') {
-        activeMessage = `Lisensi AsesMerdeka Biasa (12 Bulan) aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Perangkat).`;
+        activeMessage = `Lisensi AsesMerdeka Personal (12 Bulan) aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Perangkat).`;
       } else if (resolvedEntitlement === 'reseller_customer') {
-        activeMessage = `Lisensi AsesMerdeka pelanggan reseller aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Perangkat).`;
+        activeMessage = `Lisensi AsesMerdeka (12 Bulan) aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Perangkat).`;
       }
 
       return res.status(200).json({

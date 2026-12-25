@@ -155,7 +155,7 @@ export default async function handler(req, res) {
             (seatRecord.entitlementType !== 'reseller_customer' || !seatRecord.resellerOwnerId)))
       ) {
         return res.status(403).json({
-          error: 'Hak lisensi reseller/pelanggan tidak terdaftar di server.',
+          error: 'Kode akses belum terdaftar atau belum diaktifkan. Hubungi Admin atau mitra tempat Anda membeli.',
           code: 'LICENSE_INVALID',
           valid: false,
         });
@@ -221,7 +221,7 @@ export default async function handler(req, res) {
       const requestedProTier = tier === 'pro' || tier === 'sekolah_pro';
       if (requestedProTier && !entitlement.isProEntitled) {
         return res.status(403).json({
-          error: 'Lisensi Basic tidak memiliki hak akses (entitlement) ke model/fitur PRO.',
+          error: 'Paket lisensi saat ini tidak mencakup akses ke model tingkat lanjut yang diminta.',
           code: 'TIER_ENTITLEMENT_MISMATCH',
           valid: false,
         });
@@ -233,7 +233,7 @@ export default async function handler(req, res) {
 
     if (!apiKey) {
       return res.status(503).json({
-        error: 'GEMINI_API_KEY belum dikonfigurasi di Environment Variables Vercel.',
+        error: 'Layanan AI server sementara belum dikonfigurasi. Hubungi Administrator aplikasi.',
         code: 'MISSING_SERVER_API_KEY',
       });
     }

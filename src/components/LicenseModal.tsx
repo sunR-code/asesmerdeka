@@ -16,8 +16,13 @@ import {
   ArrowLeft,
   Info,
   LogOut,
+  Download,
 } from 'lucide-react';
+import { saveAs } from 'file-saver';
 import type { UserQuota } from '../types/assessment';
+import { LegalDocumentsModal } from './LegalDocumentsModal';
+import type { LegalDocumentTabId } from '../data/legalDocuments';
+import { exportBackupDataJson } from '../utils/schoolProfileStorage';
 import {
   activateLicense,
   deactivateLicenseOnThisDevice,
@@ -50,6 +55,8 @@ import {
   pullWorkspaceFromCloud,
   CLOUD_SYNC_STATUS_EVENT,
   getWorkspaceBaseRevision,
+  getLocalWorkspaceGeneration,
+  initializeNewClientWorkspaceGeneration,
   isCloudBackendConfigured,
   getPendingCloudConflict,
   syncPendingCloudConflictWithLocalState,
@@ -72,6 +79,38 @@ import {
   triggerAdminPortalShortcut,
 } from '../utils/adminPortalRouting';
 
+function formatLicenseDateWithTz(isoString: string): string {
+  try {
+    const d = new Date(isoString);
+    if (Number.isNaN(d.getTime())) return isoString;
+    const wib = new Intl.DateTimeFormat('id-ID', {
+      timeZone: 'Asia/Jakarta',
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(d);
+    const utcTime = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'UTC',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(d);
+    return `${wib} WIB (${utcTime} UTC)`;
+  } catch {
+    return isoString;
+  }
+}
+
+function getDaysUntilExpiry(isoString?: string | null): number | null {
+  if (!isoString) return null;
+  const ms = Date.parse(isoString);
+  if (Number.isNaN(ms)) return null;
+  return Math.ceil((ms - Date.now()) / (24 * 60 * 60 * 1000));
+}
+
 function formatConflictPreviewValue(val: unknown): string {
   if (val === undefined || val === null || val === '') return '(Kosong)';
   if (typeof val === 'number' || typeof val === 'boolean') return String(val);
@@ -91,6 +130,7 @@ interface LicenseModalProps {
   onUpdateQuota: (newQuota: UserQuota) => void;
   onRestoredFromCloud?: () => void;
   initialWhatsAppModalPlanId?: OneTimePlanId | null;
+  onOpenLegalModal?: (tab: LegalDocumentTabId) => void;
 }
 
 export const LicenseModal: React.FC<LicenseModalProps> = ({
@@ -100,6 +140,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   onUpdateQuota,
   onRestoredFromCloud,
   initialWhatsAppModalPlanId = null,
+  onOpenLegalModal,
 }) => {
   const [licenseInput, setLicenseInput] = useState('');
   const [teacherPinInput, setTeacherPinInput] = useState(() => getSavedTeacherSyncPin());
@@ -149,7 +190,71 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
     initialWhatsAppModalPlanId
   );
   const [activeSubTab, setActiveSubTab] = useState<'order' | 'byok'>('order');
+  const [internalLegalModal, setInternalLegalModal] = useState<{
+    isOpen: boolean;
+    tab: LegalDocumentTabId;
+  }>({ isOpen: false, tab: 'terms' });
+  const [hasExportedGenBackup, setHasExportedGenBackup] = useState(false);
+  const [genBackupAcknowledged, setGenBackupAcknowledged] = useState(false);
+  const [genRecoveryFeedback, setGenRecoveryFeedback] = useState<{
+    text: string;
+    isError: boolean;
+  } | null>(null);
   const maxIndividuSeats = getConfiguredIndividuMaxDevices();
+
+  const openLegalDocument = (tab: LegalDocumentTabId) => {
+    if (onOpenLegalModal) {
+      onOpenLegalModal(tab);
+    } else {
+      setInternalLegalModal({ isOpen: true, tab });
+    }
+  };
+
+  const handleExportGenerationBackup = () => {
+    try {
+      const jsonStr = exportBackupDataJson();
+      const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+      saveAs(blob, 'Backup_AsesMerdeka_Pra_RuangKerjaBaru.json');
+      setHasExportedGenBackup(true);
+      setGenRecoveryFeedback({
+        text: 'Backup Data (.json) berhasil diunduh. Simpan berkas tersebut di tempat aman sebelum melanjutkan.',
+        isError: false,
+      });
+    } catch {
+      setGenRecoveryFeedback({
+        text: 'Gagal membuat berkas Backup Data (.json). Silakan coba lagi sebelum melanjutkan.',
+        isError: true,
+      });
+    }
+  };
+
+  const handleConfirmNewWorkspaceGeneration = () => {
+    const targetGeneration =
+      lastSyncErrorDetail?.serverWorkspaceGeneration ||
+      getLocalWorkspaceGeneration(quota.licenseKey) + 1;
+    const res = initializeNewClientWorkspaceGeneration({
+      licenseCode: quota.licenseKey || '',
+      teacherPin: teacherPinInput.trim(),
+      targetGeneration,
+      userConfirmedNewWorkspace: true,
+      backupAcknowledged: true,
+    });
+    refreshCloudSyncSnapshot();
+    if (res.ok) {
+      setHasExportedGenBackup(false);
+      setGenBackupAcknowledged(false);
+      setGenRecoveryFeedback(null);
+      setStatusMessage({
+        text: `Ruang kerja cloud baru siap digunakan. Seluruh data di perangkat Anda (${res.preservedLocalEntryCount} entri) tetap utuh dan tidak dihapus.`,
+        isError: false,
+      });
+    } else {
+      setGenRecoveryFeedback({
+        text: res.message,
+        isError: true,
+      });
+    }
+  };
 
   const refreshCloudSyncSnapshot = () => {
     setLastSyncTime(getLastCloudSyncAt());
@@ -188,6 +293,9 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
     if (!isOpen) {
       setWhatsAppModalPlanId(null);
       setConfirmLogoutDevice(false);
+      setHasExportedGenBackup(false);
+      setGenBackupAcknowledged(false);
+      setGenRecoveryFeedback(null);
       return;
     }
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -202,6 +310,12 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose, whatsAppModalPlanId]);
+
+  useEffect(() => {
+    setHasExportedGenBackup(false);
+    setGenBackupAcknowledged(false);
+    setGenRecoveryFeedback(null);
+  }, [lastSyncErrorDetail?.occurredAt]);
 
   // Validasi live ke server apakah lisensi aktif pada perangkat ini masih sah
   // (Mendeteksi seketika jika Admin baru saja menghapus lisensi atau melepas perangkat)
@@ -230,7 +344,6 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   const safeSelectedPlanId: OneTimePlanId = PUBLIC_VISIBLE_PLAN_IDS.includes(selectedPlanId)
     ? selectedPlanId
     : 'regular_annual';
-  const currentPlan = ONE_TIME_PLANS[safeSelectedPlanId] || ONE_TIME_PLANS.regular_annual;
   const activeSeatInfo = isUnlocked && quota.licenseKey ? getLicenseSeatStatus(quota.licenseKey) : null;
   const lastLicenseStatus = !isUnlocked ? getLastLicenseStatusMetadata() : null;
   const tierName = getTierDisplayName(quota.tier);
@@ -368,7 +481,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
             });
           } else if (pushRes.ok && pushRes.cloudConfigured === false) {
             setStatusMessage({
-              text: `${res.message} Catatan: Cloud Redis belum dikonfigurasi pada server ini, sehingga data tersimpan lokal pada memori perangkat.`,
+              text: `${res.message} Catatan: Layanan sinkronisasi cloud belum aktif pada server ini, sehingga data tersimpan aman di perangkat Anda.`,
               isError: false,
             });
           } else if (pushRes.ok && pushRes.cloudConfigured) {
@@ -444,7 +557,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
     e.preventDefault();
     saveGeminiKey(apiKeyInput);
     setStatusMessage({
-      text: 'API Key Gemini berhasil disimpan untuk akun PRO Anda.',
+      text: 'API Key Gemini pribadi berhasil disimpan.',
       isError: false,
     });
   };
@@ -462,7 +575,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
       aria-label={
         isUnlocked
           ? quota.resellerRights
-            ? 'Hak Reseller AsesMerdeka Aktif'
+            ? 'Program AsesMerdeka Mitra Aktif'
             : `Lisensi ${tierName} Aktif`
           : 'Pilih Paket & Aktivasi Lisensi AsesMerdeka'
       }
@@ -504,7 +617,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               <h2 style={{ fontSize: 17, fontWeight: 800, color: 'var(--text-main)' }}>
                 {isUnlocked
                   ? quota.resellerRights
-                    ? 'Hak Reseller AsesMerdeka Aktif'
+                    ? 'Program AsesMerdeka Mitra Aktif'
                     : `Lisensi ${tierName} Aktif`
                   : 'Pilih Paket & Aktivasi Lisensi AsesMerdeka'}
               </h2>
@@ -513,7 +626,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                   ? `Status: LISENSI ${badgeName} AKTIF • Kode: ${quota.licenseKey || 'RESMI'} (${
                       activeSeatInfo ? `${Math.max(1, activeSeatInfo.usedSeats)}/${activeSeatInfo.maxSeats}` : '1/1'
                     } ${quota.tier === 'sekolah' || quota.tier === 'sekolah_pro' ? 'Guru' : 'Perangkat'})`
-                  : 'Mode Pratinjau — Pilih paket AsesMerdeka Biasa atau Reseller, atau masukkan kode lisensi aktif Anda'}
+                  : 'Mode Pratinjau — Pilih paket AsesMerdeka Personal atau AsesMerdeka Mitra, atau masukkan kode lisensi aktif Anda'}
               </p>
             </div>
           </div>
@@ -579,12 +692,12 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                   'Aplikasi beralih ke Mode Pratinjau. Silakan aktivasi ulang atau perpanjang lisensi Anda.'}
               </div>
               <div style={{ marginTop: 6, fontWeight: 700, color: '#065f46' }}>
-                Seluruh data siswa, nilai, presensi, jurnal, dan e-Rapor di perangkat Anda tetap utuh 100% dan tidak dihapus.
+                Data lokal di perangkat ini tetap utuh 100%; cadangan Cloud disimpan maksimal 90 hari setelah masa aktif berakhir. Hubungi Admin atau mitra Anda untuk memperpanjang akses.
               </div>
             </div>
           )}
 
-        {/* Device Fingerprint Card */}
+        {/* Device ID Card */}
         <div
           style={{
             background: '#f8fafc',
@@ -601,8 +714,8 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
         >
           <div>
             <div style={{ fontSize: 10, color: 'var(--text-dim)', textTransform: 'uppercase', fontWeight: 700 }}>
-              ID Perangkat Lisensi (Anti-Kloning) • Status:{' '}
-              {isUnlocked ? `LISENSI ${badgeName} TERKUNCI` : 'MODE PRATINJAU (BELUM AKTIVASI)'}
+              ID Perangkat Lisensi • Status:{' '}
+              {isUnlocked ? `LISENSI ${badgeName} AKTIF` : 'MODE PRATINJAU (BELUM AKTIVASI)'}
             </div>
             <div style={{ fontSize: 12, fontWeight: 700, color: '#2563eb', fontFamily: 'monospace' }}>
               {quota.deviceId}
@@ -622,7 +735,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
           </div>
         </div>
 
-        {/* Navigation Tabs (Hanya tampil jika sudah PRO untuk pengaturan API Key opsional) */}
+        {/* Navigation Tabs (Hanya tampil jika sudah aktif untuk pengaturan API Key opsional) */}
         {isPro && (
           <div
             style={{
@@ -647,7 +760,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               className={`btn btn-sm ${activeSubTab === 'byok' ? 'btn-primary' : 'btn-outline'}`}
               style={{ fontSize: 12 }}
             >
-              <CreditCard size={13} /> Kustom API Key (PRO)
+              <CreditCard size={13} /> Kustom API Key (Opsional)
             </button>
           </div>
         )}
@@ -685,7 +798,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                         }}
                       >
                         {quota.resellerRights || quota.tier === 'reseller'
-                          ? '✓ HAK RESELLER AKTIF • BAYAR SEKALI (TANPA RENEWAL)'
+                          ? '✓ PROGRAM MITRA AKTIF • SEKALI BAYAR'
                           : quota.expiresAt
                           ? '✓ TERVERIFIKASI RESMI • AKTIF 12 BULAN'
                           : '✓ TERVERIFIKASI RESMI • LISENSI AKTIF'}
@@ -695,9 +808,29 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                         {quota.resellerId ? ` (${quota.resellerId})` : ''}
                       </div>
                       <div style={{ fontSize: 12, color: '#047857', marginTop: 2 }}>
-                        {quota.resellerRights || quota.tier === 'reseller'
-                          ? 'Mencakup akses aplikasi pribadi penuh + hak menjual AsesMerdeka tanpa batas pelanggan dan tanpa biaya per pelanggan.'
-                          : 'Seluruh fitur generator AI, dokumen kurikulum, dan unduhan Word (.docx) / ZIP aktif di perangkat terdaftar.'}
+                        {quota.resellerRights || quota.tier === 'reseller' ? (
+                          <span>
+                            Mencakup akses penuh aplikasi pribadi dan status keanggotaan mitra aktif.{' '}
+                            <button
+                              type="button"
+                              onClick={() => openLegalDocument('partner')}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                padding: 0,
+                                color: '#065f46',
+                                fontWeight: 800,
+                                textDecoration: 'underline',
+                                cursor: 'pointer',
+                                fontSize: 12,
+                              }}
+                            >
+                              Panduan &amp; Ketentuan Mitra
+                            </button>
+                          </span>
+                        ) : (
+                          'Seluruh fitur generator AI, dokumen kurikulum, dan unduhan Word (.docx) / ZIP aktif di perangkat terdaftar.'
+                        )}
                       </div>
                     </div>
                   </div>
@@ -766,11 +899,34 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                           ? 'Lisensi Kolektif Sekolah (Maks. 25 Guru × 2 Perangkat/Guru)'
                           : 'Dapat dipakai di Laptop/Komputer & HP Anda (Maks. 2 Perangkat)'}
                       </div>
-                      {quota.expiresAt && (
-                        <div style={{ fontSize: 11, color: '#475569', fontWeight: 600, marginTop: 2 }}>
-                          Berlaku hingga: {new Date(quota.expiresAt).toLocaleDateString('id-ID')}
-                        </div>
-                      )}
+                      {quota.expiresAt && (() => {
+                        const daysLeft = getDaysUntilExpiry(quota.expiresAt);
+                        return (
+                          <div style={{ marginTop: 2 }}>
+                            <div style={{ fontSize: 11, color: '#475569', fontWeight: 600 }}>
+                              Berlaku hingga: {formatLicenseDateWithTz(quota.expiresAt)}
+                            </div>
+                            {daysLeft !== null && daysLeft > 0 && daysLeft <= 14 && (
+                              <div
+                                data-testid="license-expiry-reminder-badge"
+                                style={{
+                                  marginTop: 4,
+                                  display: 'inline-block',
+                                  fontSize: 10.5,
+                                  fontWeight: 700,
+                                  padding: '2px 8px',
+                                  borderRadius: 99,
+                                  background: '#fef3c7',
+                                  color: '#92400e',
+                                  border: '1px solid #fcd34d',
+                                }}
+                              >
+                                Sisa {daysLeft} hari — segera perpanjang agar layanan tetap aktif
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -874,7 +1030,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                             border: '1px solid #fde68a',
                           }}
                         >
-                          Mode Dev Lokal (Cloud Redis Belum Dikonfigurasi)
+                          Sinkronisasi Cloud Belum Aktif
                         </span>
                       ) : cloudConfigured === true && lastSyncTime ? (
                         <span
@@ -900,8 +1056,8 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
 
                     <p style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.45, margin: 0 }}>
                       {cloudConfigured === false
-                        ? 'Server lokal saat ini menggunakan memori dev tanpa Upstash Redis, sehingga data hanya bertahan selama sesi dev berjalan dan tetap tersimpan di peramban perangkat ini.'
-                        : 'Identitas sekolah, pengaturan kelas, daftar siswa, nilai harian, dan bank soal Anda tersimpan dengan kontrol revisi atomik (OCC) pada kode lisensi ini agar perubahan dari perangkat lain tidak tertimpa diam-diam.'}
+                        ? 'Layanan sinkronisasi cloud belum aktif pada server ini. Seluruh data tetap tersimpan aman di peramban perangkat Anda dan dapat dicadangkan via Backup Data (.json).'
+                        : 'Identitas sekolah, pengaturan kelas, daftar siswa, nilai harian, dan bank soal Anda tersimpan otomatis agar perubahan dari Laptop dan HP tidak saling menimpa diam-diam.'}
                     </p>
 
                     {cloudUiStatus === 'sync_error' && lastSyncErrorDetail && (
@@ -919,7 +1075,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                       >
                         <div style={{ fontSize: 12, fontWeight: 800, color: '#92400e' }}>
                           {lastSyncErrorDetail.kind === 'payload_too_large'
-                            ? 'Batas Ukuran Payload Cloud Sync (HTTP 413)'
+                            ? 'Ukuran Data Melebihi Batas Sinkronisasi Cloud'
                             : lastSyncErrorDetail.kind === 'partial_sync'
                               ? `Sinkronisasi Bertahap Terhenti${
                                   lastSyncErrorDetail.failedChunkIndex !== undefined &&
@@ -928,12 +1084,16 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                                     : ''
                                 }`
                               : lastSyncErrorDetail.kind === 'timeout'
-                                ? 'Batas Waktu Permintaan Habis (HTTP 408)'
+                                ? 'Koneksi Sinkronisasi Melewati Batas Waktu'
                                 : lastSyncErrorDetail.kind === 'rate_limited'
-                                  ? 'Batas Percobaan Sementara (HTTP 429)'
-                                  : lastSyncErrorDetail.kind === 'server_unavailable'
-                                    ? 'Server Penyimpanan Cloud Sementara Tidak Tersedia'
-                                    : 'Kendala Koneksi Sinkronisasi Cloud'}
+                                  ? 'Terlalu Banyak Percobaan — Coba Sebentar Lagi'
+                                  : lastSyncErrorDetail.kind === 'generation_mismatch'
+                                    ? 'Ruang Kerja Cloud Diperbarui — Perlu Konfirmasi Cadangan'
+                                    : lastSyncErrorDetail.kind === 'workspace_cleaned'
+                                      ? 'Ruang Kerja Cloud Lama Telah Dibersihkan (Retensi 90 Hari)'
+                                      : lastSyncErrorDetail.kind === 'server_unavailable'
+                                        ? 'Layanan Sinkronisasi Cloud Sementara Tidak Tersedia'
+                                        : 'Kendala Koneksi Sinkronisasi Cloud'}
                         </div>
                         <div style={{ fontSize: 11.5, color: '#78350f', lineHeight: 1.45 }}>
                           {lastSyncErrorDetail.message}
@@ -941,6 +1101,114 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                         <div style={{ fontSize: 11, fontWeight: 700, color: '#065f46' }}>
                           Seluruh draf lokal di peramban Anda dan ekspor dokumen Word (.docx) tetap aman 100%.
                         </div>
+                      </div>
+                    )}
+
+                    {(lastSyncErrorDetail?.kind === 'generation_mismatch' ||
+                      lastSyncErrorDetail?.kind === 'workspace_cleaned') && (
+                      <div
+                        data-testid="workspace-generation-recovery-panel"
+                        style={{
+                          background: '#fff7ed',
+                          border: '1.5px solid #fb923c',
+                          borderRadius: 10,
+                          padding: '12px 14px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 10,
+                        }}
+                      >
+                        <div style={{ fontSize: 12.5, fontWeight: 800, color: '#9a3412' }}>
+                          {lastSyncErrorDetail.kind === 'workspace_cleaned'
+                            ? 'Pemulihan Setelah Retensi Cloud 90 Hari'
+                            : 'Pemulihan Ruang Kerja Cloud Baru'}
+                        </div>
+                        <p style={{ margin: 0, fontSize: 12, color: '#7c2d12', lineHeight: 1.5 }}>
+                          {lastSyncErrorDetail.kind === 'workspace_cleaned'
+                            ? 'Data sinkronisasi cloud lama telah dihapus permanen karena melewati batas penyimpanan 90 hari setelah masa aktif berakhir. Seluruh data di peramban perangkat ini tetap utuh. Unduh Backup Data (.json) terlebih dahulu, lalu perpanjang lisensi untuk mulai memakai ruang kerja cloud baru.'
+                            : 'Ruang kerja cloud pada server telah berganti versi sehingga tidak lagi cocok dengan catatan sinkronisasi di perangkat ini. Unduh Backup Data (.json) terlebih dahulu sebelum mengaktifkan ruang kerja cloud baru. Data di perangkat Anda tidak akan dihapus.'}
+                        </p>
+
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          <button
+                            type="button"
+                            data-testid="btn-gen-export-backup"
+                            onClick={handleExportGenerationBackup}
+                            className="btn btn-outline btn-sm"
+                            style={{
+                              alignSelf: 'flex-start',
+                              background: '#ffffff',
+                              borderColor: hasExportedGenBackup ? '#10b981' : '#f97316',
+                              color: hasExportedGenBackup ? '#047857' : '#9a3412',
+                              fontWeight: 700,
+                              fontSize: 12,
+                            }}
+                          >
+                            <Download size={14} aria-hidden="true" />
+                            <span>
+                              {hasExportedGenBackup
+                                ? '✓ Backup Data (.json) Sudah Diunduh'
+                                : '1. Unduh Backup Data Lokal (.json)'}
+                            </span>
+                          </button>
+
+                          {lastSyncErrorDetail.kind === 'generation_mismatch' && (
+                            <>
+                              <label
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'flex-start',
+                                  gap: 8,
+                                  fontSize: 11.5,
+                                  color: hasExportedGenBackup ? '#7c2d12' : '#94a3b8',
+                                  lineHeight: 1.45,
+                                  cursor: hasExportedGenBackup ? 'pointer' : 'not-allowed',
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  data-testid="chk-gen-confirm-backup"
+                                  disabled={!hasExportedGenBackup}
+                                  checked={genBackupAcknowledged}
+                                  onChange={(e) => setGenBackupAcknowledged(e.target.checked)}
+                                  style={{ marginTop: 2 }}
+                                />
+                                <span>
+                                  Saya sudah mengunduh Backup Data (.json) dan menyetujui pengaktifan ruang kerja cloud baru tanpa menghapus data di perangkat ini.
+                                </span>
+                              </label>
+
+                              <button
+                                type="button"
+                                data-testid="btn-gen-init-new-workspace"
+                                disabled={!hasExportedGenBackup || !genBackupAcknowledged}
+                                onClick={handleConfirmNewWorkspaceGeneration}
+                                className="btn btn-primary btn-sm"
+                                style={{
+                                  alignSelf: 'flex-start',
+                                  fontWeight: 800,
+                                  fontSize: 12,
+                                  opacity: hasExportedGenBackup && genBackupAcknowledged ? 1 : 0.55,
+                                }}
+                              >
+                                2. Aktifkan Ruang Kerja Cloud Baru
+                              </button>
+                            </>
+                          )}
+                        </div>
+
+                        {genRecoveryFeedback && (
+                          <div
+                            role={genRecoveryFeedback.isError ? 'alert' : 'status'}
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: 700,
+                              color: genRecoveryFeedback.isError ? '#b91c1c' : '#065f46',
+                            }}
+                          >
+                            {genRecoveryFeedback.text}
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -1659,7 +1927,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
             {/* TAMPILKAN PILIHAN 2 PAKET RESMI & FORM INPUT KODE HANYA JIKA BELUM AKTIVASI ATAU KLIK "GANTI KODE" */}
             {(!isUnlocked || showChangeLicense) && (
               <>
-                {/* 1. Pilihan 2 Paket Resmi (AsesMerdeka Biasa & AsesMerdeka Reseller) */}
+                {/* 1. Pilihan 2 Paket Resmi (AsesMerdeka Personal & AsesMerdeka Mitra) */}
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
                   {PUBLIC_VISIBLE_PLAN_IDS.map((planKey) => {
                     const plan = ONE_TIME_PLANS[planKey];
@@ -1721,7 +1989,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                               {plan.priceFormatted}
                             </span>
                             <span style={{ fontSize: 11, color: '#0f172a', fontWeight: 700 }}>
-                              • {isResellerPlan ? 'Bayar Sekali' : '12 Bulan'}
+                              • {isResellerPlan ? 'Sekali Bayar' : '12 Bulan (365 Hari)'}
                             </span>
                           </div>
 
@@ -1772,11 +2040,30 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                                 border: '1px solid #6ee7b7',
                                 color: '#065f46',
                                 fontSize: 11,
-                                fontWeight: 700,
+                                fontWeight: 600,
                                 lineHeight: 1.45,
                               }}
                             >
-                              {plan.clarificationNote}
+                              {plan.clarificationNote}{' '}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openLegalDocument('partner');
+                                }}
+                                style={{
+                                  background: 'none',
+                                  border: 'none',
+                                  padding: 0,
+                                  color: '#047857',
+                                  fontWeight: 800,
+                                  textDecoration: 'underline',
+                                  cursor: 'pointer',
+                                  fontSize: 11,
+                                }}
+                              >
+                                Lihat Ketentuan Program Mitra
+                              </button>
                             </div>
                           )}
                         </div>
@@ -1800,45 +2087,53 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                           }}
                         >
                           <MessageCircle size={15} style={{ flexShrink: 0 }} aria-hidden="true" />
-                          <span>Beli {plan.name} ({plan.priceFormatted})</span>
+                          <span>
+                            {isResellerPlan
+                              ? `Gabung Program Mitra (${plan.priceFormatted})`
+                              : `Pilih ${plan.name} (${plan.priceFormatted})`}
+                          </span>
                         </button>
                       </div>
                     );
                   })}
                 </div>
 
-                {/* 2. Tombol Utama Lanjutkan Pembelian Paket Terpilih */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <button
-                    type="button"
-                    onClick={() => handleOpenPurchaseFlow(currentPlan.id)}
-                    className="btn btn-primary"
-                    style={{
-                      width: '100%',
-                      minHeight: 46,
-                      padding: '12px 18px',
-                      fontSize: 14,
-                      fontWeight: 800,
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: 8,
-                      whiteSpace: 'normal',
-                      lineHeight: 1.35,
-                      textAlign: 'center',
-                    }}
-                  >
-                    <MessageCircle size={17} style={{ flexShrink: 0 }} aria-hidden="true" />
-                    <span>
-                      Beli {currentPlan.name} ({currentPlan.priceFormatted}) — Info Pembelian &amp; WhatsApp Admin
-                    </span>
-                  </button>
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)', textAlign: 'center', lineHeight: 1.45 }}>
-                    Pembelian online otomatis melalui website sementara belum aktif. Klik tombol di atas untuk pemesanan melalui WhatsApp Admin atau masukkan kode lisensi Anda di bawah.
+                {/* 2. Info Kanal Pemesanan & Tautan Dokumen Ketentuan */}
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', textAlign: 'center', lineHeight: 1.55 }}>
+                  <div>
+                    Pemesanan saat ini dilayani melalui WhatsApp Admin resmi. Dengan memesan atau mengaktifkan kode lisensi, Anda menyetujui ketentuan berikut:
+                  </div>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 10, flexWrap: 'wrap', marginTop: 4 }}>
+                    <button
+                      type="button"
+                      data-testid="license-legal-link-terms"
+                      onClick={() => openLegalDocument('terms')}
+                      style={{ background: 'none', border: 'none', padding: 0, color: '#1d4ed8', fontWeight: 700, textDecoration: 'underline', cursor: 'pointer', fontSize: 11.5 }}
+                    >
+                      Syarat &amp; Ketentuan
+                    </button>
+                    <span style={{ color: '#cbd5e1' }}>·</span>
+                    <button
+                      type="button"
+                      data-testid="license-legal-link-privacy"
+                      onClick={() => openLegalDocument('privacy')}
+                      style={{ background: 'none', border: 'none', padding: 0, color: '#1d4ed8', fontWeight: 700, textDecoration: 'underline', cursor: 'pointer', fontSize: 11.5 }}
+                    >
+                      Kebijakan Privasi
+                    </button>
+                    <span style={{ color: '#cbd5e1' }}>·</span>
+                    <button
+                      type="button"
+                      data-testid="license-legal-link-partner"
+                      onClick={() => openLegalDocument('partner')}
+                      style={{ background: 'none', border: 'none', padding: 0, color: '#047857', fontWeight: 700, textDecoration: 'underline', cursor: 'pointer', fontSize: 11.5 }}
+                    >
+                      Ketentuan Program Mitra
+                    </button>
                   </div>
                 </div>
 
-                {/* 3. Kolom Aktivasi Kode Lisensi (Dilengkapi Kunci Perangkat Anti-Jual Ulang) */}
+                {/* 3. Kolom Aktivasi Kode Lisensi */}
                 <div
                   style={{
                     background: '#f8fafc',
@@ -1860,18 +2155,18 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                       style={{
                         fontSize: 10.5,
                         fontWeight: 700,
-                        background: '#fef3c7',
-                        color: '#92400e',
+                        background: '#eff6ff',
+                        color: '#1e40af',
                         padding: '2px 8px',
                         borderRadius: 99,
-                        border: '1px solid #fde68a',
+                        border: '1px solid #bfdbfe',
                       }}
                     >
-                      🔒 Terkunci ke Perangkat Pribadi
+                      Maks. {maxIndividuSeats} Perangkat Pribadi
                     </span>
                   </div>
                   <p style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 12 }}>
-                    Setiap kode lisensi mengunci sidik jari perangkat pribadi Anda (maksimal {maxIndividuSeats} perangkat untuk satu kode aktivasi).
+                    Satu kode dapat digunakan hingga {maxIndividuSeats} perangkat pribadi (misalnya 1 Laptop dan 1 HP).
                   </p>
 
                   <form onSubmit={handleActivate} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -1953,10 +2248,10 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
             }}
           >
             <h3 style={{ fontSize: 14, fontWeight: 700, color: 'var(--text-main)', marginBottom: 6 }}>
-              Kustomisasi Google Gemini API Key (Khusus Pengguna PRO)
+              Kustomisasi Google Gemini API Key (Opsional)
             </h3>
             <p style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 12 }}>
-              Sebagai pemilik Lisensi PRO, Anda juga dapat menghubungkan kunci Google Gemini API pribadi Anda untuk kecepatan pemrosesan kustom.
+              Anda dapat menghubungkan kunci Google Gemini API pribadi untuk kecepatan pemrosesan kustom.
             </p>
 
             <form onSubmit={handleSaveApiKey} style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
@@ -2123,7 +2418,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                     border: '1px solid currentColor',
                   }}
                 >
-                  {whatsAppModalPlan.label} • SKU: {whatsAppModalPlan.sku}
+                  {whatsAppModalPlan.label}
                 </span>
               </div>
 
@@ -2142,30 +2437,41 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                 </span>
               </div>
 
-              <div style={{ fontSize: 12.5, fontWeight: 700, color: '#1e293b' }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600, color: '#1e293b' }}>
                 Cakupan Pengguna: {whatsAppModalPlan.targetAudience}
               </div>
-
-              <ul style={{ margin: '2px 0 0 18px', padding: 0, fontSize: 12, color: '#334155', lineHeight: 1.55 }}>
-                {whatsAppModalPlan.features.map((feat, i) => (
-                  <li key={i}>{feat}</li>
-                ))}
-              </ul>
 
               {whatsAppModalPlan.clarificationNote && (
                 <div
                   style={{
-                    marginTop: 4,
+                    marginTop: 2,
                     padding: '8px 10px',
                     borderRadius: 8,
                     background: '#ffffff',
                     border: '1px solid #6ee7b7',
                     fontSize: 11.5,
-                    fontWeight: 700,
+                    fontWeight: 600,
                     color: '#065f46',
+                    lineHeight: 1.45,
                   }}
                 >
-                  {whatsAppModalPlan.clarificationNote}
+                  {whatsAppModalPlan.clarificationNote}{' '}
+                  <button
+                    type="button"
+                    onClick={() => openLegalDocument('partner')}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      padding: 0,
+                      color: '#047857',
+                      fontWeight: 800,
+                      textDecoration: 'underline',
+                      cursor: 'pointer',
+                      fontSize: 11.5,
+                    }}
+                  >
+                    Baca Ketentuan Program Mitra
+                  </button>
                 </div>
               )}
             </div>
@@ -2243,6 +2549,14 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {!onOpenLegalModal && (
+        <LegalDocumentsModal
+          isOpen={internalLegalModal.isOpen}
+          initialTab={internalLegalModal.tab}
+          onClose={() => setInternalLegalModal((prev) => ({ ...prev, isOpen: false }))}
+        />
       )}
     </div>
   );

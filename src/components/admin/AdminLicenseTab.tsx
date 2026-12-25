@@ -47,13 +47,22 @@ function formatDate(isoString: string): string {
   try {
     const d = new Date(isoString);
     if (isNaN(d.getTime())) return isoString || '-';
-    return d.toLocaleString('id-ID', {
+    const wib = new Intl.DateTimeFormat('id-ID', {
+      timeZone: 'Asia/Jakarta',
       day: 'numeric',
       month: 'short',
       year: 'numeric',
       hour: '2-digit',
       minute: '2-digit',
-    });
+      hour12: false,
+    }).format(d);
+    const utcTime = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'UTC',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(d);
+    return `${wib} WIB (${utcTime} UTC)`;
   } catch {
     return isoString || '-';
   }
@@ -124,6 +133,11 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
   const [customerRenewalCustomerRefInput, setCustomerRenewalCustomerRefInput] = useState('');
   const [customerRenewalResellerIdInput, setCustomerRenewalResellerIdInput] = useState('');
   const [renewCustomerModalError, setRenewCustomerModalError] = useState<string | null>(null);
+  const [renewDirectModalLicense, setRenewDirectModalLicense] =
+    useState<AdminLicenseItem | null>(null);
+  const [directRenewalRefInput, setDirectRenewalRefInput] = useState('');
+  const [directRenewalReasonInput, setDirectRenewalReasonInput] = useState('');
+  const [renewDirectModalError, setRenewDirectModalError] = useState<string | null>(null);
   const [renewingCode, setRenewingCode] = useState<string | null>(null);
   const [isActionLoading, setIsActionLoading] = useState(false);
 
@@ -469,19 +483,55 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
     }
   };
 
-  // Renew License (+1 Tahun)
-  const handleRenewLicense = async (item: AdminLicenseItem) => {
-    setRenewingCode(item.code);
+  // Renew License (+365 Hari via Modal Konfirmasi • Server Clock UTC • Idempotent renewalRef)
+  const handleOpenRenewDirectModal = (item: AdminLicenseItem) => {
+    const codeSuffix = item.code.replace(/[^A-Z0-9]/gi, '').slice(-6).toUpperCase();
+    const generatedRef = `RNW-DIR-${codeSuffix}-${Date.now().toString(36).toUpperCase()}`;
+    setDirectRenewalRefInput(generatedRef);
+    setDirectRenewalReasonInput('');
+    setRenewDirectModalError(null);
+    setRenewDirectModalLicense(item);
+  };
+
+  const handleExecuteRenewDirect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renewDirectModalLicense) return;
+    const cleanRef = directRenewalRefInput.trim();
+    const cleanReason = directRenewalReasonInput.trim();
+    if (!cleanRef) {
+      setRenewDirectModalError('Referensi perpanjangan unik wajib diisi.');
+      return;
+    }
+    if (cleanReason.length < 3) {
+      setRenewDirectModalError('Catatan atau alasan perpanjangan minimal 3 karakter.');
+      return;
+    }
+
+    setIsActionLoading(true);
+    setRenewingCode(renewDirectModalLicense.code);
+    setRenewDirectModalError(null);
     setActionNotice(null);
     try {
-      const nextYearIso = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
-      const res = await renewAdminLicense(adminPin, item.code, nextYearIso);
-      setActionNotice({ text: res.message, isError: !res.ok });
+      const res = await renewAdminLicense(adminPin, renewDirectModalLicense.code, {
+        renewalRef: cleanRef,
+        reason: cleanReason,
+      });
       if (res.ok) {
+        const displayMsg = res.idempotentReplay
+          ? `Perpanjangan ${renewDirectModalLicense.code} sudah pernah tercatat (replay idempoten — tidak ada penambahan masa aktif ganda).`
+          : res.message;
+        setActionNotice({ text: displayMsg, isError: false });
+        setRenewDirectModalLicense(null);
+        setDirectRenewalRefInput('');
+        setDirectRenewalReasonInput('');
         await loadLicenses();
+      } else {
+        setRenewDirectModalError(res.message);
+        setActionNotice({ text: res.message, isError: true });
       }
     } finally {
       setRenewingCode(null);
+      setIsActionLoading(false);
     }
   };
 
@@ -1852,9 +1902,10 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                           ) : (
                             <button
                               type="button"
+                              data-testid={`btn-open-renew-direct-${item.code}`}
                               disabled={renewingCode === item.code}
-                              onClick={() => handleRenewLicense(item)}
-                              title="Perpanjang Masa Aktif (+1 Tahun)"
+                              onClick={() => handleOpenRenewDirectModal(item)}
+                              title="Perpanjang Masa Aktif (+365 Hari dari jam server UTC)"
                               className="btn btn-outline btn-sm"
                               style={{
                                 padding: '5px 8px',
@@ -2971,6 +3022,201 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                     </>
                   ) : (
                     <span>Perpanjang +365 Hari</span>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
+
+      {/* Modal Konfirmasi Perpanjangan Lisensi Langsung (Server Clock UTC • Idempotent renewalRef) */}
+      {renewDirectModalLicense && (() => {
+        const renewalPreview = computeRenewalPreview(renewDirectModalLicense.expiresAt);
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Konfirmasi Perpanjangan Lisensi"
+            data-testid="renew-direct-license-modal"
+            className="modal-overlay"
+            onClick={() => {
+              if (!isActionLoading) {
+                setRenewDirectModalError(null);
+                setRenewDirectModalLicense(null);
+              }
+            }}
+          >
+            <form
+              className="modal-content"
+              onSubmit={handleExecuteRenewDirect}
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                maxWidth: 'min(500px, calc(100vw - 24px))',
+                width: '100%',
+                maxHeight: '90vh',
+                overflowY: 'auto',
+                padding: '22px',
+                borderRadius: 'var(--radius-lg)',
+                background: '#ffffff',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 14,
+                boxShadow: 'var(--shadow-lg)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 }}>
+                <div>
+                  <h3 style={{ fontSize: 15.5, fontWeight: 800, color: '#1e3a8a', margin: 0 }}>
+                    Perpanjang Lisensi (+365 Hari)
+                  </h3>
+                  <p style={{ fontSize: 11.5, color: 'var(--text-muted)', margin: '4px 0 0 0' }}>
+                    {renewDirectModalLicense.label} •{' '}
+                    <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>
+                      {renewDirectModalLicense.code}
+                    </span>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isActionLoading}
+                  onClick={() => {
+                    setRenewDirectModalError(null);
+                    setRenewDirectModalLicense(null);
+                  }}
+                  className="btn btn-outline btn-sm"
+                  style={{ fontSize: 11.5, padding: '4px 10px', flexShrink: 0 }}
+                >
+                  Tutup
+                </button>
+              </div>
+
+              {renewDirectModalError && (
+                <div
+                  role="alert"
+                  data-testid="renew-direct-modal-error"
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    background: '#fef2f2',
+                    border: '1.5px solid #ef4444',
+                    color: '#991b1b',
+                    fontSize: 12,
+                    fontWeight: 700,
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    lineHeight: 1.45,
+                  }}
+                >
+                  <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{renewDirectModalError}</span>
+                </div>
+              )}
+
+              <div
+                style={{
+                  background: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  borderRadius: 8,
+                  padding: '10px 12px',
+                  fontSize: 11.5,
+                  color: '#1e3a8a',
+                  lineHeight: 1.55,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 3,
+                }}
+              >
+                <div>
+                  <strong>Kedaluwarsa Saat Ini:</strong>{' '}
+                  {renewDirectModalLicense.expiresAt
+                    ? formatDate(renewDirectModalLicense.expiresAt)
+                    : 'Belum diaktivasi'}
+                </div>
+                <div>
+                  <strong>Estimasi Kedaluwarsa Baru (+365 Hari):</strong>{' '}
+                  <strong style={{ color: '#047857' }}>
+                    {formatDate(renewalPreview.estimatedNewIso)}
+                  </strong>
+                  <span style={{ display: 'block', fontSize: 11, color: '#1d4ed8' }}>
+                    • Dihitung +365 hari dari jam server UTC saat konfirmasi — bukan jam browser.
+                  </span>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>
+                  Referensi Perpanjangan Unik (Wajib / Idempotent)
+                </label>
+                <input
+                  type="text"
+                  required
+                  data-testid="input-direct-renewal-ref"
+                  value={directRenewalRefInput}
+                  onChange={(e) => {
+                    setRenewDirectModalError(null);
+                    setDirectRenewalRefInput(e.target.value);
+                  }}
+                  placeholder="Contoh: RNW-DIR-2027-001"
+                  className="form-input"
+                  style={{ fontSize: 12.5, fontFamily: 'monospace' }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>
+                  Catatan / Alasan Audit (Min. 3 karakter)
+                </label>
+                <textarea
+                  rows={2}
+                  required
+                  minLength={3}
+                  data-testid="input-direct-renewal-reason"
+                  value={directRenewalReasonInput}
+                  onChange={(e) => {
+                    setRenewDirectModalError(null);
+                    setDirectRenewalReasonInput(e.target.value);
+                  }}
+                  placeholder="Contoh: Konfirmasi transfer perpanjangan 12 bulan (365 hari)"
+                  className="form-input"
+                  style={{ fontSize: 12.5, width: '100%', resize: 'vertical' }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+                <button
+                  type="button"
+                  disabled={isActionLoading}
+                  onClick={() => {
+                    setRenewDirectModalError(null);
+                    setRenewDirectModalLicense(null);
+                  }}
+                  className="btn btn-outline"
+                  style={{ fontSize: 12.5 }}
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={isActionLoading}
+                  data-testid="btn-confirm-renew-direct"
+                  className="btn btn-primary"
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: 800,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                  }}
+                >
+                  {isActionLoading ? (
+                    <>
+                      <Loader2 size={14} className="animate-spin" />
+                      <span>Memperpanjang...</span>
+                    </>
+                  ) : (
+                    <span>Konfirmasi Perpanjang +365 Hari</span>
                   )}
                 </button>
               </div>

@@ -51,9 +51,6 @@ export interface OneTimePlan {
   resellerRights: boolean;
   monthlyFee: number;
   perCustomerFee: number;
-  wholesalePrice: number;
-  platformCommissionRate: number;
-  revenueDeductionRate: number;
   customerLimit: number | null;
   pricingAuthority: 'PLATFORM' | 'RESELLER';
   subtitle: string;
@@ -200,9 +197,9 @@ export const ONE_TIME_PLANS: Record<ActivePlanId, OneTimePlan> = {
   regular_annual: {
     id: 'regular_annual',
     sku: 'regular_annual',
-    name: 'AsesMerdeka Biasa',
-    label: 'Untuk Guru',
-    badge: 'Untuk Guru',
+    name: 'AsesMerdeka Personal',
+    label: 'Lisensi Pribadi Guru',
+    badge: 'Lisensi Pribadi Guru',
     price: 149000,
     priceFormatted: 'Rp149.000',
     billingSummary: '12 Bulan (365 Hari)',
@@ -211,55 +208,47 @@ export const ONE_TIME_PLANS: Record<ActivePlanId, OneTimePlan> = {
     resellerRights: false,
     monthlyFee: 0,
     perCustomerFee: 0,
-    wholesalePrice: 0,
-    platformCommissionRate: 0,
-    revenueDeductionRate: 0,
     customerLimit: null,
     pricingAuthority: 'PLATFORM',
     subtitle:
-      'Akses aplikasi untuk kebutuhan pribadi guru selama 12 bulan (365 hari). Perpanjangan dilakukan saat masa aktif berakhir.',
-    targetAudience: 'Guru individu (maksimal 2 perangkat pribadi: Laptop + HP)',
+      'Akses penuh penyusunan perangkat ajar, asesmen AI, dan ekspor dokumen resmi untuk 1 guru selama 365 hari.',
+    targetAudience: '1 guru • Maksimal 2 perangkat pribadi (Laptop & HP)',
     features: [
-      'Masa aktif 12 bulan (365 hari)',
-      'Akses aplikasi untuk kebutuhan pribadi sesuai fitur reguler yang tersedia',
-      'Dukungan perbaikan bug, error, dan bantuan Admin untuk gangguan aplikasi',
-      'Tidak memiliki hak reseller',
+      'Generator AI & kurasi Soal Evaluasi, Kisi-kisi, Modul Ajar, LKPD, dan Rangkuman',
+      'Ekspor resmi Word (.docx) & Bundel Supervisi (.zip) tanpa watermark',
+      'Sinkronisasi Cloud antar 2 perangkat pribadi & Backup data (.json)',
+      'Bantuan Admin resmi, pembaruan pemeliharaan aplikasi, dan masa aktif 365 hari sejak aktivasi pertama',
     ],
     paymentLinkEnv: '',
   },
   reseller_one_time: {
     id: 'reseller_one_time',
     sku: 'reseller_one_time',
-    name: 'AsesMerdeka Reseller',
-    label: 'Untuk Guru yang Ingin Menjual AsesMerdeka',
-    badge: 'Untuk Guru yang Ingin Menjual AsesMerdeka',
+    name: 'AsesMerdeka Mitra',
+    label: 'Program Mitra',
+    badge: 'Program Mitra',
     price: 999000,
     priceFormatted: 'Rp999.000',
-    billingSummary: 'Bayar Sekali • Tanpa Renewal • Tanpa Biaya Bulanan',
+    billingSummary: 'Sekali Bayar • Tanpa Iuran Bulanan',
     validityDays: null,
     renewalRequired: false,
     resellerRights: true,
     monthlyFee: 0,
     perCustomerFee: 0,
-    wholesalePrice: 0,
-    platformCommissionRate: 0,
-    revenueDeductionRate: 0,
     customerLimit: null,
     pricingAuthority: 'RESELLER',
     subtitle:
-      'Bayar sekali untuk memperoleh hak reseller penuh beserta akses aplikasi pribadi. Seluruh hasil penjualan menjadi milik reseller.',
-    targetAudience: 'Untuk Guru yang Ingin Menjual AsesMerdeka — Pelanggan Tanpa Batas',
+      'Keanggotaan mitra distribusi mandiri disertai akses aplikasi pribadi penuh. Bayar sekali untuk melayani kebutuhan sekolah dan rekan guru.',
+    targetAudience: 'Untuk pendidik atau pengelola distribusi mandiri',
     features: [
-      'Bayar sekali (Rp999.000) — tidak ada renewal reseller dan tidak ada biaya bulanan',
-      'Termasuk akses aplikasi pribadi tanpa biaya lisensi terpisah',
-      'Bebas menentukan harga jual sendiri kepada pelanggan',
-      'Tidak ada potongan penjualan, tidak ada komisi, dan tidak ada biaya per pelanggan',
-      'Tidak dibatasi jumlah pelanggan dan tanpa sistem deposit/kredit pelanggan',
-      'Seluruh hasil penjualan menjadi milik reseller',
-      'Dukungan Admin untuk bug, error, dan gangguan aplikasi',
+      'Sekali bayar Rp999.000 — tanpa perpanjangan keanggotaan mitra dan tanpa iuran bulanan',
+      'Sudah termasuk lisensi penggunaan aplikasi pribadi penuh (maks. 2 perangkat)',
+      'Tanpa biaya tambahan per penerbitan akses pelanggan dan tanpa batas kuota pelanggan',
+      'Kebebasan penuh menentukan harga jual serta mengelola perpanjangan pelanggan (masa aktif pelanggan 365 hari)',
+      'Dukungan bantuan Admin untuk penerbitan akses pelanggan dan pemeliharaan aplikasi',
     ],
     clarificationNote:
-      'Pembayaran Rp999.000 adalah pembelian hak reseller (bayar sekali), bukan deposit atau saldo untuk membeli lisensi pelanggan.',
+      'Catatan: Biaya Rp999.000 adalah aktivasi hak kemitraan satu kali (bukan deposit atau saldo pembelian lisensi pelanggan).',
     paymentLinkEnv: '',
   },
 };
@@ -347,32 +336,22 @@ export function buildWhatsAppPurchaseMessage(planId: OneTimePlanId): string {
     return [
       "Assalamu'alaikum Admin AsesMerdeka.",
       '',
-      'Saya ingin membeli paket berikut:',
-      `- Paket: ${plan.name}`,
-      `- SKU: ${plan.sku}`,
-      `- Harga: ${plan.priceFormatted}`,
-      '- Payment: One-time (Bayar sekali)',
-      '- Renewal: None (Tanpa perpanjangan berbayar)',
-      '- Per-customer fee: None (Tanpa biaya per pelanggan)',
-      '- Monthly fee: None (Tanpa biaya bulanan)',
+      'Saya berminat mendaftar Program Mitra berikut:',
+      `- Paket: ${plan.name} (Sekali Bayar)`,
+      `- Biaya Pendaftaran: ${plan.priceFormatted}`,
       '',
-      'Catatan untuk Admin: Pembelian ini mengaktifkan Hak Reseller (Reseller Entitlement + akses aplikasi pribadi), bukan regular license saja. Pembayaran Rp999.000 adalah pembelian hak reseller, bukan deposit/saldo lisensi.',
-      '',
-      'Mohon informasi proses pembayaran dan aktivasi Hak Reseller-nya. Terima kasih.',
+      'Saya memahami biaya ini merupakan aktivasi keanggotaan mitra satu kali (bukan deposit atau saldo pembelian lisensi pelanggan). Mohon informasi proses pembayaran dan aktivasi akun mitra. Terima kasih.',
     ].join('\n');
   }
 
   return [
     "Assalamu'alaikum Admin AsesMerdeka.",
     '',
-    'Saya ingin membeli paket berikut:',
-    `- Paket: ${plan.name}`,
-    `- SKU: ${plan.sku}`,
+    'Saya ingin memesan lisensi berikut:',
+    `- Paket: ${plan.name} (12 Bulan / 365 Hari)`,
     `- Harga: ${plan.priceFormatted}`,
-    '- Validity: 12 bulan (365 hari)',
-    '- Hak Reseller: Tidak (akses pribadi)',
     '',
-    'Mohon informasi proses pembayaran dan aktivasi lisensinya. Terima kasih.',
+    'Mohon informasi langkah pembayaran dan kode aktivasinya. Terima kasih.',
   ].join('\n');
 }
 

@@ -855,7 +855,7 @@ describe('Task 6.2 — Cloud Sync Reliability, OCC & Conflict Resolution', () =>
           storageStatus: getCloudSyncUiStatus(),
         })
       );
-      expect(headerUnconfiguredHtml).toContain('Cloud belum dikonfigurasi');
+      expect(headerUnconfiguredHtml).toContain('Sinkronisasi cloud nonaktif');
       expect(headerUnconfiguredHtml).not.toContain('Lokal &amp; cloud');
 
       const modalUnconfiguredHtml = renderToStaticMarkup(
@@ -866,7 +866,7 @@ describe('Task 6.2 — Cloud Sync Reliability, OCC & Conflict Resolution', () =>
           onUpdateQuota: () => {},
         })
       );
-      expect(modalUnconfiguredHtml).toContain('Mode Dev Lokal (Cloud Redis Belum Dikonfigurasi)');
+      expect(modalUnconfiguredHtml).toContain('Sinkronisasi Cloud Belum Aktif');
       expect(modalUnconfiguredHtml).not.toContain('✓ Tersinkron');
 
       // Uji status 'synced' asli hanya ketika backend mengembalikan cloudConfigured: true

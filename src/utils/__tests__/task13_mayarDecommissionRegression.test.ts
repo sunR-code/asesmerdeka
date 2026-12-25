@@ -542,11 +542,11 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
         onUpdateQuota: () => {},
       })
     );
-    expect(listHtml).toContain('AsesMerdeka Biasa');
+    expect(listHtml).toContain('AsesMerdeka Personal');
     expect(listHtml).toContain('Rp149.000');
-    expect(listHtml).toContain('AsesMerdeka Reseller');
+    expect(listHtml).toContain('AsesMerdeka Mitra');
     expect(listHtml).toContain('Rp999.000');
-    expect(listHtml).toContain('Info Pembelian &amp; WhatsApp Admin');
+    expect(listHtml).toContain('WhatsApp Admin resmi');
 
     const waModalHtml = renderToStaticMarkup(
       React.createElement(LicenseModal, {

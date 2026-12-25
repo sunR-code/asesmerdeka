@@ -80,6 +80,9 @@ export interface CloudSyncErrorDetail {
   maxBytes?: number;
   actualBytes?: number;
   retryAfterSeconds?: number;
+  serverWorkspaceGeneration?: number;
+  clientWorkspaceGeneration?: number;
+  backupWarningRequired?: boolean;
 }
 
 export type HonestCloudStatus =
@@ -900,8 +903,8 @@ export function detectWorkspaceGenerationMismatch(
     hasLocalWorkspaceData,
     backupWarningRequired: mismatch,
     warningMessage: mismatch
-      ? `Generasi workspace lokal (#${localGeneration}) berbeda dari generasi aktif server (#${normalizedServerGen}). Unduh backup JSON data lokal Anda terlebih dahulu sebelum menyetujui inisialisasi workspace baru.`
-      : 'Generasi workspace lokal selaras dengan server.',
+      ? 'Ruang kerja cloud pada server telah diperbarui sehingga tidak lagi cocok dengan data sinkronisasi perangkat ini. Unduh Backup Data (.json) terlebih dahulu sebelum mengaktifkan ruang kerja cloud baru.'
+      : 'Data sinkronisasi perangkat selaras dengan server.',
   };
 }
 
@@ -3971,7 +3974,11 @@ function buildCloudSyncFailureFields(
         ? data.clientWorkspaceGeneration
         : getLocalWorkspaceGeneration(licenseCode);
     const backupWarningRequired = Boolean(data?.backupRecommended ?? true);
-    recordErr('generation_mismatch');
+    recordErr('generation_mismatch', {
+      serverWorkspaceGeneration,
+      clientWorkspaceGeneration,
+      backupWarningRequired,
+    });
     emitCloudSyncStatus('sync_error', {
       statusCode: 409,
       generationMismatch: true,
@@ -3997,7 +4004,16 @@ function buildCloudSyncFailureFields(
     statusCode === 410 &&
     (data?.workspaceCleaned === true || data?.code === 'WORKSPACE_CLEANED_RETENTION_EXPIRED')
   ) {
-    recordErr('workspace_cleaned');
+    const serverWorkspaceGeneration =
+      typeof data?.serverWorkspaceGeneration === 'number' &&
+      Number.isFinite(data.serverWorkspaceGeneration)
+        ? data.serverWorkspaceGeneration
+        : undefined;
+    recordErr('workspace_cleaned', {
+      serverWorkspaceGeneration,
+      clientWorkspaceGeneration: getLocalWorkspaceGeneration(licenseCode),
+      backupWarningRequired: true,
+    });
     emitCloudSyncStatus('sync_error', {
       statusCode: 410,
       workspaceCleaned: true,

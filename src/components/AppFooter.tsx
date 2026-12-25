@@ -1,5 +1,5 @@
 import React from 'react';
-import { Lock } from 'lucide-react';
+import type { LegalDocumentTabId } from '../data/legalDocuments';
 
 export interface AppFooterProps {
   onOpenClassModal: () => void;
@@ -7,6 +7,8 @@ export interface AppFooterProps {
   onOpenLicenseModal: () => void;
   onOpenGuideModal?: () => void;
   onOpenHelpModal?: () => void;
+  onOpenLegalModal?: (tab: LegalDocumentTabId) => void;
+  /** @deprecated Akses Portal Admin dipisahkan dari footer publik (?page=admin / pintasan terautentikasi). */
   onOpenAdminPortal?: () => void;
 }
 
@@ -16,7 +18,7 @@ export const AppFooter: React.FC<AppFooterProps> = ({
   onOpenLicenseModal,
   onOpenGuideModal,
   onOpenHelpModal,
-  onOpenAdminPortal,
+  onOpenLegalModal,
 }) => (
   <footer
     className="no-print"
@@ -41,29 +43,63 @@ export const AppFooter: React.FC<AppFooterProps> = ({
         <span>
           © 2026 <strong style={{ color: '#172033', fontWeight: 600 }}>AsesMerdeka</strong> · Workspace Administrasi Guru
         </span>
-        {onOpenAdminPortal && (
-          <button
-            type="button"
-            onClick={onOpenAdminPortal}
-            className="ws-footer-link"
-            style={{
-              background: 'transparent',
-              border: '1px solid transparent',
-              padding: '2px 8px',
-              borderRadius: 6,
-              color: '#94a3b8',
-              fontSize: 11.5,
-              fontWeight: 500,
-              cursor: 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 4,
-            }}
-            title="Pengaturan Sistem"
-          >
-            <Lock size={11} />
-            <span>Sistem</span>
-          </button>
+        {onOpenLegalModal && (
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ color: '#cbd5e1' }}>·</span>
+            <button
+              type="button"
+              data-testid="footer-legal-terms"
+              onClick={() => onOpenLegalModal('terms')}
+              className="ws-footer-link"
+              style={{
+                background: 'none',
+                border: 'none',
+                padding: 0,
+                color: '#64748b',
+                cursor: 'pointer',
+                fontSize: 11.5,
+                fontWeight: 500,
+              }}
+            >
+              Syarat &amp; Ketentuan
+            </button>
+            <span style={{ color: '#cbd5e1' }}>·</span>
+            <button
+              type="button"
+              data-testid="footer-legal-privacy"
+              onClick={() => onOpenLegalModal('privacy')}
+              className="ws-footer-link"
+              style={{
+                background: 'none',
+                border: 'none',
+                padding: 0,
+                color: '#64748b',
+                cursor: 'pointer',
+                fontSize: 11.5,
+                fontWeight: 500,
+              }}
+            >
+              Kebijakan Privasi
+            </button>
+            <span style={{ color: '#cbd5e1' }}>·</span>
+            <button
+              type="button"
+              data-testid="footer-legal-partner"
+              onClick={() => onOpenLegalModal('partner')}
+              className="ws-footer-link"
+              style={{
+                background: 'none',
+                border: 'none',
+                padding: 0,
+                color: '#64748b',
+                cursor: 'pointer',
+                fontSize: 11.5,
+                fontWeight: 500,
+              }}
+            >
+              Program Mitra
+            </button>
+          </div>
         )}
       </div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>

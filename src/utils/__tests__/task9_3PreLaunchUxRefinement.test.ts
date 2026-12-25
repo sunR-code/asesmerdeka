@@ -118,12 +118,12 @@ describe('Task 9.3 — Pre-Launch UX Refinement (License Packages, WhatsApp Purc
     );
 
     // Tepat dua paket utama tampil dengan harga dan label final
-    expect(html).toContain('AsesMerdeka Biasa');
+    expect(html).toContain('AsesMerdeka Personal');
     expect(html).toContain('Rp149.000');
-    expect(html).toContain('Untuk Guru');
-    expect(html).toContain('AsesMerdeka Reseller');
+    expect(html).toContain('Lisensi Pribadi Guru');
+    expect(html).toContain('AsesMerdeka Mitra');
     expect(html).toContain('Rp999.000');
-    expect(html).toContain('Untuk Guru yang Ingin Menjual AsesMerdeka');
+    expect(html).toContain('Program Mitra');
     expect(html).toContain('bukan deposit atau saldo');
 
     // Harga lama dan paket lama tidak tampil di UI publik
@@ -166,27 +166,27 @@ describe('Task 9.3 — Pre-Launch UX Refinement (License Packages, WhatsApp Purc
 
     // Pesan spesifik per paket
     const msgRegular = buildWhatsAppPurchaseMessage('regular_annual');
-    expect(msgRegular).toContain('AsesMerdeka Biasa');
-    expect(msgRegular).toContain('regular_annual');
+    expect(msgRegular).toContain('AsesMerdeka Personal');
+    expect(msgRegular).not.toContain('SKU:');
     expect(msgRegular).toContain('Rp149.000');
-    expect(msgRegular).toContain('12 bulan');
+    expect(msgRegular).toMatch(/12 bulan/i);
 
     const msgReseller = buildWhatsAppPurchaseMessage('reseller_one_time');
-    expect(msgReseller).toContain('AsesMerdeka Reseller');
-    expect(msgReseller).toContain('reseller_one_time');
+    expect(msgReseller).toContain('AsesMerdeka Mitra');
+    expect(msgReseller).not.toContain('SKU:');
     expect(msgReseller).toContain('Rp999.000');
-    expect(msgReseller).toContain('One-time');
-    expect(msgReseller.toLowerCase()).toContain('per-customer fee: none');
-    expect(msgReseller.toLowerCase()).toContain('monthly fee: none');
+    expect(msgReseller).toContain('Sekali Bayar');
+    expect(msgReseller.toLowerCase()).not.toContain('per-customer fee:');
+    expect(msgReseller.toLowerCase()).not.toContain('monthly fee:');
 
     const urlRegular = buildAdminWhatsAppPurchaseUrl('regular_annual');
     const urlReseller = buildAdminWhatsAppPurchaseUrl('reseller_one_time');
     expect(urlRegular).toMatch(/^https:\/\/wa\.me\/628\d+\?text=/);
     expect(urlReseller).toMatch(/^https:\/\/wa\.me\/628\d+\?text=/);
-    expect(decodeURIComponent(urlRegular.split('text=')[1])).toContain('AsesMerdeka Biasa');
-    expect(decodeURIComponent(urlReseller.split('text=')[1])).toContain('AsesMerdeka Reseller');
+    expect(decodeURIComponent(urlRegular.split('text=')[1])).toContain('AsesMerdeka Personal');
+    expect(decodeURIComponent(urlReseller.split('text=')[1])).toContain('AsesMerdeka Mitra');
 
-    // Render modal pemberitahuan pembelian online belum tersedia untuk paket Reseller
+    // Render modal pemberitahuan pembelian online belum tersedia untuk paket Mitra
     const modalHtml = renderToStaticMarkup(
       React.createElement(LicenseModal, {
         isOpen: true,
@@ -199,8 +199,9 @@ describe('Task 9.3 — Pre-Launch UX Refinement (License Packages, WhatsApp Purc
     expect(modalHtml).toContain('Pembelian Online Sementara Belum Tersedia');
     expect(modalHtml).toContain('Hubungi Admin via WhatsApp');
     expect(modalHtml).toContain('Kembali / Tutup');
-    expect(modalHtml).toContain('AsesMerdeka Reseller');
+    expect(modalHtml).toContain('AsesMerdeka Mitra');
     expect(modalHtml).toContain('Rp999.000');
+    expect(modalHtml).not.toContain('SKU:');
     expect(modalHtml).not.toContain('via Payment Gateway');
     expect(modalHtml).not.toContain('@admin');
   });

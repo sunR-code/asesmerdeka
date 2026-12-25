@@ -1620,13 +1620,13 @@
       <section>
         <h3>3. Persiapan</h3>
         <ul class="prep-list">
-          <li>Akses ke perangkat tempat pekerjaan terakhir Anda disimpan.</li><li>Kode Lisensi asli Bapak/Ibu (dan Nama Singkat / PIN Pribadi Guru jika memakai Lisensi Kolektif Sekolah 25 Guru) bila ingin memakai Cloud Sync.</li>
+          <li>Akses ke perangkat tempat pekerjaan terakhir Anda disimpan.</li><li>Kode Lisensi asli Bapak/Ibu (dan Nama Singkat / PIN Pribadi Guru khusus pemegang Lisensi Kolektif Sekolah 25 Guru terdahulu) bila ingin memakai Cloud Sync.</li>
         </ul>
       </section>
 
       <div class="callout callout-info">
-        <div class="callout-title">Catatan Penting: Informasi Jujur Tentang Keamanan Cloud Sync &amp; Penyimpanan</div>
-        <p>Transpor Cloud Sync dilindungi koneksi terenkripsi HTTPS (TLS) dan otorisasi lisensi serta PIN Guru pada server, sedangkan penyimpanan lokal berada pada peramban perangkat Anda. Cloud Sync tidak memakai End-to-End Encryption (E2EE), sehingga pengelola server/database tetap dapat memproses struktur data sesuai layanan, dan Anda selalu disarankan menyimpan berkas Backup (.json) secara berkala di perangkat pribadi.</p>
+        <div class="callout-title">Catatan Penting: Informasi Jujur Tentang Keamanan Cloud Sync, Retensi 90 Hari &amp; Penyimpanan</div>
+        <p>Transpor Cloud Sync dilindungi koneksi terenkripsi HTTPS (TLS) dan otorisasi lisensi serta PIN Guru pada server, sedangkan penyimpanan lokal berada pada peramban perangkat Anda. Cloud Sync tidak memakai End-to-End Encryption (E2EE), sehingga pengelola server/database tetap dapat memproses struktur data sesuai layanan. Cadangan Cloud dipertahankan maksimal 90 hari setelah masa aktif lisensi berakhir sebelum ruang kerja Cloud lama dibersihkan permanen (data lokal perangkat tetap utuh). Anda selalu disarankan menyimpan berkas Backup (.json) secara berkala di perangkat pribadi.</p>
       </div>
 
       <section>
@@ -1636,7 +1636,7 @@
                 <span class="step-num">1</span>
                 <div>
                   <div class="step-action">1. Pahami penanda penyimpanan di bilah atas: Penyimpanan Lokal vs Cloud Sync</div>
-                  <div class="step-detail">Pada Mode Pratinjau, data disimpan hanya secara lokal di penyimpanan peramban (localStorage) perangkat tersebut (&quot;Tersimpan lokal&quot;) — sehingga bila Anda membersihkan data browser atau pindah ke komputer lain, data belum otomatis berpindah. Ketika lisensi PRO aktif dan server Cloud Sync tersedia, aplikasi menyinkronkan data workspace secara berkala ke server melalui koneksi HTTPS (&quot;Lokal &amp; cloud&quot;).</div>
+                  <div class="step-detail">Pada Mode Pratinjau, data disimpan hanya secara lokal di penyimpanan peramban (localStorage) perangkat tersebut (&quot;Tersimpan lokal&quot;) — sehingga bila Anda membersihkan data browser atau pindah ke komputer lain, data belum otomatis berpindah. Ketika lisensi aktif dan server Cloud Sync tersedia, aplikasi menyinkronkan data workspace secara berkala ke server melalui koneksi HTTPS (&quot;Lokal &amp; cloud&quot;).</div>
                 </div>
               </li><li class="step-card">
                 <span class="step-num">2</span>
@@ -1704,7 +1704,10 @@
               <div class="faq-a"><strong>Jawab:</strong> Ya. Satu lisensi AsesMerdeka mendukung maksimal 2 perangkat pribadi aktif (misalnya 1 Laptop dan 1 HP pribadi).</div>
             </div><div class="faq-card">
               <div class="faq-q">Tanya: Bagaimana cara membeli paket AsesMerdeka melalui tombol &quot;Hubungi Admin via WhatsApp&quot;?</div>
-              <div class="faq-a"><strong>Jawab:</strong> Pembelian online otomatis website sementara belum aktif. Klik tombol &quot;Lisensi&quot; di bilah atas, pilih paket &quot;AsesMerdeka Biasa&quot; (Rp149.000 / 12 bulan) atau &quot;AsesMerdeka Reseller&quot; (Rp999.000 / bayar sekali), lalu klik tombol beli untuk melihat rincian dan menekan &quot;Hubungi Admin via WhatsApp&quot;.</div>
+              <div class="faq-a"><strong>Jawab:</strong> Pembelian online otomatis website sementara belum aktif. Klik tombol &quot;Lisensi&quot; di bilah atas, pilih paket &quot;AsesMerdeka Personal&quot; (Rp149.000 / 12 bulan) atau &quot;AsesMerdeka Mitra&quot; (Rp999.000 / bayar sekali), lalu klik tombol beli untuk melihat rincian dan menekan &quot;Hubungi Admin via WhatsApp&quot;.</div>
+            </div><div class="faq-card">
+              <div class="faq-q">Tanya: Apa yang terjadi pada data jika masa aktif lisensi berakhir?</div>
+              <div class="faq-a"><strong>Jawab:</strong> Data siswa, presensi, jurnal, nilai, dan bank soal yang tersimpan lokal di perangkat Anda tetap utuh 100% dan tidak dihapus. Cadangan Sinkronisasi Cloud disimpan maksimal 90 hari setelah masa aktif berakhir sebelum ruang kerja Cloud lama dibersihkan permanen.</div>
             </div><div class="faq-card">
               <div class="faq-q">Tanya: Bagaimana jika data di Laptop dan HP pernah teredit bersamaan dan muncul &quot;Konflik Cloud&quot;?</div>
               <div class="faq-a"><strong>Jawab:</strong> Klik badge &quot;Konflik Cloud&quot; di bilah atas (atau buka &quot;Lisensi&quot;) untuk memilih versi lokal atau versi cloud yang ingin dipertahankan tanpa langsung menimpa diam-diam. Sistem juga menyimpan cadangan pra-konflik lokal.</div>

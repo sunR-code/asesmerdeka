@@ -1208,7 +1208,7 @@ describe('Task 12.4.6 — Cloud Sync Payload Reliability, Chunking, Delta Sync &
         })
       );
       expect(modalHtml).toContain('cloud-sync-error-detail');
-      expect(modalHtml).toContain('HTTP 413');
+      expect(modalHtml).toContain('Ukuran Data Melebihi Batas Sinkronisasi Cloud');
       expect(modalHtml).not.toContain('✓ Tersinkron');
 
       // Manual retry recovers cleanly!

@@ -154,7 +154,7 @@ describe('Task 12.4.4.2 — Staging Branch Detection Hardening & Registry Isolat
     expect(ctx.message).toContain(
       "Operasi lisensi staging pada Preview hanya diizinkan pada branch 'staging' (terdeteksi 'main')."
     );
-    expect(ctx.message).toContain('asesmerdeka-git-staging-sun-r.vercel.app');
+    expect(ctx.message).not.toContain('asesmerdeka-git-staging-sun-r.vercel.app');
 
     const createRes = await callHandler(adminPortalHandler, 'POST', {
       adminPin: TEST_ADMIN_PIN,

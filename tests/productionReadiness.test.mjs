@@ -1204,13 +1204,13 @@ test('AUD-216: Feedback client service menangani kategori meta, offline-first st
   assert.ok(mdOutput.includes('Mata Pelajaran: Bahasa Indonesia'));
   assert.ok(mdOutput.includes('Jenjang / Kelas: SD / 4'));
   assert.ok(mdOutput.includes('Device ID: DEV-TEST-001'));
-  assert.ok(mdOutput.includes('Status Lisensi: Guru Pro'));
+  assert.ok(mdOutput.includes('Status Lisensi: Lisensi Aktif'));
   assert.ok(mdOutput.includes('> Gagal mengekspor berkas Word modul ajar'));
 
   // Periksa isi laporan 2 (Ditinjau)
   assert.ok(mdOutput.includes('🧩 Masih Ada Data Dummy'));
   assert.ok(mdOutput.includes('REP-002'));
-  assert.ok(mdOutput.includes('Status Lisensi: Free / Preview'));
+  assert.ok(mdOutput.includes('Status Lisensi: Mode Pratinjau'));
   assert.ok(mdOutput.includes('> Masih muncul nama siswa "Budi Santoso"'));
 
   // Periksa laporan kosong

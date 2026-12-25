@@ -572,7 +572,7 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
                   >
                     <span style={{ fontWeight: 700, color: '#1e293b' }}>Status Lisensi:</span>
                     <span style={{ fontWeight: 800, color: isPro ? '#059669' : '#d97706' }}>
-                      {isPro ? '✓ Lisensi PRO Aktif' : 'Mode Pratinjau'}
+                      {isPro ? '✓ Lisensi Aktif' : 'Mode Pratinjau'}
                     </span>
                   </div>
                 </div>

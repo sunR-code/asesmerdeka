@@ -665,12 +665,30 @@ export async function manageSchoolTeacherSeatAdmin(
 /**
  * Memperpanjang masa aktif lisensi melalui otoritas server.
  */
+export interface RenewDirectLicensePayload {
+  renewalRef: string;
+  reason: string;
+  customerRef?: string;
+  adminActor?: string;
+}
+
 export async function renewAdminLicense(
   pin: string,
   code: string,
-  expiresAt?: string,
+  expiresAtOrPayload?: string | RenewDirectLicensePayload,
   options?: AdminRequestOptions
-): Promise<{ ok: boolean; expiresAt?: string; errorKind?: AdminApiErrorKind; message: string }> {
+): Promise<{
+  ok: boolean;
+  idempotentReplay?: boolean;
+  expiresAt?: string;
+  previousExpiresAt?: string | null;
+  newExpiresAt?: string;
+  renewalRef?: string;
+  renewedAt?: string;
+  conflict?: boolean;
+  errorKind?: AdminApiErrorKind;
+  message: string;
+}> {
   const cleanPin = (pin || '').trim();
   const cleanCode = normalizeLicenseCodeInput(code);
   if (!cleanPin) {
@@ -680,35 +698,69 @@ export async function renewAdminLicense(
     return { ok: false, errorKind: 'request_failed', message: 'Kode lisensi wajib diisi.' };
   }
 
-  const res = await postAdminPortal<{ ok: boolean; expiresAt?: string; message?: string }>(
-    cleanPin,
-    {
-      action: 'renew_license',
-      licenseCode: cleanCode,
-      ...(expiresAt ? { expiresAt } : {}),
-    },
-    options
-  );
+  const isPayloadObject =
+    typeof expiresAtOrPayload === 'object' && expiresAtOrPayload !== null;
+  const legacyExpiresAt =
+    typeof expiresAtOrPayload === 'string' && expiresAtOrPayload.trim()
+      ? expiresAtOrPayload.trim()
+      : undefined;
+
+  const requestBody = isPayloadObject
+    ? {
+        action: 'renew_license',
+        licenseCode: cleanCode,
+        renewalRef: String(expiresAtOrPayload.renewalRef || '').trim(),
+        reason: String(expiresAtOrPayload.reason || '').trim(),
+        ...(expiresAtOrPayload.customerRef
+          ? { customerRef: String(expiresAtOrPayload.customerRef).trim() }
+          : {}),
+        ...(expiresAtOrPayload.adminActor
+          ? { adminActor: String(expiresAtOrPayload.adminActor).trim() }
+          : {}),
+      }
+    : {
+        action: 'renew_license',
+        licenseCode: cleanCode,
+        ...(legacyExpiresAt ? { expiresAt: legacyExpiresAt } : {}),
+      };
+
+  const res = await postAdminPortal<{
+    ok: boolean;
+    idempotentReplay?: boolean;
+    expiresAt?: string;
+    previousExpiresAt?: string | null;
+    newExpiresAt?: string;
+    renewalRef?: string;
+    renewedAt?: string;
+    conflict?: boolean;
+    message?: string;
+  }>(cleanPin, requestBody, options);
 
   if (res.ok) {
-    const resolvedExpiresAt = res.data.expiresAt || expiresAt;
+    const resolvedExpiresAt = res.data.newExpiresAt || res.data.expiresAt || legacyExpiresAt;
     const list = getStoredAdminLicenses();
     const item = list.find((l) => l.code === cleanCode);
     if (item && resolvedExpiresAt) {
       item.expiresAt = resolvedExpiresAt;
-      item.renewedAt = new Date().toISOString();
+      item.renewedAt = res.data.renewedAt || new Date().toISOString();
       item.lifecycleState = item.usedSeats > 0 ? 'active' : 'paid';
       saveStoredAdminLicenses(list);
     }
     return {
       ok: true,
+      idempotentReplay: Boolean(res.data.idempotentReplay),
       expiresAt: resolvedExpiresAt,
+      previousExpiresAt: res.data.previousExpiresAt ?? null,
+      newExpiresAt: res.data.newExpiresAt || resolvedExpiresAt,
+      renewalRef: res.data.renewalRef,
+      renewedAt: res.data.renewedAt,
       message: res.data.message || 'Masa berlaku lisensi berhasil diperpanjang.',
     };
   }
 
   return {
     ok: false,
+    conflict: res.status === 409,
     errorKind: res.errorKind,
     message: res.message,
   };

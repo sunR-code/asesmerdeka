@@ -2058,7 +2058,7 @@ async function authorizeCloudSyncRequest(
         unauthorized: true,
         expiresAt: seatRecord.expiresAt,
         message:
-          'Masa berlaku lisensi telah berakhir. Sinkronisasi Awan dinonaktifkan sementara, namun data lokal Anda tetap aman.',
+          'Masa berlaku lisensi telah berakhir. Sinkronisasi Cloud dinonaktifkan sementara, namun data lokal Anda tetap aman.',
       },
     };
   }
@@ -3188,7 +3188,7 @@ export default async function handler(req, res) {
         code: 'WORKSPACE_CLEANED_RETENTION_EXPIRED',
         serverWorkspaceGeneration: auth.workspaceGeneration,
         message:
-          'Workspace Cloud generasi sebelumnya telah dibersihkan setelah masa retensi 90 hari kedaluwarsa berakhir. Perpanjang lisensi untuk memulai ruang kerja generasi baru.',
+          'Data sinkronisasi cloud sebelumnya telah dihapus karena melewati batas penyimpanan 90 hari setelah masa aktif berakhir. Perpanjang lisensi Anda untuk mulai menggunakan ruang kerja cloud baru.',
       });
     }
 
@@ -3218,7 +3218,7 @@ export default async function handler(req, res) {
         serverWorkspaceGeneration: auth.workspaceGeneration,
         clientWorkspaceGeneration,
         backupRecommended: true,
-        message: `Generasi workspace lokal (#${clientWorkspaceGeneration}) tidak cocok dengan generasi aktif server (#${auth.workspaceGeneration}). Unduh backup JSON lokal terlebih dahulu sebelum menginisialisasi workspace baru.`,
+        message: `Ruang kerja cloud pada server telah diperbarui sehingga tidak lagi cocok dengan data sinkronisasi perangkat ini. Unduh Backup Data (.json) terlebih dahulu sebelum mengaktifkan ruang kerja cloud baru.`,
       });
     }
 
