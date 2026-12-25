@@ -137,10 +137,12 @@ describe('Task 9.0 — Production Readiness & Release Candidate Gate', () => {
         onUpdateQuota: () => {},
       })
     );
-    expect(htmlPublic).toContain('Lisensi Guru Mandiri');
-    expect(htmlPublic).toContain('Rp 99.000');
-    expect(htmlPublic).toContain('Lisensi Kolektif Sekolah');
-    expect(htmlPublic).toContain('Rp 749.000');
+    expect(htmlPublic).toContain('AsesMerdeka Biasa');
+    expect(htmlPublic).toContain('Rp149.000');
+    expect(htmlPublic).toContain('AsesMerdeka Reseller');
+    expect(htmlPublic).toContain('Rp999.000');
+    expect(htmlPublic).not.toContain('Rp 99.000');
+    expect(htmlPublic).not.toContain('Rp 749.000');
     expect(htmlPublic).not.toContain('Lisensi Guru Mandiri PRO');
     expect(htmlPublic).not.toContain('Lisensi Kolektif Sekolah PRO');
     expect(htmlPublic).not.toContain('via Payment Gateway');
@@ -154,7 +156,7 @@ describe('Task 9.0 — Production Readiness & Release Candidate Gate', () => {
         onClose: () => {},
         quota: makeQuota(),
         onUpdateQuota: () => {},
-        initialWhatsAppModalPlanId: 'pro_sekolah',
+        initialWhatsAppModalPlanId: 'reseller_one_time',
       })
     );
     expect(htmlWhatsAppModal).toContain('Pembelian Online Sementara Belum Tersedia');

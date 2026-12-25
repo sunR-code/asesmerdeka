@@ -153,9 +153,15 @@ class SimulatedUpstashStore {
           }
         }
 
+        if (script.includes('ASESMERDEKA_REGISTER_PENDING_CHUNKS_V1')) {
+          return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
+        }
+
         // LUA_ATOMIC_CAS_SCRIPT & LUA_UPDATE_SECURITY_METADATA_SCRIPT
-        const arg1 = cmd[4];
-        const arg2 = cmd[5];
+        const numKeys = Number(cmd[2] || 1);
+        const arg0 = 3 + numKeys;
+        const arg1 = cmd[arg0];
+        const arg2 = cmd[arg0 + 1];
         if (script.includes('STALE') && typeof arg2 === 'string') {
           const currentRaw = this.kv.get(key);
           if (!currentRaw) return new Response(JSON.stringify({ result: ['MISSING'] }), { status: 200 });
@@ -174,9 +180,9 @@ class SimulatedUpstashStore {
 
         const expectedRev = Number(arg1);
         const nextJson = String(arg2 || '');
-        const reqId = String(cmd[6] || '');
-        const reqHash = String(cmd[7] || '');
-        const reqDevice = String(cmd[8] || '');
+        const reqId = String(cmd[arg0 + 2] || '');
+        const reqHash = String(cmd[arg0 + 3] || '');
+        const reqDevice = String(cmd[arg0 + 4] || '');
         const currentRaw = this.kv.get(key);
 
         if (!currentRaw) {

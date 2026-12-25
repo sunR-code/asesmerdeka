@@ -211,7 +211,7 @@ export function App() {
       const customEvt = e as CustomEvent<{ message?: string }>;
       setErrorMessage(
         customEvt.detail?.message ||
-          'Mode Pratinjau: Silakan aktifkan Kode Lisensi Guru Mandiri atau Lisensi Sekolah terlebih dahulu.'
+          'Mode Pratinjau: Silakan aktifkan Lisensi AsesMerdeka terlebih dahulu.'
       );
       setIsLicenseModalOpen(true);
     };
@@ -704,7 +704,7 @@ export function App() {
   const handlePrint = () => {
     if (!isLicensed(quota.tier)) {
       setErrorMessage(
-        'Mode Pratinjau: Silakan aktifkan Lisensi Guru Mandiri atau Lisensi Sekolah terlebih dahulu untuk mencetak / menyimpan PDF resmi.'
+        'Mode Pratinjau: Silakan aktifkan Lisensi AsesMerdeka terlebih dahulu untuk mencetak / menyimpan PDF resmi.'
       );
       setIsLicenseModalOpen(true);
       return;

@@ -293,28 +293,28 @@ test('AUD-201: PaymentGateway menolak verifikasi pembayaran tanpa kode lisensi y
   const deviceId = licenseManager.getOrCreateDeviceId();
 
   const qrisInvoice = paymentGateway.createPaymentInvoiceSession({
-    planId: 'pro_individu',
+    planId: 'regular_annual',
     methodId: 'qris',
     buyerName: 'Ibu Siti Aminah, S.Pd.',
     buyerEmail: 'siti@smpn1.sch.id',
     deviceId,
   });
 
-  assert.equal(qrisInvoice.baseAmount, 99000);
-  assert.equal(qrisInvoice.totalAmount, 99000);
+  assert.equal(qrisInvoice.baseAmount, 149000);
+  assert.equal(qrisInvoice.totalAmount, 149000);
   assert.ok(qrisInvoice.invoiceId.startsWith('INV-'));
   assert.ok(qrisInvoice.qrisPayload);
 
   const vaInvoice = paymentGateway.createPaymentInvoiceSession({
-    planId: 'pro_sekolah',
+    planId: 'reseller_one_time',
     methodId: 'va_bri',
-    buyerName: 'SMP Negeri 1 Merdeka',
-    buyerEmail: 'admin@smpn1.sch.id',
+    buyerName: 'Ibu Rina Reseller',
+    buyerEmail: 'rina@reseller.sch.id',
     deviceId,
   });
 
-  assert.equal(vaInvoice.baseAmount, 749000);
-  assert.ok(vaInvoice.totalAmount > 749000);
+  assert.equal(vaInvoice.baseAmount, 999000);
+  assert.ok(vaInvoice.totalAmount > 999000);
   assert.ok(vaInvoice.virtualAccountNumber.startsWith('88810'));
 
   // Klik verifikasi tanpa kode atau dengan kode palsu harus ditolak!
@@ -1509,7 +1509,11 @@ test('AUD-219: Client service adminService mengelola sesi, registri lisensi serv
     assert.equal(adminTypes.ADMIN_PLAN_META.pro.prefix, 'GP26');
     assert.equal(adminTypes.ADMIN_PLAN_META.sekolah_pro.defaultMaxSeats, 25);
     assert.equal(adminTypes.ADMIN_PLAN_META.sekolah_pro.prefix, 'SP26');
-    assert.equal(adminTypes.ADMIN_PLANS.length, 5);
+    assert.equal(adminTypes.ADMIN_PLAN_META.regular_annual.prefix, 'RG26');
+    assert.equal(adminTypes.ADMIN_PLAN_META.reseller.prefix, 'RS26');
+    assert.equal(adminTypes.ADMIN_PLAN_META.reseller_customer.prefix, 'RC26');
+    assert.equal(adminTypes.ADMIN_PLANS.length, 8);
+    assert.equal(adminTypes.ADMIN_ACTIVE_PLANS.length, 3);
 
     // 2. Session PIN storage
     adminService.clearAdminSessionPin();

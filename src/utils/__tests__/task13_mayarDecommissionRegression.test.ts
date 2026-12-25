@@ -359,7 +359,7 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
     expect(getMayarSchoolProductId()).toBe('');
 
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Guru Uji',
       buyerEmail: 'guru@sdn.sch.id',
@@ -385,7 +385,7 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
         onClose: () => {},
         quota: makeQuota(),
         onUpdateQuota: () => {},
-        initialWhatsAppModalPlanId: 'pro_individu',
+        initialWhatsAppModalPlanId: 'regular_annual',
       })
     );
     const adminSettingsHtml = renderToStaticMarkup(React.createElement(AdminSettingsTab));
@@ -524,10 +524,10 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
   });
 
   it('4. Checkout manual WhatsApp Admin tetap tersedia dan berfungsi penuh di UI', () => {
-    const waIndiv = buildAdminWhatsAppPurchaseUrl('pro_individu');
-    const waSekolah = buildAdminWhatsAppPurchaseUrl('pro_sekolah');
-    expect(waIndiv).toMatch(/^https:\/\/wa\.me\/6282114625243\?text=/);
-    expect(waSekolah).toMatch(/^https:\/\/wa\.me\/6282114625243\?text=/);
+    const waRegular = buildAdminWhatsAppPurchaseUrl('regular_annual');
+    const waReseller = buildAdminWhatsAppPurchaseUrl('reseller_one_time');
+    expect(waRegular).toMatch(/^https:\/\/wa\.me\/6282114625243\?text=/);
+    expect(waReseller).toMatch(/^https:\/\/wa\.me\/6282114625243\?text=/);
 
     const listHtml = renderToStaticMarkup(
       React.createElement(LicenseModal, {
@@ -537,10 +537,10 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
         onUpdateQuota: () => {},
       })
     );
-    expect(listHtml).toContain('Lisensi Guru Mandiri');
-    expect(listHtml).toContain('Rp 99.000');
-    expect(listHtml).toContain('Lisensi Kolektif Sekolah');
-    expect(listHtml).toContain('Rp 749.000');
+    expect(listHtml).toContain('AsesMerdeka Biasa');
+    expect(listHtml).toContain('Rp149.000');
+    expect(listHtml).toContain('AsesMerdeka Reseller');
+    expect(listHtml).toContain('Rp999.000');
     expect(listHtml).toContain('Info Pembelian &amp; WhatsApp Admin');
 
     const waModalHtml = renderToStaticMarkup(
@@ -549,7 +549,7 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
         onClose: () => {},
         quota: makeQuota(),
         onUpdateQuota: () => {},
-        initialWhatsAppModalPlanId: 'pro_sekolah',
+        initialWhatsAppModalPlanId: 'reseller_one_time',
       })
     );
     expect(waModalHtml).toContain('Pembelian Online Sementara Belum Tersedia');
@@ -561,7 +561,7 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
     const genOrderRes = await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_individu',
+        planId: 'regular_annual',
         invoiceId: 'INV-GEN-TASK13',
         deviceId: 'DEV-GEN-13',
         buyerName: 'Ibu Sari',

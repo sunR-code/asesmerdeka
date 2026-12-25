@@ -427,14 +427,21 @@ async function seedRedisPaymentAuthority(params: {
   transactionId: string;
   eventId?: string;
   licenseCode: string;
-  planId: 'pro_individu' | 'pro_sekolah';
+  planId: 'regular_annual' | 'reseller_one_time' | 'pro_individu' | 'pro_sekolah';
   amount: number;
   deviceId: string;
   buyerName?: string;
   buyerEmail: string;
 }) {
-  const planType = params.planId === 'pro_sekolah' ? 'sekolah' : 'individu';
-  const tier = planType === 'sekolah' ? 'sekolah' : 'guru';
+  const isReseller = params.planId === 'reseller_one_time';
+  const planType = isReseller
+    ? 'reseller'
+    : params.planId === 'regular_annual'
+    ? 'regular_annual'
+    : params.planId === 'pro_sekolah'
+    ? 'sekolah'
+    : 'individu';
+  const tier = isReseller ? 'reseller' : planType === 'sekolah' ? 'sekolah' : 'guru';
   const maxSeats = planType === 'sekolah' ? 25 : 2;
   const now = new Date().toISOString();
   await savePaymentOrderRecord(params.invoiceId, {
@@ -520,11 +527,11 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
   });
 
   it('1. Server Payment Authority menulis bukti ke persistent Redis order/tx/event/seat (tanpa fallback lokal); Mayar webhook 410 (RETIRED)', async () => {
-    const code = makeSerial('GM26', 'PERSIST1');
+    const code = generateOrderLicenseCodeServer('regular_annual', 'PERSIST1');
     const orderRes = await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_individu',
+        planId: 'regular_annual',
         invoiceId: 'INV-711-01',
         deviceId: 'DEV-711-01',
         buyerName: 'Ibu Sari',
@@ -539,8 +546,8 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
       transactionId: 'TXN-AUTH-711-01',
       eventId: 'EVT-AUTH-711-01',
       licenseCode: code,
-      planId: 'pro_individu',
-      amount: 99000,
+      planId: 'regular_annual',
+      amount: 149000,
       deviceId: 'DEV-711-01',
       buyerName: 'Ibu Sari',
       buyerEmail: 'sari@sdn1.sch.id',
@@ -572,17 +579,17 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
 
   it('2. Simulasi lintas serverless isolate: Proses A (Redis paid) -> restart -> Proses B (verify_payment_order) -> Proses C (idempotent re-verify)', async () => {
     const session = createPaymentInvoiceSession({
-      planId: 'pro_sekolah',
+      planId: 'regular_annual',
       methodId: 'qris',
-      buyerName: 'SMPN 3 Nusantara',
-      buyerEmail: 'kepsek@smpn3.sch.id',
+      buyerName: 'Guru Nusantara',
+      buyerEmail: 'guru@smpn3.sch.id',
       deviceId: 'DEV-ISO-B',
     });
 
     const createRes = await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_sekolah',
+        planId: 'regular_annual',
         invoiceId: session.invoiceId,
         deviceId: session.deviceId,
         buyerName: session.buyerName,
@@ -591,16 +598,16 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
     });
     expect(createRes.statusCode).toBe(200);
 
-    const issuedCode = generateOrderLicenseCodeServer('sekolah', 'TXN-ISO-711-02');
-    expect(issuedCode.startsWith('ASM-SK26-')).toBe(true);
+    const issuedCode = generateOrderLicenseCodeServer('regular_annual', 'TXN-ISO-711-02');
+    expect(issuedCode.startsWith('ASM-RG26-')).toBe(true);
 
     await seedRedisPaymentAuthority({
       invoiceId: session.invoiceId,
       transactionId: 'TXN-ISO-711-02',
       eventId: 'EVT-ISO-711-02',
       licenseCode: issuedCode,
-      planId: 'pro_sekolah',
-      amount: 749000,
+      planId: 'regular_annual',
+      amount: 149000,
       deviceId: session.deviceId,
       buyerName: session.buyerName,
       buyerEmail: session.buyerEmail,
@@ -610,11 +617,11 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
     simulateServerlessRestart();
 
     // Proses B: cold start membaca langsung dari Redis, mengklaim kursi, dan mengaktifkan lisensi
-    const verifyB = await verifyPaymentOrderStatusOnline(session, { teacherPin: 'BU_ANI' });
+    const verifyB = await verifyPaymentOrderStatusOnline(session);
     expect(verifyB.ok).toBe(true);
     expect(verifyB.activated).toBe(true);
     expect(verifyB.session.status).toBe('paid');
-    expect(getUserQuota().tier).toBe('sekolah');
+    expect(getUserQuota().tier).toBe('guru');
     expect(getUserQuota().licenseKey).toBe(issuedCode);
 
     const seatAfterB = JSON.parse(redisKV.get(`asesmerdeka:seats:v1:${issuedCode}`)!);
@@ -628,7 +635,7 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
     delete (globalThis as unknown as { __ASESMERDEKA_SERVER_PAYMENT_AUTHORITY__?: unknown })
       .__ASESMERDEKA_SERVER_PAYMENT_AUTHORITY__;
 
-    const verifyC = await verifyPaymentOrderStatusOnline(session, { teacherPin: 'BU_ANI' });
+    const verifyC = await verifyPaymentOrderStatusOnline(session);
     expect(verifyC.ok).toBe(true);
     expect(verifyC.activated).toBe(true);
     expect(verifyC.idempotentReplay).toBe(true);
@@ -638,9 +645,9 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
   });
 
   it('3. Verifikasi tetap berhasil dengan globalThis undefined dan cache browser kosong selama bukti Redis ada', async () => {
-    const code = makeSerial('GM26', 'NOGLOBAL3');
+    const code = generateOrderLicenseCodeServer('regular_annual', 'NOGLOBAL3');
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Pak Budi',
       buyerEmail: 'budi@sdn2.sch.id',
@@ -650,7 +657,7 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
     await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_individu',
+        planId: 'regular_annual',
         invoiceId: session.invoiceId,
         deviceId: session.deviceId,
         buyerEmail: session.buyerEmail,
@@ -661,8 +668,8 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
       transactionId: 'TXN-NOGLOBAL-3',
       eventId: 'EVT-NOGLOBAL-3',
       licenseCode: code,
-      planId: 'pro_individu',
-      amount: 99000,
+      planId: 'regular_annual',
+      amount: 149000,
       deviceId: session.deviceId,
       buyerName: session.buyerName,
       buyerEmail: session.buyerEmail,
@@ -677,7 +684,7 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
         invoiceId: session.invoiceId,
         deviceId: session.deviceId,
         buyerEmail: session.buyerEmail,
-        planId: 'pro_individu',
+        planId: 'regular_annual',
       },
     });
     expect(verifyDirect.statusCode).toBe(200);
@@ -691,9 +698,9 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
   });
 
   it('4. Aktivasi tanpa bukti Redis ditolak pada verify_payment_order maupun requirePaymentProof', async () => {
-    const code = makeSerial('GM26', 'NOPROOF4');
+    const code = generateOrderLicenseCodeServer('regular_annual', 'NOPROOF4');
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Tanpa Bukti',
       buyerEmail: 'noproof@sdn.sch.id',
@@ -703,7 +710,7 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
     await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_individu',
+        planId: 'regular_annual',
         invoiceId: session.invoiceId,
         deviceId: session.deviceId,
         buyerEmail: session.buyerEmail,
@@ -732,9 +739,9 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
   });
 
   it('5. Browser tidak dapat memalsukan status paid atau menyuntikkan globalThis tanpa verifiedBy', () => {
-    const code = makeSerial('SK26', 'SPOOF5');
+    const code = generateOrderLicenseCodeServer('reseller_one_time', 'SPOOF5');
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Penyerang Browser',
       buyerEmail: 'spoof@other.sch.id',
@@ -749,8 +756,8 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
           {
             transactionId: 'TXN-FORGED-05',
             licenseCode: code,
-            planType: 'sekolah',
-            amount: 749000,
+            planType: 'reseller',
+            amount: 999000,
             invoiceId: session.invoiceId,
             deviceId: session.deviceId,
             customerEmail: session.buyerEmail,
@@ -763,7 +770,7 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
     const spoofRes = applyPaymentGatewayCallback(session, {
       status: 'paid',
       transactionId: 'TXN-FORGED-05',
-      paidAmount: 99000,
+      paidAmount: 149000,
       licenseCode: code,
     });
     expect(spoofRes.ok).toBe(false);
@@ -772,11 +779,11 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
 
     // Simulasi cold-start browser + manipulasi planId
     clearPaymentGatewayClientCaches();
-    const tamperedSession = { ...session, planId: 'pro_sekolah' as const };
+    const tamperedSession = { ...session, planId: 'reseller_one_time' as const };
     const planTamperRes = applyPaymentGatewayCallback(tamperedSession, {
       status: 'paid',
       transactionId: 'TXN-FORGED-05',
-      paidAmount: 99000,
+      paidAmount: 149000,
       licenseCode: code,
     });
     expect(planTamperRes.ok).toBe(false);
@@ -860,9 +867,9 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
   });
 
   it('10. Browser redirect kembali sebelum otorisasi pembayaran tiba tetap pending, lalu aktif begitu server mencatat paid', async () => {
-    const code = makeSerial('GM26', 'EARLYBR10');
+    const code = generateOrderLicenseCodeServer('regular_annual', 'EARLYBR10');
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'va_bri',
       buyerName: 'Ibu Nina',
       buyerEmail: 'nina@sdn3.sch.id',
@@ -872,7 +879,7 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
     await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_individu',
+        planId: 'regular_annual',
         invoiceId: session.invoiceId,
         deviceId: session.deviceId,
         buyerEmail: session.buyerEmail,
@@ -890,8 +897,8 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
       transactionId: 'TXN-LATEWH-10',
       eventId: 'EVT-LATEWH-10',
       licenseCode: code,
-      planId: 'pro_individu',
-      amount: 99000,
+      planId: 'regular_annual',
+      amount: 149000,
       deviceId: session.deviceId,
       buyerName: session.buyerName,
       buyerEmail: session.buyerEmail,
@@ -905,9 +912,9 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
   });
 
   it('11. Order paid yang sudah tercatat di Redis tidak tertimpa create_payment_order belakangan dan tetap aktif saat verify', async () => {
-    const code = makeSerial('GM26', 'PREWH11');
+    const code = generateOrderLicenseCodeServer('regular_annual', 'PREWH11');
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Pak Dedi',
       buyerEmail: 'dedi@sdn4.sch.id',
@@ -919,8 +926,8 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
       transactionId: 'TXN-PREWH-11',
       eventId: 'EVT-PREWH-11',
       licenseCode: code,
-      planId: 'pro_individu',
-      amount: 99000,
+      planId: 'regular_annual',
+      amount: 149000,
       deviceId: session.deviceId,
       buyerName: session.buyerName,
       buyerEmail: session.buyerEmail,
@@ -930,7 +937,7 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
     const lateOrderCreate = await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_individu',
+        planId: 'regular_annual',
         invoiceId: session.invoiceId,
         deviceId: session.deviceId,
         buyerEmail: session.buyerEmail,
@@ -944,7 +951,7 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
     const conflictingOrder = await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_sekolah',
+        planId: 'reseller_one_time',
         invoiceId: session.invoiceId,
       },
     });
@@ -960,19 +967,19 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
   });
 
   it('12. Lisensi hanya aktif sekali & menjaga kursi aktif tetap utuh; webhook Mayar mengembalikan 410 (RETIRED)', async () => {
-    const code = makeSerial('SK26', 'STATE12');
+    const code = generateOrderLicenseCodeServer('regular_annual', 'STATE12');
     const session = createPaymentInvoiceSession({
-      planId: 'pro_sekolah',
+      planId: 'regular_annual',
       methodId: 'qris',
-      buyerName: 'SMAN 5',
-      buyerEmail: 'tu@sman5.sch.id',
+      buyerName: 'Ibu Nina Guru',
+      buyerEmail: 'nina@sman5.sch.id',
       deviceId: 'DEV-STATE-12',
     });
 
     await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_sekolah',
+        planId: 'regular_annual',
         invoiceId: session.invoiceId,
         deviceId: session.deviceId,
         buyerEmail: session.buyerEmail,
@@ -984,16 +991,16 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
       transactionId: 'TXN-PAID-12',
       eventId: 'EVT-PAID-12',
       licenseCode: code,
-      planId: 'pro_sekolah',
-      amount: 749000,
+      planId: 'regular_annual',
+      amount: 149000,
       deviceId: session.deviceId,
       buyerName: session.buyerName,
       buyerEmail: session.buyerEmail,
     });
 
-    await verifyPaymentOrderStatusOnline(session, { teacherPin: 'PIN_12' });
+    await verifyPaymentOrderStatusOnline(session);
     // Verifikasi idempoten kedua tidak menambah kursi
-    await verifyPaymentOrderStatusOnline(session, { teacherPin: 'PIN_12' });
+    await verifyPaymentOrderStatusOnline(session);
 
     const lateWh = await invokeHandler(mayarWebhookHandler, {
       body: { id: 'EVT-LATE-12', event: 'payment.failed', data: { orderId: session.invoiceId } },
@@ -1021,9 +1028,9 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
     localStorage.setItem('asesmerdeka_jurnal_v1', jurnalSnapshot);
     localStorage.setItem('asesmerdeka_erapor_v1', eraporSnapshot);
 
-    const code = makeSerial('GM26', 'ACADA13');
+    const code = generateOrderLicenseCodeServer('regular_annual', 'ACADA13');
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Guru Akademik',
       buyerEmail: 'akademik@sdn7.sch.id',
@@ -1033,7 +1040,7 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
     await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_individu',
+        planId: 'regular_annual',
         invoiceId: session.invoiceId,
         deviceId: session.deviceId,
         buyerEmail: session.buyerEmail,
@@ -1053,8 +1060,8 @@ describe('Task 7.1.1 — Payment Authority Persistence & Retired Mayar Webhook C
       transactionId: 'TXN-ACAD-13',
       eventId: 'EVT-ACAD-13',
       licenseCode: code,
-      planId: 'pro_individu',
-      amount: 99000,
+      planId: 'regular_annual',
+      amount: 149000,
       deviceId: session.deviceId,
       buyerName: session.buyerName,
       buyerEmail: session.buyerEmail,

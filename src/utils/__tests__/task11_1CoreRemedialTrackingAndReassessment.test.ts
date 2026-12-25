@@ -231,8 +231,13 @@ class UpstashSim111 {
         if (script.includes('ASESMERDEKA_RATE_LIMIT_V1')) {
           return new Response(JSON.stringify({ result: [0, -1] }), { status: 200 });
         }
-        const expectedRev = Number(cmd[4]);
-        const nextJson = String(cmd[5] || '');
+        if (script.includes('ASESMERDEKA_REGISTER_PENDING_CHUNKS_V1')) {
+          return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
+        }
+        const numKeys = Number(cmd[2] || 1);
+        const arg0 = 3 + numKeys;
+        const expectedRev = Number(cmd[arg0]);
+        const nextJson = String(cmd[arg0 + 1] || '');
         const currentRaw = this.kv.get(key);
         if (!currentRaw) {
           if (!Number.isNaN(expectedRev) && expectedRev > 0) {
@@ -243,7 +248,7 @@ class UpstashSim111 {
         }
         const parsed = JSON.parse(currentRaw) as { revision?: number; lastRequestId?: string };
         const curRev = Number(parsed.revision) || 1;
-        if (cmd[6] && parsed.lastRequestId === String(cmd[6])) {
+        if (cmd[arg0 + 2] && parsed.lastRequestId === String(cmd[arg0 + 2])) {
           return new Response(
             JSON.stringify({ result: ['IDEMPOTENT', String(curRev), currentRaw] }),
             { status: 200 }

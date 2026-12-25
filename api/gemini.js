@@ -96,7 +96,7 @@ export default async function handler(req, res) {
 
       if (!cleanCode || tier === 'free') {
         return res.status(403).json({
-          error: 'Fitur Generator AI memerlukan lisensi PRO atau Kolektif Sekolah yang aktif.',
+          error: 'Fitur Generator AI memerlukan lisensi AsesMerdeka yang aktif.',
           code: 'LICENSE_REQUIRED',
           valid: false,
         });
@@ -131,11 +131,32 @@ export default async function handler(req, res) {
         });
       }
 
-      if (seatRecord && (seatRecord.lifecycleState === 'suspended' || seatRecord.suspended)) {
+      if (
+        seatRecord &&
+        (seatRecord.lifecycleState === 'suspended' ||
+          seatRecord.suspended ||
+          seatRecord.resellerStatus === 'suspended')
+      ) {
         return res.status(403).json({
           error: 'Lisensi sedang ditangguhkan sementara.',
           code: 'LICENSE_SUSPENDED',
           suspended: true,
+          valid: false,
+        });
+      }
+
+      const geminiPrefix = extractLicensePlanPrefix(cleanCode);
+      if (
+        (geminiPrefix === 'RS26' || geminiPrefix === 'RC26') &&
+        (!seatRecord ||
+          (geminiPrefix === 'RS26' &&
+            (seatRecord.resellerRights !== true || seatRecord.entitlementType !== 'reseller_entitlement')) ||
+          (geminiPrefix === 'RC26' &&
+            (seatRecord.entitlementType !== 'reseller_customer' || !seatRecord.resellerOwnerId)))
+      ) {
+        return res.status(403).json({
+          error: 'Hak lisensi reseller/pelanggan tidak terdaftar di server.',
+          code: 'LICENSE_INVALID',
           valid: false,
         });
       }

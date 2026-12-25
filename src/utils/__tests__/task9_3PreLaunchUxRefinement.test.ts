@@ -45,6 +45,7 @@ import { HelpFeedbackModal } from '../../components/HelpFeedbackModal';
 import { TeacherGuideView } from '../../components/TeacherGuideView';
 import {
   HIDDEN_AI_PRO_PLAN_IDS,
+  LEGACY_ARCHIVED_PLANS,
   ONE_TIME_PLANS,
   PUBLIC_VISIBLE_PLAN_IDS,
   buildAdminWhatsAppPurchaseUrl,
@@ -103,9 +104,9 @@ describe('Task 9.3 — Pre-Launch UX Refinement (License Packages, WhatsApp Purc
     vi.restoreAllMocks();
   });
 
-  it('Bagian A: hanya 2 paket utama tampil di UI publik, 2 paket AI PRO disembunyikan, dan definisi internal tetap utuh', () => {
-    expect(PUBLIC_VISIBLE_PLAN_IDS).toEqual(['pro_individu', 'pro_sekolah']);
-    expect(HIDDEN_AI_PRO_PLAN_IDS).toEqual(['pro_ai', 'sekolah_pro']);
+  it('Bagian A: hanya 2 paket utama tampil di UI publik (Biasa Rp149.000 & Reseller Rp999.000), paket lama dipensiunkan namun arsip internal tetap utuh', () => {
+    expect(PUBLIC_VISIBLE_PLAN_IDS).toEqual(['regular_annual', 'reseller_one_time']);
+    expect(HIDDEN_AI_PRO_PLAN_IDS).toEqual([]);
 
     const html = renderToStaticMarkup(
       React.createElement(LicenseModal, {
@@ -116,32 +117,35 @@ describe('Task 9.3 — Pre-Launch UX Refinement (License Packages, WhatsApp Purc
       })
     );
 
-    // Dua paket utama tetap tampil dengan harga dan fitur asli
-    expect(html).toContain('Lisensi Guru Mandiri');
-    expect(html).toContain('Rp 99.000');
-    expect(html).toContain('Rp 249.000');
-    expect(html).toContain('1 Guru Mandiri');
-    expect(html).toContain('Lisensi Kolektif Sekolah');
-    expect(html).toContain('Rp 749.000');
-    expect(html).toContain('Rp 1.499.000');
-    expect(html).toContain('25 Guru');
-    expect(html).toContain('SPJ Dana BOS');
+    // Tepat dua paket utama tampil dengan harga dan label final
+    expect(html).toContain('AsesMerdeka Biasa');
+    expect(html).toContain('Rp149.000');
+    expect(html).toContain('Untuk Guru');
+    expect(html).toContain('AsesMerdeka Reseller');
+    expect(html).toContain('Rp999.000');
+    expect(html).toContain('Untuk Guru yang Ingin Menjual AsesMerdeka');
+    expect(html).toContain('bukan deposit atau saldo');
 
-    // Dua paket AI PRO tidak tampil di UI publik dan aria-label dialog sesuai fungsi aktual
-    expect(html).toContain('aria-label="Aktivasi Lisensi Resmi — Cukup Sekali Beli"');
+    // Harga lama dan paket lama tidak tampil di UI publik
+    expect(html).toContain('aria-label="Pilih Paket &amp; Aktivasi Lisensi AsesMerdeka"');
     expect(html).toContain('aria-label="Tutup jendela lisensi"');
     expect(html).not.toContain('Pembelian Sekali Beli &amp; Aktivasi Lisensi Guru PRO');
-    expect(html).not.toContain('Pembelian Sekali Beli & Aktivasi Lisensi Guru PRO');
-    expect(html).not.toContain('Lisensi Guru Mandiri PRO');
+    expect(html).not.toContain('Lisensi Guru Mandiri');
+    expect(html).not.toContain('Lisensi Kolektif Sekolah');
+    expect(html).not.toContain('Rp 99.000');
+    expect(html).not.toContain('Rp 749.000');
     expect(html).not.toContain('Rp 199.000');
-    expect(html).not.toContain('Lisensi Kolektif Sekolah PRO');
+    expect(html).not.toContain('Rp 1.499.000');
     expect(html).not.toContain('Gemini Pro Enterprise');
 
-    // Backend / kompatibilitas lisensi terdahulu tetap dipertahankan
-    expect(ONE_TIME_PLANS.pro_ai.price).toBe(199000);
-    expect(ONE_TIME_PLANS.sekolah_pro.price).toBe(1499000);
+    // Arsip & kompatibilitas lisensi terdahulu tetap dipertahankan read-only
+    expect(ONE_TIME_PLANS.regular_annual.price).toBe(149000);
+    expect(ONE_TIME_PLANS.reseller_one_time.price).toBe(999000);
+    expect(LEGACY_ARCHIVED_PLANS.pro_ai.price).toBe(199000);
+    expect(LEGACY_ARCHIVED_PLANS.sekolah_pro.price).toBe(1499000);
     expect(isLicensed('pro')).toBe(true);
     expect(isLicensed('sekolah_pro')).toBe(true);
+    expect(isLicensed('reseller')).toBe(true);
     expect(getTierDisplayName('pro')).toBeTruthy();
     expect(getTierDisplayName('sekolah_pro')).toBeTruthy();
   });
@@ -158,41 +162,45 @@ describe('Task 9.3 — Pre-Launch UX Refinement (License Packages, WhatsApp Purc
     expect(configuredNumber).toMatch(/^628\d{7,13}$/);
 
     // Safe failure bila konfigurasi kosong (Bagian B4)
-    expect(buildAdminWhatsAppPurchaseUrl('pro_individu', '')).toBe('');
+    expect(buildAdminWhatsAppPurchaseUrl('regular_annual', '')).toBe('');
 
     // Pesan spesifik per paket
-    const msgIndividu = buildWhatsAppPurchaseMessage('pro_individu');
-    expect(msgIndividu).toContain('Lisensi Guru Mandiri');
-    expect(msgIndividu).toContain('Rp 99.000');
+    const msgRegular = buildWhatsAppPurchaseMessage('regular_annual');
+    expect(msgRegular).toContain('AsesMerdeka Biasa');
+    expect(msgRegular).toContain('regular_annual');
+    expect(msgRegular).toContain('Rp149.000');
+    expect(msgRegular).toContain('12 bulan');
 
-    const msgSekolah = buildWhatsAppPurchaseMessage('pro_sekolah');
-    expect(msgSekolah).toContain('Lisensi Kolektif Sekolah');
-    expect(msgSekolah).toContain('Rp 749.000');
-    expect(msgSekolah.toLowerCase()).toContain('jumlah guru');
-    expect(msgSekolah.toLowerCase()).toContain('aktivasi lisensi kolektif');
+    const msgReseller = buildWhatsAppPurchaseMessage('reseller_one_time');
+    expect(msgReseller).toContain('AsesMerdeka Reseller');
+    expect(msgReseller).toContain('reseller_one_time');
+    expect(msgReseller).toContain('Rp999.000');
+    expect(msgReseller).toContain('One-time');
+    expect(msgReseller.toLowerCase()).toContain('per-customer fee: none');
+    expect(msgReseller.toLowerCase()).toContain('monthly fee: none');
 
-    const urlIndividu = buildAdminWhatsAppPurchaseUrl('pro_individu');
-    const urlSekolah = buildAdminWhatsAppPurchaseUrl('pro_sekolah');
-    expect(urlIndividu).toMatch(/^https:\/\/wa\.me\/628\d+\?text=/);
-    expect(urlSekolah).toMatch(/^https:\/\/wa\.me\/628\d+\?text=/);
-    expect(decodeURIComponent(urlIndividu.split('text=')[1])).toContain('Lisensi Guru Mandiri');
-    expect(decodeURIComponent(urlSekolah.split('text=')[1])).toContain('Lisensi Kolektif Sekolah');
+    const urlRegular = buildAdminWhatsAppPurchaseUrl('regular_annual');
+    const urlReseller = buildAdminWhatsAppPurchaseUrl('reseller_one_time');
+    expect(urlRegular).toMatch(/^https:\/\/wa\.me\/628\d+\?text=/);
+    expect(urlReseller).toMatch(/^https:\/\/wa\.me\/628\d+\?text=/);
+    expect(decodeURIComponent(urlRegular.split('text=')[1])).toContain('AsesMerdeka Biasa');
+    expect(decodeURIComponent(urlReseller.split('text=')[1])).toContain('AsesMerdeka Reseller');
 
-    // Render modal pemberitahuan pembelian online belum tersedia untuk paket Sekolah
+    // Render modal pemberitahuan pembelian online belum tersedia untuk paket Reseller
     const modalHtml = renderToStaticMarkup(
       React.createElement(LicenseModal, {
         isOpen: true,
         onClose: () => {},
         quota: makeQuota(),
         onUpdateQuota: () => {},
-        initialWhatsAppModalPlanId: 'pro_sekolah',
+        initialWhatsAppModalPlanId: 'reseller_one_time',
       })
     );
     expect(modalHtml).toContain('Pembelian Online Sementara Belum Tersedia');
     expect(modalHtml).toContain('Hubungi Admin via WhatsApp');
     expect(modalHtml).toContain('Kembali / Tutup');
-    expect(modalHtml).toContain('Lisensi Kolektif Sekolah');
-    expect(modalHtml).toContain('Hingga 25 Guru');
+    expect(modalHtml).toContain('AsesMerdeka Reseller');
+    expect(modalHtml).toContain('Rp999.000');
     expect(modalHtml).not.toContain('via Payment Gateway');
     expect(modalHtml).not.toContain('@admin');
   });

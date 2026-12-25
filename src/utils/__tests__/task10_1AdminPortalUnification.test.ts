@@ -93,7 +93,7 @@ import {
   isLicensed,
   isProAiTier,
 } from '../licenseManager';
-import { ONE_TIME_PLANS } from '../paymentGateway';
+import { LEGACY_ARCHIVED_PLANS, ONE_TIME_PLANS } from '../paymentGateway';
 import type { UserQuota } from '../../types/assessment';
 
 // @ts-expect-error serverless JS handler tested directly
@@ -197,7 +197,7 @@ describe('Task 10.1 — Unify Admin Access & Remove Legacy Inline Admin Panel', 
       })
     );
     expect(htmlWithAdminParam).toContain('Aktivasi &amp; Sinkronkan');
-    expect(htmlWithAdminParam).toContain('Contoh: ASM-GM26-XXXX-XXXX-XXXX');
+    expect(htmlWithAdminParam).toContain('Contoh: ASM-RG26-XXXX-XXXX-XXXX');
     expect(htmlWithAdminParam).not.toContain('Masukkan PIN Admin');
     expect(htmlWithAdminParam).not.toContain('Buka Panel Admin');
     expect(htmlWithAdminParam).not.toContain('Panel Admin, Link Mayar.id');
@@ -274,8 +274,10 @@ describe('Task 10.1 — Unify Admin Access & Remove Legacy Inline Admin Panel', 
     expect(isProAiTier('sekolah_pro')).toBe(true);
     expect(getTierDisplayName('pro')).toContain('PRO');
     expect(getTierDisplayName('sekolah_pro')).toContain('Sekolah PRO');
-    expect(ONE_TIME_PLANS.pro_ai.price).toBe(199000);
-    expect(ONE_TIME_PLANS.sekolah_pro.price).toBe(1499000);
+    expect(LEGACY_ARCHIVED_PLANS.pro_ai.price).toBe(199000);
+    expect(LEGACY_ARCHIVED_PLANS.sekolah_pro.price).toBe(1499000);
+    expect(ONE_TIME_PLANS.regular_annual.price).toBe(149000);
+    expect(ONE_TIME_PLANS.reseller_one_time.price).toBe(999000);
   });
 
   it('F: /api/admin-portal menolak akses tanpa PIN valid & AdminPortal tidak membuka dasbor sebelum autentikasi', async () => {

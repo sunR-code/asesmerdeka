@@ -144,7 +144,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   const [confirmLogoutDevice, setConfirmLogoutDevice] = useState(false);
   const [showOptionalIndividualPinInput, setShowOptionalIndividualPinInput] = useState(false);
 
-  const [selectedPlanId, setSelectedPlanId] = useState<OneTimePlanId>('pro_individu');
+  const [selectedPlanId, setSelectedPlanId] = useState<OneTimePlanId>('regular_annual');
   const [whatsAppModalPlanId, setWhatsAppModalPlanId] = useState<OneTimePlanId | null>(
     initialWhatsAppModalPlanId
   );
@@ -229,15 +229,15 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   const isPro = isUnlocked;
   const safeSelectedPlanId: OneTimePlanId = PUBLIC_VISIBLE_PLAN_IDS.includes(selectedPlanId)
     ? selectedPlanId
-    : 'pro_individu';
-  const currentPlan = ONE_TIME_PLANS[safeSelectedPlanId] || ONE_TIME_PLANS['pro_individu'];
+    : 'regular_annual';
+  const currentPlan = ONE_TIME_PLANS[safeSelectedPlanId] || ONE_TIME_PLANS.regular_annual;
   const activeSeatInfo = isUnlocked && quota.licenseKey ? getLicenseSeatStatus(quota.licenseKey) : null;
   const lastLicenseStatus = !isUnlocked ? getLastLicenseStatusMetadata() : null;
   const tierName = getTierDisplayName(quota.tier);
   const badgeName = getTierBadgeLabel(quota.tier);
 
   const whatsAppModalPlan = whatsAppModalPlanId
-    ? ONE_TIME_PLANS[whatsAppModalPlanId] || ONE_TIME_PLANS.pro_individu
+    ? ONE_TIME_PLANS[whatsAppModalPlanId] || ONE_TIME_PLANS.regular_annual
     : null;
   const whatsAppPurchaseUrl = whatsAppModalPlanId
     ? buildAdminWhatsAppPurchaseUrl(whatsAppModalPlanId)
@@ -266,12 +266,9 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
 
     setIsActivating(true);
     try {
-      const isSchoolLicenseKey =
-        isSchoolCollectiveLicenseCode(trimmed) ||
-        selectedPlanId === 'pro_sekolah' ||
-        selectedPlanId === 'sekolah_pro';
+      const isSchoolLicenseKey = isSchoolCollectiveLicenseCode(trimmed);
       const cleanTeacherPin = teacherPinInput.trim();
-      if (isSchoolCollectiveLicenseCode(trimmed) && cleanTeacherPin.length < 2) {
+      if (isSchoolLicenseKey && cleanTeacherPin.length < 2) {
         setStatusMessage({
           text: 'Lisensi Kolektif Sekolah (25 Guru) mewajibkan Nama Singkat / PIN Pribadi Guru minimal 2 karakter agar kursi (maks. 2 perangkat per guru) tidak bentrok dengan guru lain.',
           isError: true,
@@ -279,7 +276,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
         return;
       }
 
-      // 1. Verifikasi kode lisensi ke server Registry AsesMerdeka & klaim seat (Individu 2 perangkat / Sekolah 25 Guru × 2 perangkat)
+      // 1. Verifikasi kode lisensi ke server Registry AsesMerdeka & klaim seat (Biasa/Reseller/Pelanggan 2 perangkat / Sekolah 25 Guru)
       const licenseVerify = await verifyLicenseOnline(
         trimmed,
         quota.deviceId,
@@ -312,6 +309,12 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
       const res = activateLicense(trimmed, {
         teacherPin: isSchoolLicenseKey ? cleanTeacherPin : undefined,
         expiresAt: licenseVerify.expiresAt,
+        tier: licenseVerify.tier,
+        entitlementType: licenseVerify.entitlementType,
+        resellerRights: licenseVerify.resellerRights,
+        resellerId: licenseVerify.resellerId,
+        resellerStatus: licenseVerify.resellerStatus,
+        resellerOwnerId: licenseVerify.resellerOwnerId,
       });
       if (res.success) {
         onUpdateQuota(res.quota);
@@ -458,8 +461,10 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
       aria-modal="true"
       aria-label={
         isUnlocked
-          ? `Lisensi ${tierName} Aktif Permanen`
-          : 'Aktivasi Lisensi Resmi — Cukup Sekali Beli'
+          ? quota.resellerRights
+            ? 'Hak Reseller AsesMerdeka Aktif'
+            : `Lisensi ${tierName} Aktif`
+          : 'Pilih Paket & Aktivasi Lisensi AsesMerdeka'
       }
       className="modal-overlay"
       onClick={onClose}
@@ -497,14 +502,18 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
             </div>
             <div>
               <h2 style={{ fontSize: 17, fontWeight: 800, color: 'var(--text-main)' }}>
-                {isUnlocked ? `Lisensi ${tierName} Aktif Permanen` : 'Aktivasi Lisensi Resmi — Cukup Sekali Beli'}
+                {isUnlocked
+                  ? quota.resellerRights
+                    ? 'Hak Reseller AsesMerdeka Aktif'
+                    : `Lisensi ${tierName} Aktif`
+                  : 'Pilih Paket & Aktivasi Lisensi AsesMerdeka'}
               </h2>
               <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                 {isUnlocked
                   ? `Status: LISENSI ${badgeName} AKTIF • Kode: ${quota.licenseKey || 'RESMI'} (${
                       activeSeatInfo ? `${Math.max(1, activeSeatInfo.usedSeats)}/${activeSeatInfo.maxSeats}` : '1/1'
                     } ${quota.tier === 'sekolah' || quota.tier === 'sekolah_pro' ? 'Guru' : 'Perangkat'})`
-                  : 'Mode Pratinjau (Lihat Fitur) — Aktifkan Lisensi untuk Buat & Unduh Dokumen Tanpa Batas'}
+                  : 'Mode Pratinjau — Pilih paket AsesMerdeka Biasa atau Reseller, atau masukkan kode lisensi aktif Anda'}
               </p>
             </div>
           </div>
@@ -675,13 +684,20 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                           letterSpacing: '0.03em',
                         }}
                       >
-                        ✓ TERVERIFIKASI RESMI • AKTIF SELAMANYA (LIFETIME)
+                        {quota.resellerRights || quota.tier === 'reseller'
+                          ? '✓ HAK RESELLER AKTIF • BAYAR SEKALI (TANPA RENEWAL)'
+                          : quota.expiresAt
+                          ? '✓ TERVERIFIKASI RESMI • AKTIF 12 BULAN'
+                          : '✓ TERVERIFIKASI RESMI • LISENSI AKTIF'}
                       </span>
                       <div style={{ fontSize: 17, fontWeight: 900, color: '#064e3b' }}>
                         Paket {tierName}
+                        {quota.resellerId ? ` (${quota.resellerId})` : ''}
                       </div>
                       <div style={{ fontSize: 12, color: '#047857', marginTop: 2 }}>
-                        Seluruh fitur generator AI, dokumen kurikulum, dan unduhan Word (.docx) / ZIP bebas batas kuota & tanpa watermark.
+                        {quota.resellerRights || quota.tier === 'reseller'
+                          ? 'Mencakup akses aplikasi pribadi penuh + hak menjual AsesMerdeka tanpa batas pelanggan dan tanpa biaya per pelanggan.'
+                          : 'Seluruh fitur generator AI, dokumen kurikulum, dan unduhan Word (.docx) / ZIP aktif di perangkat terdaftar.'}
                       </div>
                     </div>
                   </div>
@@ -1531,8 +1547,8 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                     >
                       <Key size={13} />
                       {showChangeLicense
-                        ? 'Sembunyikan Opsi Ganti Kode / Paket Lain'
-                        : 'Ganti Kode Lisensi / Lihat Paket Sekolah'}
+                        ? 'Sembunyikan Opsi Ganti Kode / Lihat Paket'
+                        : 'Ganti Kode Lisensi / Lihat Paket'}
                     </button>
 
                     <button
@@ -1640,21 +1656,21 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               </>
             )}
 
-            {/* TAMPILKAN PILIHAN PAKET & FORM INPUT KODE HANYA JIKA BELUM AKTIVASI ATAU KLIK "GANTI KODE" */}
+            {/* TAMPILKAN PILIHAN 2 PAKET RESMI & FORM INPUT KODE HANYA JIKA BELUM AKTIVASI ATAU KLIK "GANTI KODE" */}
             {(!isUnlocked || showChangeLicense) && (
               <>
-                {/* 1. Pilihan 2 Paket Utama (Guru Mandiri & Kolektif Sekolah) */}
+                {/* 1. Pilihan 2 Paket Resmi (AsesMerdeka Biasa & AsesMerdeka Reseller) */}
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
                   {PUBLIC_VISIBLE_PLAN_IDS.map((planKey) => {
                     const plan = ONE_TIME_PLANS[planKey];
                     const isSelected = safeSelectedPlanId === planKey;
-                    const isSchoolPlan = planKey === 'pro_sekolah';
+                    const isResellerPlan = planKey === 'reseller_one_time';
 
                     let cardBorder = '1px solid var(--border-subtle)';
                     let cardBg = '#ffffff';
                     if (isSelected) {
-                      cardBorder = isSchoolPlan ? '2px solid #059669' : '2px solid #2563eb';
-                      cardBg = isSchoolPlan ? '#ecfdf5' : '#eff6ff';
+                      cardBorder = isResellerPlan ? '2px solid #059669' : '2px solid #2563eb';
+                      cardBg = isResellerPlan ? '#ecfdf5' : '#eff6ff';
                     }
 
                     return (
@@ -1683,13 +1699,13 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                               fontWeight: 800,
                               padding: '3px 9px',
                               borderRadius: 99,
-                              background: isSchoolPlan ? '#d1fae5' : '#dbeafe',
-                              color: isSchoolPlan ? '#065f46' : '#1e40af',
+                              background: isResellerPlan ? '#d1fae5' : '#dbeafe',
+                              color: isResellerPlan ? '#065f46' : '#1e40af',
                               display: 'inline-block',
                               marginBottom: 8,
                             }}
                           >
-                            {plan.badge}
+                            {plan.label}
                           </span>
 
                           <div style={{ fontSize: 15, fontWeight: 800, color: 'var(--text-main)' }}>{plan.name}</div>
@@ -1699,22 +1715,14 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                               style={{
                                 fontSize: 21,
                                 fontWeight: 900,
-                                color: isSchoolPlan ? '#059669' : '#2563eb',
+                                color: isResellerPlan ? '#059669' : '#2563eb',
                               }}
                             >
                               {plan.priceFormatted}
                             </span>
-                            <span
-                              style={{
-                                fontSize: 12,
-                                color: '#94a3b8',
-                                textDecoration: 'line-through',
-                                fontWeight: 600,
-                              }}
-                            >
-                              {plan.originalPriceFormatted}
+                            <span style={{ fontSize: 11, color: '#0f172a', fontWeight: 700 }}>
+                              • {isResellerPlan ? 'Bayar Sekali' : '12 Bulan'}
                             </span>
-                            <span style={{ fontSize: 11, color: '#0f172a', fontWeight: 700 }}>• Sekali Bayar</span>
                           </div>
 
                           <p style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 8, lineHeight: 1.45 }}>
@@ -1725,9 +1733,9 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                             style={{
                               fontSize: 11.5,
                               fontWeight: 700,
-                              color: isSchoolPlan ? '#065f46' : '#1e3a8a',
-                              background: isSchoolPlan ? '#ecfdf5' : '#f8fafc',
-                              border: `1px solid ${isSchoolPlan ? '#a7f3d0' : '#e2e8f0'}`,
+                              color: isResellerPlan ? '#065f46' : '#1e3a8a',
+                              background: isResellerPlan ? '#ecfdf5' : '#f8fafc',
+                              border: `1px solid ${isResellerPlan ? '#a7f3d0' : '#e2e8f0'}`,
                               borderRadius: 8,
                               padding: '6px 10px',
                               marginBottom: 10,
@@ -1745,13 +1753,32 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                               <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
                                 <CheckCircle2
                                   size={13}
-                                  color={isSchoolPlan ? '#059669' : '#2563eb'}
+                                  color={isResellerPlan ? '#059669' : '#2563eb'}
                                   style={{ marginTop: 2, flexShrink: 0 }}
                                 />
                                 <span>{feat}</span>
                               </div>
                             ))}
                           </div>
+
+                          {plan.clarificationNote && (
+                            <div
+                              data-testid="reseller-non-deposit-clarification"
+                              style={{
+                                marginTop: 10,
+                                padding: '8px 10px',
+                                borderRadius: 8,
+                                background: '#ffffff',
+                                border: '1px solid #6ee7b7',
+                                color: '#065f46',
+                                fontSize: 11,
+                                fontWeight: 700,
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              {plan.clarificationNote}
+                            </div>
+                          )}
                         </div>
 
                         <button
@@ -1760,7 +1787,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                             e.stopPropagation();
                             handleOpenPurchaseFlow(plan.id);
                           }}
-                          className={`btn ${isSchoolPlan ? 'btn-success' : 'btn-primary'}`}
+                          className={`btn ${isResellerPlan ? 'btn-success' : 'btn-primary'}`}
                           style={{
                             width: '100%',
                             minHeight: 44,
@@ -1807,7 +1834,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                     </span>
                   </button>
                   <div style={{ fontSize: 11.5, color: 'var(--text-muted)', textAlign: 'center', lineHeight: 1.45 }}>
-                    Pembelian online otomatis melalui website sementara belum aktif. Klik tombol di atas untuk panduan pemesanan melalui WhatsApp Admin atau masukkan kode lisensi di bawah.
+                    Pembelian online otomatis melalui website sementara belum aktif. Klik tombol di atas untuk pemesanan melalui WhatsApp Admin atau masukkan kode lisensi Anda di bawah.
                   </div>
                 </div>
 
@@ -1825,8 +1852,8 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                       <Key size={15} color="#2563eb" />
                       <h3 style={{ fontSize: 13.5, fontWeight: 800, color: 'var(--text-main)' }}>
                         {isUnlocked
-                          ? 'Ganti Kode Lisensi / Masukkan Kode Paket Sekolah:'
-                          : 'Sudah Membayar / Punya Kode dari Mitra? Masukkan Kode Lisensi:'}
+                          ? 'Ganti Kode Lisensi Resmi:'
+                          : 'Sudah Membayar / Punya Kode Lisensi? Masukkan Kode Lisensi:'}
                       </h3>
                     </div>
                     <span
@@ -1840,11 +1867,11 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                         border: '1px solid #fde68a',
                       }}
                     >
-                      🔒 Terkunci ke Perangkat (Anti-Share)
+                      🔒 Terkunci ke Perangkat Pribadi
                     </span>
                   </div>
                   <p style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 12 }}>
-                    Setiap kode lisensi otomatis mengunci sidik jari perangkat (maksimal {maxIndividuSeats} perangkat pribadi untuk kode Individu) dan tidak dapat diperjualbelikan ulang.
+                    Setiap kode lisensi mengunci sidik jari perangkat pribadi Anda (maksimal {maxIndividuSeats} perangkat untuk satu kode aktivasi).
                   </p>
 
                   <form onSubmit={handleActivate} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -1852,7 +1879,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                       <input
                         type="text"
                         className="form-input"
-                        placeholder="Contoh: ASM-GM26-XXXX-XXXX-XXXX"
+                        placeholder="Contoh: ASM-RG26-XXXX-XXXX-XXXX"
                         value={licenseInput}
                         onChange={(e) => setLicenseInput(e.target.value)}
                         style={{ fontSize: 13, fontFamily: 'monospace', flex: 1, minWidth: 210 }}
@@ -1868,10 +1895,10 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                       </button>
                     </div>
 
-                    {/* Jika kode sekolah atau sedang memilih paket sekolah, tampilkan input Nama/PIN Guru untuk pemisah data Cloud */}
+                    {/* Jika kode sekolah lama atau currently sekolah tier, tampilkan input Nama/PIN Guru untuk pemisah data Cloud */}
                     {(isSchoolCollectiveLicenseCode(licenseInput) ||
-                      selectedPlanId === 'pro_sekolah' ||
-                      quota.tier === 'sekolah') && (
+                      quota.tier === 'sekolah' ||
+                      quota.tier === 'sekolah_pro') && (
                       <div
                         style={{
                           background: '#ecfdf5',
@@ -2074,8 +2101,8 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
             <div
               data-testid="whatsapp-selected-plan-summary"
               style={{
-                border: whatsAppModalPlan.id === 'pro_sekolah' ? '1.5px solid #10b981' : '1.5px solid #3b82f6',
-                background: whatsAppModalPlan.id === 'pro_sekolah' ? '#ecfdf5' : '#eff6ff',
+                border: whatsAppModalPlan.id === 'reseller_one_time' ? '1.5px solid #10b981' : '1.5px solid #3b82f6',
+                background: whatsAppModalPlan.id === 'reseller_one_time' ? '#ecfdf5' : '#eff6ff',
                 borderRadius: 12,
                 padding: '14px 16px',
                 display: 'flex',
@@ -2092,11 +2119,11 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                     padding: '2px 8px',
                     borderRadius: 99,
                     background: '#ffffff',
-                    color: whatsAppModalPlan.id === 'pro_sekolah' ? '#047857' : '#1d4ed8',
+                    color: whatsAppModalPlan.id === 'reseller_one_time' ? '#047857' : '#1d4ed8',
                     border: '1px solid currentColor',
                   }}
                 >
-                  {whatsAppModalPlan.badge}
+                  {whatsAppModalPlan.label} • SKU: {whatsAppModalPlan.sku}
                 </span>
               </div>
 
@@ -2105,16 +2132,13 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                   style={{
                     fontSize: 20,
                     fontWeight: 900,
-                    color: whatsAppModalPlan.id === 'pro_sekolah' ? '#047857' : '#1d4ed8',
+                    color: whatsAppModalPlan.id === 'reseller_one_time' ? '#047857' : '#1d4ed8',
                   }}
                 >
                   {whatsAppModalPlan.priceFormatted}
                 </span>
-                <span style={{ fontSize: 12, color: '#64748b', textDecoration: 'line-through' }}>
-                  {whatsAppModalPlan.originalPriceFormatted}
-                </span>
                 <span style={{ fontSize: 12, fontWeight: 700, color: '#334155' }}>
-                  • Harga Resmi Berlaku (Sekali Bayar)
+                  • {whatsAppModalPlan.billingSummary}
                 </span>
               </div>
 
@@ -2127,6 +2151,23 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                   <li key={i}>{feat}</li>
                 ))}
               </ul>
+
+              {whatsAppModalPlan.clarificationNote && (
+                <div
+                  style={{
+                    marginTop: 4,
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    background: '#ffffff',
+                    border: '1px solid #6ee7b7',
+                    fontSize: 11.5,
+                    fontWeight: 700,
+                    color: '#065f46',
+                  }}
+                >
+                  {whatsAppModalPlan.clarificationNote}
+                </div>
+              )}
             </div>
 
             {!whatsAppPurchaseUrl ? (

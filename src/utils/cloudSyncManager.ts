@@ -49,6 +49,7 @@ const STORAGE_KEY_LAST_SYNC_ERROR_DETAIL = 'asesmerdeka_cloud_last_sync_error_de
 const STORAGE_KEY_INFLIGHT_SYNC = 'asesmerdeka_cloud_inflight_sync_v1';
 const STORAGE_KEY_PENDING_PIN_RECOVERY = 'asesmerdeka_cloud_pending_pin_recovery_v1';
 const STORAGE_KEY_UNCERTAIN_PUSH_MAP = 'asesmerdeka_cloud_uncertain_push_map_v1';
+const STORAGE_KEY_WORKSPACE_GENERATION_MAP = 'asesmerdeka_workspace_generation_map_v1';
 
 const DEFAULT_CLOUD_SYNC_TIMEOUT_MS = 25_000;
 const DEFAULT_MAX_CHUNK_BYTES = 280_000;
@@ -63,6 +64,8 @@ export type CloudSyncErrorKind =
   | 'server_unavailable'
   | 'network_error'
   | 'pin_reverification_required'
+  | 'generation_mismatch'
+  | 'workspace_cleaned'
   | 'other';
 
 export interface CloudSyncErrorDetail {
@@ -291,6 +294,12 @@ export interface CloudSyncPushResult {
   totalChunks?: number;
   maxBytes?: number;
   actualBytes?: number;
+  workspaceGeneration?: number;
+  generationMismatch?: boolean;
+  serverWorkspaceGeneration?: number;
+  clientWorkspaceGeneration?: number;
+  backupWarningRequired?: boolean;
+  workspaceCleaned?: boolean;
   mode?: 'inline' | 'delta' | 'chunked' | 'skipped_unchanged';
   requestCount?: number;
   rawBytes?: number;
@@ -324,12 +333,42 @@ export interface CloudSyncPullResult {
   uploadedChunks?: number;
   failedChunkIndex?: number;
   totalChunks?: number;
+  workspaceGeneration?: number;
+  generationMismatch?: boolean;
+  serverWorkspaceGeneration?: number;
+  clientWorkspaceGeneration?: number;
+  backupWarningRequired?: boolean;
+  workspaceCleaned?: boolean;
   mode?: 'inline' | 'chunked_pull';
   requestCount?: number;
   rawBytes?: number;
   maxRequestBytes?: number;
   totalDocuments?: number;
   durationMs?: number;
+  message: string;
+}
+
+export interface WorkspaceGenerationMismatchStatus {
+  mismatch: boolean;
+  localGeneration: number;
+  serverGeneration: number;
+  hasLocalWorkspaceData: boolean;
+  backupWarningRequired: boolean;
+  warningMessage: string;
+}
+
+export interface InitializeNewWorkspaceGenerationInput {
+  licenseCode?: string;
+  teacherPin?: string;
+  targetGeneration: number;
+  userConfirmedNewWorkspace: boolean;
+  backupAcknowledged: boolean;
+}
+
+export interface InitializeNewWorkspaceGenerationResult {
+  ok: boolean;
+  workspaceGeneration?: number;
+  preservedLocalEntryCount: number;
   message: string;
 }
 
@@ -812,6 +851,170 @@ function setWorkspaceBaseSnapshot(
       }
     }
   }
+}
+
+export function getLocalWorkspaceGeneration(explicitLicenseCode?: string): number {
+  try {
+    const quota = getUserQuota();
+    const cleanCode = normalizeLicenseCodeInput(explicitLicenseCode || quota.licenseKey || '');
+    if (!cleanCode) return 1;
+    const map = safeParseJson<Record<string, number>>(
+      localStorage.getItem(STORAGE_KEY_WORKSPACE_GENERATION_MAP),
+      {}
+    );
+    const val = Math.floor(Number(map[cleanCode]));
+    return Number.isFinite(val) && val >= 1 ? val : 1;
+  } catch {
+    return 1;
+  }
+}
+
+function setLocalWorkspaceGeneration(licenseCode: string, generation: number): void {
+  try {
+    const cleanCode = normalizeLicenseCodeInput(licenseCode || '');
+    if (!cleanCode) return;
+    const normalizedGen = Math.max(1, Math.floor(Number(generation) || 1));
+    const map = safeParseJson<Record<string, number>>(
+      localStorage.getItem(STORAGE_KEY_WORKSPACE_GENERATION_MAP),
+      {}
+    );
+    map[cleanCode] = normalizedGen;
+    localStorage.setItem(STORAGE_KEY_WORKSPACE_GENERATION_MAP, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+export function detectWorkspaceGenerationMismatch(
+  licenseCode: string,
+  serverGeneration: number
+): WorkspaceGenerationMismatchStatus {
+  const localGeneration = getLocalWorkspaceGeneration(licenseCode);
+  const normalizedServerGen = Math.max(1, Math.floor(Number(serverGeneration) || 1));
+  const mismatch = localGeneration !== normalizedServerGen;
+  const hasLocalWorkspaceData = Object.keys(collectWorkspaceSyncEntries()).length > 0;
+  return {
+    mismatch,
+    localGeneration,
+    serverGeneration: normalizedServerGen,
+    hasLocalWorkspaceData,
+    backupWarningRequired: mismatch,
+    warningMessage: mismatch
+      ? `Generasi workspace lokal (#${localGeneration}) berbeda dari generasi aktif server (#${normalizedServerGen}). Unduh backup JSON data lokal Anda terlebih dahulu sebelum menyetujui inisialisasi workspace baru.`
+      : 'Generasi workspace lokal selaras dengan server.',
+  };
+}
+
+function clearWorkspaceBasePointersForScope(scope: string): void {
+  try {
+    const revMap = safeParseJson<Record<string, number>>(
+      localStorage.getItem(STORAGE_KEY_BASE_REVISION_MAP),
+      {}
+    );
+    revMap[scope] = 0;
+    localStorage.setItem(STORAGE_KEY_BASE_REVISION_MAP, JSON.stringify(revMap));
+  } catch {
+    // ignore
+  }
+  try {
+    const snapMap = safeParseJson<Record<string, Record<string, unknown>>>(
+      localStorage.getItem(STORAGE_KEY_BASE_SNAPSHOT_MAP),
+      {}
+    );
+    if (Object.prototype.hasOwnProperty.call(snapMap, scope)) {
+      delete snapMap[scope];
+      localStorage.setItem(STORAGE_KEY_BASE_SNAPSHOT_MAP, JSON.stringify(snapMap));
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const hashMap = safeParseJson<Record<string, StoredWorkspaceEntryHashes>>(
+      localStorage.getItem(STORAGE_KEY_BASE_ENTRY_HASHES_MAP),
+      {}
+    );
+    if (Object.prototype.hasOwnProperty.call(hashMap, scope)) {
+      delete hashMap[scope];
+      localStorage.setItem(STORAGE_KEY_BASE_ENTRY_HASHES_MAP, JSON.stringify(hashMap));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Menginisialisasi pointer generasi workspace baru di sisi klien secara eksplisit dan non-destruktif.
+ * TIDAK PERNAH menghapus entri data akademik/kurikulum lokal di localStorage.
+ */
+export function initializeNewClientWorkspaceGeneration(
+  input: InitializeNewWorkspaceGenerationInput
+): InitializeNewWorkspaceGenerationResult {
+  const quota = getUserQuota();
+  const cleanCode = normalizeLicenseCodeInput(input.licenseCode || quota.licenseKey || '');
+  const teacherPin = (
+    input.teacherPin !== undefined ? input.teacherPin : getSavedTeacherSyncPin()
+  ).trim();
+  const currentLocal = collectWorkspaceSyncEntries();
+  const preservedLocalEntryCount = Object.keys(currentLocal).length;
+
+  if (!cleanCode) {
+    return {
+      ok: false,
+      preservedLocalEntryCount,
+      message: 'Kode lisensi tidak ditemukan untuk inisialisasi generasi workspace.',
+    };
+  }
+
+  const targetGeneration = Math.floor(Number(input.targetGeneration));
+  if (!Number.isFinite(targetGeneration) || targetGeneration < 1) {
+    return {
+      ok: false,
+      preservedLocalEntryCount,
+      message: 'Target generasi workspace tidak valid.',
+    };
+  }
+
+  if (input.userConfirmedNewWorkspace !== true || input.backupAcknowledged !== true) {
+    return {
+      ok: false,
+      preservedLocalEntryCount,
+      message:
+        'Konfirmasi eksplisit pembuatan workspace baru dan pengakuan backup data lokal wajib diberikan terlebih dahulu.',
+    };
+  }
+
+  if (preservedLocalEntryCount > 0) {
+    savePreConflictBackup(
+      'pre_resolution',
+      cleanCode,
+      teacherPin,
+      getWorkspaceBaseRevision(cleanCode, teacherPin),
+      currentLocal
+    );
+  }
+
+  const scope = buildWorkspaceScope(cleanCode, teacherPin);
+  setLocalWorkspaceGeneration(cleanCode, targetGeneration);
+  clearWorkspaceBasePointersForScope(scope);
+  setPendingUncertainPush(scope, null);
+  autoSyncSuppressionMap.delete(scope);
+
+  const pending = getPendingCloudConflict();
+  if (pending && pending.licenseCode === cleanCode) {
+    savePendingCloudConflict(null);
+  }
+
+  setLastSyncErrorFlag(false);
+  saveLastSyncErrorDetail(null);
+  setLastCloudSyncAt(null);
+  emitCloudSyncStatus('local', { workspaceGeneration: targetGeneration });
+
+  return {
+    ok: true,
+    workspaceGeneration: targetGeneration,
+    preservedLocalEntryCount,
+    message: `Generasi workspace klien dialihkan ke #${targetGeneration}. Data lokal Anda (${preservedLocalEntryCount} entri) tetap utuh tanpa penghapusan.`,
+  };
 }
 
 export function getPendingCloudConflict(): CloudPendingConflict | null {
@@ -3649,7 +3852,7 @@ function recordAutoSyncFailureSuppression(
   const sameDigest = prev && prev.lastDigest === digest;
   const failures = sameDigest ? prev.failures + 1 : 1;
 
-  if (kind === 'payload_too_large') {
+  if (kind === 'payload_too_large' || kind === 'generation_mismatch' || kind === 'workspace_cleaned') {
     autoSyncSuppressionMap.set(scope, {
       kind,
       failures,
@@ -3752,6 +3955,62 @@ function buildCloudSyncFailureFields(
       );
     }
   };
+
+  if (
+    statusCode === 409 &&
+    (data?.generationMismatch === true || data?.code === 'WORKSPACE_GENERATION_MISMATCH')
+  ) {
+    const serverWorkspaceGeneration =
+      typeof data?.serverWorkspaceGeneration === 'number' &&
+      Number.isFinite(data.serverWorkspaceGeneration)
+        ? data.serverWorkspaceGeneration
+        : undefined;
+    const clientWorkspaceGeneration =
+      typeof data?.clientWorkspaceGeneration === 'number' &&
+      Number.isFinite(data.clientWorkspaceGeneration)
+        ? data.clientWorkspaceGeneration
+        : getLocalWorkspaceGeneration(licenseCode);
+    const backupWarningRequired = Boolean(data?.backupRecommended ?? true);
+    recordErr('generation_mismatch');
+    emitCloudSyncStatus('sync_error', {
+      statusCode: 409,
+      generationMismatch: true,
+      serverWorkspaceGeneration,
+      clientWorkspaceGeneration,
+      backupWarningRequired,
+    });
+    return {
+      ok: false as const,
+      conflict: false,
+      generationMismatch: true,
+      serverWorkspaceGeneration,
+      clientWorkspaceGeneration,
+      backupWarningRequired,
+      cloudConfigured:
+        typeof data?.cloudConfigured === 'boolean' ? data.cloudConfigured : undefined,
+      statusCode: 409,
+      message,
+    };
+  }
+
+  if (
+    statusCode === 410 &&
+    (data?.workspaceCleaned === true || data?.code === 'WORKSPACE_CLEANED_RETENTION_EXPIRED')
+  ) {
+    recordErr('workspace_cleaned');
+    emitCloudSyncStatus('sync_error', {
+      statusCode: 410,
+      workspaceCleaned: true,
+    });
+    return {
+      ok: false as const,
+      workspaceCleaned: true,
+      cloudConfigured:
+        typeof data?.cloudConfigured === 'boolean' ? data.cloudConfigured : undefined,
+      statusCode: 410,
+      message,
+    };
+  }
 
   if (statusCode === 413 || data?.payloadTooLarge) {
     const maxBytes =
@@ -3889,6 +4148,26 @@ function buildPartialSyncFailure(params: {
     );
   }
 
+  if (
+    (statusCode === 409 &&
+      (data?.generationMismatch === true || data?.code === 'WORKSPACE_GENERATION_MISMATCH')) ||
+    (statusCode === 410 &&
+      (data?.workspaceCleaned === true || data?.code === 'WORKSPACE_CLEANED_RETENTION_EXPIRED'))
+  ) {
+    return buildCloudSyncFailureFields(
+      action,
+      statusCode,
+      data,
+      licenseCode,
+      teacherPin,
+      String(
+        data?.message ||
+          'Generasi atau siklus retensi workspace Cloud tidak cocok dengan kondisi lokal.'
+      ),
+      { scope, digest }
+    );
+  }
+
   const baseReason =
     typeof data?.message === 'string' && data.message.trim()
       ? data.message
@@ -3988,6 +4267,7 @@ async function fetchChunkedEntriesViaPullChunk(params: {
         licenseCode,
         teacherPin,
         deviceId,
+        workspaceGeneration: getLocalWorkspaceGeneration(licenseCode),
         chunkHash: ref?.hash || '',
       },
       timeoutMs,
@@ -4224,6 +4504,7 @@ async function executePushWorkspaceToCloud(
       ? options.baseRevisionOverride
       : getWorkspaceBaseRevision(licenseCode, teacherPin);
   const nextPinTrimmed = options?.newTeacherPin ? options.newTeacherPin.trim() : '';
+  const workspaceGeneration = getLocalWorkspaceGeneration(licenseCode);
   const timeoutMs = options?.timeoutMs ?? DEFAULT_CLOUD_SYNC_TIMEOUT_MS;
   const maxChunkBytes = options?.maxChunkBytes ?? DEFAULT_MAX_CHUNK_BYTES;
 
@@ -4294,6 +4575,30 @@ async function executePushWorkspaceToCloud(
 
   if (options?.isAutoSync) {
     const sup = autoSyncSuppressionMap.get(scope);
+    if (sup && (sup.kind === 'generation_mismatch' || sup.kind === 'workspace_cleaned')) {
+      const lastErr = getLastCloudSyncErrorDetail();
+      return {
+        ok: false,
+        conflict: false,
+        skippedUnchanged: false,
+        mode: 'skipped_unchanged',
+        requestCount: 0,
+        rawBytes,
+        wireBytes: 0,
+        maxRequestBytes: 0,
+        changedRecords: 0,
+        totalDocuments: currentDigests.entryCount,
+        durationMs: Date.now() - startedAt,
+        generationMismatch: sup.kind === 'generation_mismatch',
+        workspaceCleaned: sup.kind === 'workspace_cleaned',
+        backupWarningRequired: sup.kind === 'generation_mismatch',
+        clientWorkspaceGeneration: workspaceGeneration,
+        statusCode: lastErr?.statusCode,
+        message:
+          lastErr?.message ||
+          'Sinkronisasi otomatis dihentikan karena generasi workspace Cloud berbeda dengan penyimpanan lokal.',
+      };
+    }
     if (sup && sup.lastDigest === currentDigests.workspaceDigest) {
       if (sup.blockedPermanent || Date.now() < sup.retryAfterMs) {
         const lastErr = getLastCloudSyncErrorDetail();
@@ -4370,6 +4675,7 @@ async function executePushWorkspaceToCloud(
     const recoveryExtras = {
       ...(options?.reverifyLegacyPin ? { reverifyLegacyPin: true } : {}),
       ...(nextPinTrimmed ? { newTeacherPin: nextPinTrimmed } : {}),
+      workspaceGeneration,
       supportsChunkedPull: true,
     };
 
@@ -4568,6 +4874,10 @@ async function executePushWorkspaceToCloud(
         idempotent: Boolean(data.idempotent),
         cloudConfigured,
         revision: nextRev,
+        workspaceGeneration:
+          typeof data.workspaceGeneration === 'number'
+            ? data.workspaceGeneration
+            : workspaceGeneration,
         updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
         lastDeviceId: typeof data.lastDeviceId === 'string' ? data.lastDeviceId : undefined,
         statusCode,
@@ -4604,6 +4914,7 @@ async function executePushWorkspaceToCloud(
             licenseCode,
             teacherPin,
             deviceId: quota.deviceId,
+            workspaceGeneration,
             uploadId,
             chunkIndex: i,
             totalChunks: chunks.length,
@@ -4667,7 +4978,12 @@ async function executePushWorkspaceToCloud(
       if (commitRes.status === 409 && commitRes.data?.deltaMismatch && chunkMode === 'delta') {
         return { retryFullMode: true };
       }
-      if (commitRes.status === 409 && commitRes.data?.conflict) {
+      if (
+        commitRes.status === 409 &&
+        commitRes.data?.conflict &&
+        !commitRes.data?.generationMismatch &&
+        commitRes.data?.code !== 'WORKSPACE_GENERATION_MISMATCH'
+      ) {
         const recovered = await tryRecoverVerifiedSelfCommitFromConflict(commitRes.data);
         if (recovered) return recovered;
         return await handleConflictFromServer(commitRes.data, commitRes.status);
@@ -4748,6 +5064,7 @@ async function executePushWorkspaceToCloud(
               licenseCode,
               teacherPin,
               deviceId: quota.deviceId,
+              workspaceGeneration,
               baseRevision,
               requestId,
               upserts: encodedDeltaUpserts,
@@ -4760,7 +5077,12 @@ async function executePushWorkspaceToCloud(
             stats
           );
 
-          if (deltaRes.status === 409 && deltaRes.data?.conflict) {
+          if (
+            deltaRes.status === 409 &&
+            deltaRes.data?.conflict &&
+            !deltaRes.data?.generationMismatch &&
+            deltaRes.data?.code !== 'WORKSPACE_GENERATION_MISMATCH'
+          ) {
             const recovered = await tryRecoverVerifiedSelfCommitFromConflict(deltaRes.data);
             if (recovered) return recovered;
             return await handleConflictFromServer(deltaRes.data, deltaRes.status);
@@ -4833,7 +5155,12 @@ async function executePushWorkspaceToCloud(
         stats
       );
 
-      if (inlineRes.status === 409 && inlineRes.data?.conflict) {
+      if (
+        inlineRes.status === 409 &&
+        inlineRes.data?.conflict &&
+        !inlineRes.data?.generationMismatch &&
+        inlineRes.data?.code !== 'WORKSPACE_GENERATION_MISMATCH'
+      ) {
         const recovered = await tryRecoverVerifiedSelfCommitFromConflict(inlineRes.data);
         if (recovered) return recovered;
         return await handleConflictFromServer(inlineRes.data, inlineRes.status);
@@ -4972,6 +5299,7 @@ export async function pullWorkspaceFromCloud(
   }
 
   const nextPinTrimmed = options?.newTeacherPin ? options.newTeacherPin.trim() : '';
+  const workspaceGeneration = getLocalWorkspaceGeneration(licenseCode);
   const timeoutMs = options?.timeoutMs ?? DEFAULT_CLOUD_SYNC_TIMEOUT_MS;
   const scope = buildWorkspaceScope(licenseCode, teacherPin);
   const stats: RequestStatsTracker = {
@@ -4995,6 +5323,7 @@ export async function pullWorkspaceFromCloud(
         licenseCode,
         teacherPin,
         deviceId: quota.deviceId,
+        workspaceGeneration,
         supportsChunkedPull: true,
         ...(options?.reverifyLegacyPin ? { reverifyLegacyPin: true } : {}),
         ...(nextPinTrimmed ? { newTeacherPin: nextPinTrimmed } : {}),
@@ -5044,6 +5373,10 @@ export async function pullWorkspaceFromCloud(
         restoredCount: 0,
         cloudConfigured,
         revision: serverRev,
+        workspaceGeneration:
+          typeof data.workspaceGeneration === 'number'
+            ? data.workspaceGeneration
+            : workspaceGeneration,
         statusCode: res.status,
         mode: 'inline',
         requestCount: stats.requestCount,
@@ -5105,6 +5438,10 @@ export async function pullWorkspaceFromCloud(
         restoredCount: 0,
         cloudConfigured,
         revision: serverRev,
+        workspaceGeneration:
+          typeof data.workspaceGeneration === 'number'
+            ? data.workspaceGeneration
+            : workspaceGeneration,
         statusCode: res.status,
         mode: pullMode,
         requestCount: stats.requestCount,
@@ -5178,6 +5515,10 @@ export async function pullWorkspaceFromCloud(
       restoredCount: importRes.restoredCount,
       cloudConfigured,
       revision: serverRev,
+      workspaceGeneration:
+        typeof data.workspaceGeneration === 'number'
+          ? data.workspaceGeneration
+          : workspaceGeneration,
       updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
       lastDeviceId: typeof data.lastDeviceId === 'string' ? data.lastDeviceId : undefined,
       statusCode: res.status,

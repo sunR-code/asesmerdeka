@@ -226,24 +226,31 @@ class UpstashPartitionedSim {
           }
         }
 
-        if (script.includes('STALE') && typeof cmd[5] === 'string') {
+        if (script.includes('ASESMERDEKA_REGISTER_PENDING_CHUNKS_V1')) {
+          return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
+        }
+
+        const numKeys = Number(cmd[2] || 1);
+        const arg0 = 3 + numKeys;
+
+        if (script.includes('STALE') && typeof cmd[arg0 + 1] === 'string') {
           const currentRaw = this.kv.get(key);
           if (!currentRaw) {
             return new Response(JSON.stringify({ result: ['MISSING'] }), { status: 200 });
           }
           const parsed = JSON.parse(currentRaw) as { revision?: number };
-          if ((Number(parsed.revision) || 1) !== Number(cmd[4])) {
+          if ((Number(parsed.revision) || 1) !== Number(cmd[arg0])) {
             return new Response(JSON.stringify({ result: ['STALE'] }), { status: 200 });
           }
-          this.kv.set(key, String(cmd[5]));
+          this.kv.set(key, String(cmd[arg0 + 1]));
           return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
         }
 
-        const expectedRev = Number(cmd[4]);
-        const nextJson = String(cmd[5] || '');
-        const reqId = String(cmd[6] || '');
-        const reqHash = String(cmd[7] || '');
-        const reqDevice = String(cmd[8] || '');
+        const expectedRev = Number(cmd[arg0]);
+        const nextJson = String(cmd[arg0 + 1] || '');
+        const reqId = String(cmd[arg0 + 2] || '');
+        const reqHash = String(cmd[arg0 + 3] || '');
+        const reqDevice = String(cmd[arg0 + 4] || '');
         const currentRaw = this.kv.get(key);
 
         if (!currentRaw) {

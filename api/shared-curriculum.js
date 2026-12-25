@@ -6,7 +6,10 @@
  */
 
 import {
+  extractLicensePlanPrefix,
   getRedisCredentials,
+  getSeatRecordFromRedis,
+  isLicenseExpired,
   isLicenseRevokedInRedis,
   verifyInternalSerialOrDeviceCode,
   validateLicenseEnvironmentBoundary,
@@ -342,6 +345,46 @@ export default async function handler(req, res) {
           ok: false,
           message: 'Kode lisensi telah dinonaktifkan atau dicabut.',
         });
+      }
+
+      const sharedPlanPrefix = extractLicensePlanPrefix(cleanCode);
+      if (sharedPlanPrefix === 'RS26' || sharedPlanPrefix === 'RC26') {
+        const seatRecord = await getSeatRecordFromRedis(cleanCode);
+        const validServerEntitlement =
+          seatRecord &&
+          (sharedPlanPrefix === 'RS26'
+            ? seatRecord.resellerRights === true &&
+              seatRecord.entitlementType === 'reseller_entitlement'
+            : seatRecord.entitlementType === 'reseller_customer' &&
+              Boolean(seatRecord.resellerOwnerId));
+        if (!validServerEntitlement) {
+          return res.status(403).json({
+            ok: false,
+            reason:
+              sharedPlanPrefix === 'RS26'
+                ? 'RESELLER_ENTITLEMENT_NOT_AUTHORIZED'
+                : 'CUSTOMER_LICENSE_NOT_PROVISIONED',
+            message: 'Akses ditolak. Hak reseller atau lisensi pelanggan belum terdaftar di server.',
+          });
+        }
+        if (isLicenseExpired(seatRecord.expiresAt)) {
+          return res.status(403).json({
+            ok: false,
+            expired: true,
+            message: 'Masa berlaku lisensi telah berakhir.',
+          });
+        }
+        if (
+          seatRecord.suspended ||
+          seatRecord.lifecycleState === 'suspended' ||
+          seatRecord.resellerStatus === 'suspended'
+        ) {
+          return res.status(403).json({
+            ok: false,
+            suspended: true,
+            message: 'Lisensi sedang ditangguhkan oleh Administrator.',
+          });
+        }
       }
 
       const sanitizedData = sanitizeCurriculumForSharing(data);

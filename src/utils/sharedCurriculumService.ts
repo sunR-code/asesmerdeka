@@ -336,7 +336,7 @@ export async function publishSharedCurriculum(
     return {
       ok: false,
       message:
-        'Aktivasi Lisensi Guru Mandiri atau Sekolah diperlukan untuk membagikan modul ke Bank Bersama.',
+        'Aktivasi Lisensi AsesMerdeka diperlukan untuk membagikan modul ke Bank Bersama.',
     };
   }
 

@@ -1,10 +1,23 @@
-import type { UserQuota, LicenseTier, QuotaLifecycleState } from '../types/assessment';
+import type {
+  LicenseEntitlementType,
+  LicenseTier,
+  QuotaLifecycleState,
+  ResellerStatus,
+  UserQuota,
+} from '../types/assessment';
 import type { LicenseLifecycleState, TeacherSeatInfo } from '../types/admin';
 
 export type { LicenseLifecycleState, TeacherSeatInfo };
 
 export function isLicensed(tier?: LicenseTier | string): boolean {
-  return tier === 'guru' || tier === 'biasa' || tier === 'sekolah' || tier === 'pro' || tier === 'sekolah_pro';
+  return (
+    tier === 'guru' ||
+    tier === 'biasa' ||
+    tier === 'reseller' ||
+    tier === 'sekolah' ||
+    tier === 'pro' ||
+    tier === 'sekolah_pro'
+  );
 }
 
 export function isProAiTier(tier?: LicenseTier | string): boolean {
@@ -15,7 +28,9 @@ export function getTierDisplayName(tier?: LicenseTier | string): string {
   switch (tier) {
     case 'guru':
     case 'biasa':
-      return 'Guru Mandiri';
+      return 'AsesMerdeka Biasa';
+    case 'reseller':
+      return 'AsesMerdeka Reseller';
     case 'sekolah':
       return 'Kolektif Sekolah (25 Guru)';
     case 'pro':
@@ -32,7 +47,9 @@ export function getTierBadgeLabel(tier?: LicenseTier | string): string {
   switch (tier) {
     case 'guru':
     case 'biasa':
-      return 'GURU MANDIRI';
+      return 'BIASA';
+    case 'reseller':
+      return 'RESELLER';
     case 'sekolah':
       return 'SEKOLAH';
     case 'pro':
@@ -125,7 +142,14 @@ export function generateSignature(quota: UserQuota): string {
     quota.lifecycleState || quota.expiresAt || quota.teacherSeatKey
       ? `:${quota.lifecycleState || ''}:${quota.expiresAt || ''}:${quota.teacherSeatKey || ''}`
       : '';
-  const payload = `${quota.deviceId}:${hwFp}:${quota.tier}:${quota.remainingCredits}:${quota.maxCredits}:${quota.licenseKey || ''}${extraLifecycle}:merdeka_salt_2026_v3`;
+  const extraEntitlement =
+    quota.entitlementType !== undefined ||
+    quota.resellerRights !== undefined ||
+    quota.resellerId ||
+    quota.resellerOwnerId
+      ? `:${quota.entitlementType || ''}:${quota.resellerRights ? '1' : '0'}:${quota.resellerId || ''}:${quota.resellerOwnerId || ''}`
+      : '';
+  const payload = `${quota.deviceId}:${hwFp}:${quota.tier}:${quota.remainingCredits}:${quota.maxCredits}:${quota.licenseKey || ''}${extraLifecycle}${extraEntitlement}:merdeka_salt_2026_v3`;
   return 'SIG-' + computeHash36(payload);
 }
 
@@ -419,7 +443,7 @@ export function normalizeLicenseCodeInput(rawCode: string): string {
 }
 
 export const STAGING_LICENSE_FORMAT_VERSION = 'STG2';
-const STAGING_PLAN_PREFIXES = ['GM26', 'SK26', 'GP26', 'SP26', 'SL26'];
+const STAGING_PLAN_PREFIXES = ['RG26', 'RS26', 'RC26', 'GM26', 'SK26', 'GP26', 'SP26', 'SL26'];
 
 export function isStagingLicenseCodeFormat(rawCode: string): boolean {
   const cleanCode = normalizeLicenseCodeInput(rawCode);
@@ -450,7 +474,7 @@ export function extractPlanPrefixFromLicenseCode(rawCode: string): string {
 export function getMaxDevicesForLicenseCode(rawCode: string): number {
   const cleanCode = normalizeLicenseCodeInput(rawCode);
 
-  // Jika kode lisensi berasal dari Mayar yang sudah diverifikasi (Individu = 2, Sekolah = 25)
+  // Jika kode lisensi sudah terverifikasi server (Individu/Biasa/Reseller = 2, Sekolah = 25)
   const mayarInfo = getMayarVerifiedCodeInfo(cleanCode);
   if (mayarInfo) {
     return mayarInfo.maxSeats;
@@ -463,7 +487,15 @@ export function getMaxDevicesForLicenseCode(rawCode: string): number {
   if (planPrefix) {
     if (planPrefix === 'SL26') return 1;
     if (planPrefix === 'SK26' || planPrefix === 'SP26') return DEFAULT_SEKOLAH_MAX_DEVICES;
-    if (planPrefix === 'GM26' || planPrefix === 'GP26') return getConfiguredIndividuMaxDevices();
+    if (
+      planPrefix === 'RG26' ||
+      planPrefix === 'RS26' ||
+      planPrefix === 'RC26' ||
+      planPrefix === 'GM26' ||
+      planPrefix === 'GP26'
+    ) {
+      return getConfiguredIndividuMaxDevices();
+    }
   }
 
   // Format 3 segmen adalah kode kunci 1 perangkat (ASM-DV26-XXXXXX)
@@ -960,40 +992,97 @@ export function saveMayarSchoolProductId(_productId: string): void {
 
 interface MayarVerifiedEntry {
   deviceId: string;
-  planType: 'individu' | 'sekolah';
+  planType: 'individu' | 'sekolah' | 'regular_annual' | 'reseller' | 'reseller_customer';
   maxSeats: number;
+  tier?: LicenseTier;
+  entitlementType?: LicenseEntitlementType;
+  resellerRights?: boolean;
+  resellerId?: string;
+  resellerStatus?: ResellerStatus;
+  resellerOwnerId?: string;
+  expiresAt?: string | null;
   sig: string;
 }
 
 function recordMayarVerifiedCode(
   cleanCode: string,
   deviceId: string,
-  planType: 'individu' | 'sekolah' = 'individu',
-  maxSeats: number = 2
+  planType: 'individu' | 'sekolah' | 'regular_annual' | 'reseller' | 'reseller_customer' = 'individu',
+  maxSeats: number = 2,
+  extra?: {
+    tier?: LicenseTier;
+    entitlementType?: LicenseEntitlementType;
+    resellerRights?: boolean;
+    resellerId?: string;
+    resellerStatus?: ResellerStatus;
+    resellerOwnerId?: string;
+    expiresAt?: string | null;
+  }
 ): void {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_VERIFIED_MAYAR_CODES);
     const map: Record<string, MayarVerifiedEntry> = raw ? JSON.parse(raw) : {};
-    const sig = computeHash36(`MAYAR_VERIFIED:${cleanCode}:${deviceId}:${planType}:${maxSeats}:ASESMERDEKA_2026`);
-    map[cleanCode] = { deviceId, planType, maxSeats, sig };
+    const entType = extra?.entitlementType || '';
+    const rRights = extra?.resellerRights ? '1' : '0';
+    const rId = extra?.resellerId || '';
+    const rOwner = extra?.resellerOwnerId || '';
+    const sig = computeHash36(
+      `MAYAR_VERIFIED:${cleanCode}:${deviceId}:${planType}:${maxSeats}:${entType}:${rRights}:${rId}:${rOwner}:ASESMERDEKA_2026`
+    );
+    map[cleanCode] = {
+      deviceId,
+      planType,
+      maxSeats,
+      ...(extra?.tier ? { tier: extra.tier } : {}),
+      ...(extra?.entitlementType ? { entitlementType: extra.entitlementType } : {}),
+      ...(extra?.resellerRights !== undefined ? { resellerRights: extra.resellerRights } : {}),
+      ...(extra?.resellerId ? { resellerId: extra.resellerId } : {}),
+      ...(extra?.resellerStatus ? { resellerStatus: extra.resellerStatus } : {}),
+      ...(extra?.resellerOwnerId ? { resellerOwnerId: extra.resellerOwnerId } : {}),
+      ...(extra?.expiresAt !== undefined ? { expiresAt: extra.expiresAt } : {}),
+      sig,
+    };
     safeSetItem(STORAGE_KEY_VERIFIED_MAYAR_CODES, JSON.stringify(map));
   } catch {
     // abaikan
   }
 }
 
-function getMayarVerifiedCodeInfo(cleanCode: string): { planType: 'individu' | 'sekolah'; maxSeats: number } | null {
+function getMayarVerifiedCodeInfo(cleanCode: string): {
+  planType: string;
+  maxSeats: number;
+  tier?: LicenseTier;
+  entitlementType?: LicenseEntitlementType;
+  resellerRights?: boolean;
+  resellerId?: string;
+  resellerStatus?: ResellerStatus;
+  resellerOwnerId?: string;
+  expiresAt?: string | null;
+} | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_VERIFIED_MAYAR_CODES);
     if (!raw) return null;
     const map = JSON.parse(raw) as Record<string, MayarVerifiedEntry>;
     const entry = map[cleanCode];
     if (!entry) return null;
-    const expectedSig = computeHash36(
+    const legacySig = computeHash36(
       `MAYAR_VERIFIED:${cleanCode}:${entry.deviceId}:${entry.planType}:${entry.maxSeats}:ASESMERDEKA_2026`
     );
-    if (entry.sig === expectedSig) {
-      return { planType: entry.planType, maxSeats: entry.maxSeats };
+    const extendedSig = computeHash36(
+      `MAYAR_VERIFIED:${cleanCode}:${entry.deviceId}:${entry.planType}:${entry.maxSeats}:${entry.entitlementType || ''}:${entry.resellerRights ? '1' : '0'}:${entry.resellerId || ''}:${entry.resellerOwnerId || ''}:ASESMERDEKA_2026`
+    );
+    if (entry.sig === extendedSig || entry.sig === legacySig) {
+      return {
+        planType: entry.planType,
+        maxSeats: entry.maxSeats,
+        tier: entry.tier,
+        entitlementType: entry.entitlementType,
+        resellerRights: entry.resellerRights,
+        resellerId: entry.resellerId,
+        resellerStatus: entry.resellerStatus,
+        resellerOwnerId: entry.resellerOwnerId,
+        expiresAt: entry.expiresAt,
+      };
     }
     return null;
   } catch {
@@ -1008,10 +1097,13 @@ function isMayarVerifiedCodeForDevice(cleanCode: string, deviceId: string): bool
     const map = JSON.parse(raw) as Record<string, MayarVerifiedEntry>;
     const entry = map[cleanCode];
     if (!entry) return false;
-    const expectedSig = computeHash36(
+    const legacySig = computeHash36(
       `MAYAR_VERIFIED:${cleanCode}:${deviceId}:${entry.planType}:${entry.maxSeats}:ASESMERDEKA_2026`
     );
-    return entry.sig === expectedSig && entry.deviceId === deviceId;
+    const extendedSig = computeHash36(
+      `MAYAR_VERIFIED:${cleanCode}:${deviceId}:${entry.planType}:${entry.maxSeats}:${entry.entitlementType || ''}:${entry.resellerRights ? '1' : '0'}:${entry.resellerId || ''}:${entry.resellerOwnerId || ''}:ASESMERDEKA_2026`
+    );
+    return (entry.sig === extendedSig || entry.sig === legacySig) && entry.deviceId === deviceId;
   } catch {
     return false;
   }
@@ -1027,7 +1119,14 @@ export async function verifyLicenseOnline(
   teacherPin?: string
 ): Promise<{
   valid: boolean;
-  planType?: 'individu' | 'sekolah';
+  planType?: 'individu' | 'sekolah' | 'regular_annual' | 'reseller' | 'reseller_customer';
+  tier?: LicenseTier;
+  entitlementType?: LicenseEntitlementType;
+  resellerRights?: boolean;
+  resellerId?: string;
+  resellerStatus?: ResellerStatus;
+  resellerOwnerId?: string;
+  renewalRequired?: boolean;
   usedSeats?: number;
   maxSeats?: number;
   teacherKey?: string;
@@ -1038,6 +1137,9 @@ export async function verifyLicenseOnline(
   seatLimitExceeded?: boolean;
   revoked?: boolean;
   expired?: boolean;
+  suspended?: boolean;
+  reason?: string;
+  activatedAt?: string | null;
   expiresAt?: string | null;
   lifecycleState?: LicenseLifecycleState;
   message?: string;
@@ -1063,11 +1165,12 @@ export async function verifyLicenseOnline(
 
     const data = await response.json().catch(() => null);
 
-    // Jika server menolak (dicabut/dihapus oleh Admin, kedaluwarsa, atau kursi perangkat/guru sudah penuh)
+    // Jika server menolak (dicabut/dihapus oleh Admin, kedaluwarsa, ditangguhkan, atau kursi perangkat/guru sudah penuh)
     if (
       response.status === 403 ||
       data?.revoked ||
       data?.expired ||
+      data?.suspended ||
       data?.seatLimitExceeded ||
       data?.teacherSeatDisabled ||
       data?.teacherDeviceLimitExceeded
@@ -1076,6 +1179,8 @@ export async function verifyLicenseOnline(
         valid: false,
         revoked: Boolean(data?.revoked),
         expired: Boolean(data?.expired),
+        suspended: Boolean(data?.suspended),
+        reason: data?.reason,
         expiresAt: data?.expiresAt ?? null,
         lifecycleState: data?.lifecycleState,
         seatLimitExceeded: Boolean(data?.seatLimitExceeded),
@@ -1093,19 +1198,46 @@ export async function verifyLicenseOnline(
     }
 
     if (response.ok && data?.valid) {
-      const planType = data.planType === 'sekolah' ? 'sekolah' : 'individu';
+      const planType =
+        data.planType === 'sekolah'
+          ? 'sekolah'
+          : data.planType === 'reseller'
+          ? 'reseller'
+          : data.planType === 'reseller_customer'
+          ? 'reseller_customer'
+          : data.planType === 'regular_annual'
+          ? 'regular_annual'
+          : 'individu';
       const maxSeats =
         Number(data.maxSeats) ||
         (planType === 'sekolah' ? DEFAULT_SEKOLAH_MAX_DEVICES : DEFAULT_INDIVIDU_MAX_DEVICES);
-      recordMayarVerifiedCode(cleanCode, activeDevice, planType, maxSeats);
+      const serverEntitlement = data.entitlementType as LicenseEntitlementType | undefined;
+      const serverResellerRights = Boolean(data.resellerRights);
+      recordMayarVerifiedCode(cleanCode, activeDevice, planType, maxSeats, {
+        tier: data.tier as LicenseTier | undefined,
+        entitlementType: serverEntitlement,
+        resellerRights: serverResellerRights,
+        resellerId: data.resellerId,
+        resellerStatus: data.resellerStatus,
+        resellerOwnerId: data.resellerOwnerId,
+        expiresAt: data.expiresAt ?? null,
+      });
       return {
         valid: true,
         planType,
+        tier: data.tier,
+        entitlementType: serverEntitlement,
+        resellerRights: serverResellerRights,
+        resellerId: data.resellerId,
+        resellerStatus: data.resellerStatus,
+        resellerOwnerId: data.resellerOwnerId,
+        renewalRequired: data.renewalRequired,
         usedSeats: data.usedSeats,
         maxSeats,
         teacherKey: data.teacherKey,
         teacherUsedDevices: data.teacherUsedDevices,
         teacherMaxDevices: data.teacherMaxDevices,
+        activatedAt: data.activatedAt ?? null,
         expiresAt: data.expiresAt ?? null,
         lifecycleState: data.lifecycleState || 'active',
         message: data.message,
@@ -1116,6 +1248,7 @@ export async function verifyLicenseOnline(
     if (data && data.valid === false) {
       return {
         valid: false,
+        reason: data.reason,
         message: data.message || 'Kode lisensi tidak valid.',
       };
     }
@@ -1128,6 +1261,7 @@ export async function verifyLicenseOnline(
     if (data?.message) {
       return {
         valid: false,
+        reason: data.reason,
         message: data.message,
       };
     }
@@ -1282,7 +1416,8 @@ export function isValidLicenseCode(rawCode: string, deviceId: string): boolean {
     return isMayarVerifiedCodeForDevice(cleanCode, deviceId.trim().toUpperCase());
   }
 
-  // 2. Cek format terenkripsi baru (Production/Legacy): ASM-<PREFIX>-<CIPHER1>-<CIPHER2>-<SIG>
+  // 2. Cek format terenkripsi (Production/Legacy): ASM-<PREFIX>-<CIPHER1>-<CIPHER2>-<SIG>
+  // Catatan keamanan: RS26 (Reseller) dan RC26 (Pelanggan Reseller) TIDAK pernah lolos offline tanpa verifikasi server terlebih dahulu.
   const parts = cleanCode.split('-');
   if (parts.length === 5 && parts[0] === 'ASM') {
     const prefix = parts[1];
@@ -1290,7 +1425,7 @@ export function isValidLicenseCode(rawCode: string, deviceId: string): boolean {
     const cipher2 = parts[3];
     const providedSig = parts[4];
     if (
-      ['GM26', 'SK26', 'GP26', 'SP26', 'SL26'].includes(prefix) &&
+      ['RG26', 'GM26', 'SK26', 'GP26', 'SP26', 'SL26'].includes(prefix) &&
       cipher1.length === 4 &&
       cipher2.length === 4 &&
       providedSig.length === 4
@@ -1602,7 +1737,7 @@ export function deductQuota(): { success: boolean; quota: UserQuota; message?: s
     success: false,
     quota: current,
     message:
-      'Mode Pratinjau: Silakan aktifkan Kode Lisensi Guru Mandiri atau Lisensi Sekolah terlebih dahulu untuk membuat dan mengunduh dokumen tanpa batas.',
+      'Mode Pratinjau: Silakan aktifkan Lisensi AsesMerdeka terlebih dahulu untuk membuat dan mengunduh dokumen tanpa batas.',
   };
 }
 
@@ -1623,7 +1758,7 @@ export function requireActiveLicenseForAction(
       window.dispatchEvent(
         new CustomEvent('asesmerdeka:require-license', {
           detail: {
-            message: `Mode Pratinjau: Silakan aktifkan Lisensi Guru Mandiri atau Lisensi Sekolah terlebih dahulu untuk ${actionLabel}.`,
+            message: `Mode Pratinjau: Silakan aktifkan Lisensi AsesMerdeka terlebih dahulu untuk ${actionLabel}.`,
           },
         })
       );
@@ -1659,6 +1794,12 @@ export interface ActivateLicenseOptions {
   expiresAt?: string | null;
   maxCredits?: number;
   initialCredits?: number;
+  tier?: LicenseTier;
+  entitlementType?: LicenseEntitlementType;
+  resellerRights?: boolean;
+  resellerId?: string;
+  resellerStatus?: ResellerStatus;
+  resellerOwnerId?: string;
 }
 
 export function activateLicense(
@@ -1716,10 +1857,58 @@ export function activateLicense(
     };
   }
 
-  // Deteksi Tier Lisensi dari jenis kode (mendukung format Production & Staging ASM-STG2-*)
+  // Deteksi Tier & Entitlement dari jenis kode dan catatan server terverifikasi (tolak eskalasi reseller dari client)
   const tierPlanPrefix = extractPlanPrefixFromLicenseCode(cleanCode);
+  const serverVerified = isMayarVerifiedCodeForDevice(cleanCode, deviceId.trim().toUpperCase())
+    ? getMayarVerifiedCodeInfo(cleanCode)
+    : null;
+
   let targetTier: LicenseTier = 'guru';
-  if (
+  let entitlementType: LicenseEntitlementType = 'legacy';
+  let resellerRights = false;
+  let resellerId: string | undefined;
+  let resellerStatus: ResellerStatus | undefined;
+  let resellerOwnerId: string | undefined;
+  let resolvedExpiresAt: string | null | undefined = opts.expiresAt;
+
+  if (tierPlanPrefix === 'RS26') {
+    if (!serverVerified?.resellerRights || serverVerified.entitlementType !== 'reseller_entitlement') {
+      return {
+        success: false,
+        message: 'Hak reseller hanya dapat diaktifkan melalui otorisasi resmi server AsesMerdeka.',
+        quota: getUserQuota(),
+      };
+    }
+    targetTier = 'reseller';
+    entitlementType = 'reseller_entitlement';
+    resellerRights = true;
+    resellerId = serverVerified.resellerId || opts.resellerId;
+    resellerStatus = serverVerified.resellerStatus || opts.resellerStatus || 'active';
+    resolvedExpiresAt = null;
+  } else if (tierPlanPrefix === 'RC26') {
+    if (!serverVerified || serverVerified.entitlementType !== 'reseller_customer' || !serverVerified.resellerOwnerId) {
+      return {
+        success: false,
+        message: 'Kode lisensi pelanggan reseller wajib terverifikasi oleh server resmi.',
+        quota: getUserQuota(),
+      };
+    }
+    targetTier = 'guru';
+    entitlementType = 'reseller_customer';
+    resellerRights = false;
+    resellerOwnerId = serverVerified.resellerOwnerId;
+    resolvedExpiresAt = serverVerified.expiresAt ?? opts.expiresAt;
+  } else if (tierPlanPrefix === 'RG26') {
+    targetTier = 'guru';
+    entitlementType = 'regular_annual';
+    resellerRights = false;
+    resolvedExpiresAt =
+      opts.expiresAt !== undefined
+        ? opts.expiresAt
+        : serverVerified?.expiresAt !== undefined
+        ? serverVerified.expiresAt
+        : new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
+  } else if (
     tierPlanPrefix === 'SP26' ||
     cleanCode.includes('SEKOLAH-PRO') ||
     cleanCode.includes('SCH-PRO')
@@ -1760,8 +1949,15 @@ export function activateLicense(
     licenseKey: cleanCode,
     lastResetDate: getTodayDateStr(),
     lifecycleState: 'active',
-    ...(opts.expiresAt ? { expiresAt: opts.expiresAt } : {}),
+    ...(resolvedExpiresAt !== undefined && resolvedExpiresAt !== null
+      ? { expiresAt: resolvedExpiresAt }
+      : {}),
     ...(seatCheck.teacherKey ? { teacherSeatKey: seatCheck.teacherKey } : {}),
+    entitlementType,
+    resellerRights,
+    ...(resellerId ? { resellerId } : {}),
+    ...(resellerStatus ? { resellerStatus } : {}),
+    ...(resellerOwnerId ? { resellerOwnerId } : {}),
   };
   saveLastLicenseStatusMetadata(null);
   saveQuotaWithSignature(activeQuota);

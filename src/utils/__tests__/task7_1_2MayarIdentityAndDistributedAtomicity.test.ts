@@ -43,6 +43,7 @@ if (typeof (globalThis as unknown as { dispatchEvent?: unknown }).dispatchEvent 
 
 // @ts-expect-error JS Vercel handler module without .d.ts
 import activateLicenseHandler, {
+  generateOrderLicenseCodeServer,
   localSeatMemoryStore,
   localLicenseRegistryStore,
   localRevokedLicensesSet,
@@ -721,7 +722,7 @@ describe('Task 7.1.2 — Mayar Transaction Identity & Distributed Atomicity Clos
   it('1. [RETIRED] Webhook Mayar mengembalikan HTTP 410 Gone dan tidak mengubah order pending_payment menjadi paid', async () => {
     const code = makeSerial('GM26', 'AMB101');
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Pak Dani',
       buyerEmail: 'dani@sdn.sch.id',
@@ -731,7 +732,7 @@ describe('Task 7.1.2 — Mayar Transaction Identity & Distributed Atomicity Clos
     await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_individu',
+        planId: 'regular_annual',
         invoiceId: session.invoiceId,
         deviceId: session.deviceId,
         buyerEmail: session.buyerEmail,
@@ -901,7 +902,7 @@ describe('Task 7.1.2 — Mayar Transaction Identity & Distributed Atomicity Clos
       }),
       invokeHandler(activateLicenseHandler, {
         url: '/api/activate-license',
-        body: { action: 'create_payment_order', planId: 'pro_individu', invoiceId: 'INV-OUTAGE-F', deviceId: 'DEV-F' },
+        body: { action: 'create_payment_order', planId: 'regular_annual', invoiceId: 'INV-OUTAGE-F', deviceId: 'DEV-F' },
       }),
       invokeHandler(activateLicenseHandler, {
         url: '/api/activate-license',
@@ -933,7 +934,7 @@ describe('Task 7.1.2 — Mayar Transaction Identity & Distributed Atomicity Clos
   // PART C — HISTORICAL RECORD RECOVERY & ZERO ACADEMIC DATA LOSS
   // =========================================================================
   it('9. Catatan historis paid tetap mengaktifkan verifyPaymentOrderStatusOnline & menjaga data akademik 100% utuh', async () => {
-    const code = makeSerial('SK26', 'REC09');
+    const code = generateOrderLicenseCodeServer('regular_annual', 'REC09');
     const academicKelas = JSON.stringify([{ id: 'KLS-9A', nama: 'Kelas 9A', siswa: ['Citra', 'Dewi'] }]);
     const academicNilai = JSON.stringify([{ siswa: 'Citra', akhir: 91 }]);
     const academicJurnal = JSON.stringify([{ tanggal: '2026-11-14', materi: 'Statistika' }]);
@@ -942,10 +943,10 @@ describe('Task 7.1.2 — Mayar Transaction Identity & Distributed Atomicity Clos
     globalThis.localStorage.setItem('asesmerdeka_jurnal', academicJurnal);
 
     const session = createPaymentInvoiceSession({
-      planId: 'pro_sekolah',
+      planId: 'regular_annual',
       methodId: 'qris',
-      buyerName: 'SMPN 9 Merdeka',
-      buyerEmail: 'admin@smpn9.sch.id',
+      buyerName: 'Guru Merdeka',
+      buyerEmail: 'guru@smpn9.sch.id',
       deviceId: 'DEV-REC-09',
     });
 
@@ -953,7 +954,7 @@ describe('Task 7.1.2 — Mayar Transaction Identity & Distributed Atomicity Clos
       url: '/api/activate-license',
       body: {
         action: 'create_payment_order',
-        planId: 'pro_sekolah',
+        planId: 'regular_annual',
         invoiceId: session.invoiceId,
         deviceId: session.deviceId,
         buyerEmail: session.buyerEmail,
@@ -969,13 +970,13 @@ describe('Task 7.1.2 — Mayar Transaction Identity & Distributed Atomicity Clos
     await savePaymentOrderRecord(session.invoiceId, {
       orderId: session.invoiceId,
       invoiceId: session.invoiceId,
-      planId: 'pro_sekolah',
-      planType: 'sekolah',
-      tier: 'sekolah',
-      baseAmount: 749000,
-      maxSeats: 25,
+      planId: 'regular_annual',
+      planType: 'regular_annual',
+      tier: 'guru',
+      baseAmount: 149000,
+      maxSeats: 2,
       deviceId: session.deviceId,
-      buyerName: 'SMPN 9 Merdeka',
+      buyerName: 'Guru Merdeka',
       buyerEmail: session.buyerEmail,
       status: 'paid',
       consistencyState: 'committed',
@@ -989,9 +990,9 @@ describe('Task 7.1.2 — Mayar Transaction Identity & Distributed Atomicity Clos
       orderId: session.invoiceId,
       invoiceId: session.invoiceId,
       licenseCode: code,
-      planType: 'sekolah',
-      tier: 'sekolah',
-      amount: 749000,
+      planType: 'regular_annual',
+      tier: 'guru',
+      amount: 149000,
       customerEmail: session.buyerEmail,
       status: 'paid',
       consistencyState: 'committed',
@@ -1007,18 +1008,18 @@ describe('Task 7.1.2 — Mayar Transaction Identity & Distributed Atomicity Clos
     });
     await saveSeatRecordToRedis(code, {
       licenseCode: code,
-      planType: 'sekolah',
-      tier: 'sekolah',
-      maxSeats: 25,
+      planType: 'regular_annual',
+      tier: 'guru',
+      maxSeats: 2,
       devices: [],
       usedSeats: 0,
       lifecycleState: 'paid',
       transactionId: 'TXN-REC-09',
     });
 
-    const verifyRecovery = await verifyPaymentOrderStatusOnline(session, { teacherPin: 'PIN_REC_09' });
+    const verifyRecovery = await verifyPaymentOrderStatusOnline(session);
     expect(verifyRecovery.activated).toBe(true);
-    expect(getUserQuota().tier).toBe('sekolah');
+    expect(getUserQuota().tier).toBe('guru');
     const committedSeatActive = JSON.parse(redisSim.kv.get(`asesmerdeka:seats:v1:${code}`)!);
     expect(committedSeatActive.lifecycleState).toBe('active');
     expect(committedSeatActive.usedSeats).toBe(1);

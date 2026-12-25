@@ -90,6 +90,7 @@ import type { SiswaItem } from '../../types/kelasHarian';
 
 // @ts-expect-error serverless JS handler tested directly
 import activateLicenseHandler, {
+  generateOrderLicenseCodeServer,
   localLicenseRegistryStore,
   localPaymentOrderStore,
   localRevokedLicensesSet,
@@ -505,8 +506,8 @@ describe('Task 7 — Licensing, Subscription & Entitlement Integrity (25 Scenari
   // =========================================================================
   // PART C — PAYMENT AUTHORITY INTEGRITY & RETIRED MAYAR WEBHOOK (SCENARIOS 12-16)
   // =========================================================================
-  it('Scenario 12: Server Payment Authority activates verified Rp 99.000 transaction; Mayar webhook returns 410 Gone (RETIRED)', async () => {
-    const code = makeSerial('GM26', 'PAY12');
+  it('Scenario 12: Server Payment Authority activates verified Rp 149.000 transaction; Mayar webhook returns 410 Gone (RETIRED)', async () => {
+    const code = generateOrderLicenseCodeServer('regular_annual', 'PAY12');
     const webhookRes = await invokeHandler(mayarWebhookHandler, {
       body: { event: 'payment.received', data: { id: 'EVT-MAYAR-12001' } },
       rawBody: JSON.stringify({ event: 'payment.received', data: { id: 'EVT-MAYAR-12001' } }),
@@ -517,7 +518,7 @@ describe('Task 7 — Licensing, Subscription & Entitlement Integrity (25 Scenari
 
     // Generic Payment Authority server record verification
     const invoice = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Ibu Rina',
       buyerEmail: 'rina@sdn01.sch.id',
@@ -528,10 +529,10 @@ describe('Task 7 — Licensing, Subscription & Entitlement Integrity (25 Scenari
     await savePaymentOrderRecord(invoice.invoiceId, {
       orderId: invoice.invoiceId,
       invoiceId: invoice.invoiceId,
-      planId: 'pro_individu',
-      planType: 'individu',
+      planId: 'regular_annual',
+      planType: 'regular_annual',
       tier: 'guru',
-      baseAmount: 99000,
+      baseAmount: 149000,
       status: 'paid',
       transactionId: 'TXN-AUTH-12001',
       licenseCode: code,
@@ -543,8 +544,8 @@ describe('Task 7 — Licensing, Subscription & Entitlement Integrity (25 Scenari
       orderId: invoice.invoiceId,
       invoiceId: invoice.invoiceId,
       licenseCode: code,
-      planType: 'individu',
-      amount: 99000,
+      planType: 'regular_annual',
+      amount: 149000,
       status: 'paid',
       verifiedBy: 'server_authority',
       deviceId: 'DEV-PAY-12',
@@ -554,7 +555,7 @@ describe('Task 7 — Licensing, Subscription & Entitlement Integrity (25 Scenari
     const cbRes = applyPaymentGatewayCallback(invoice, {
       status: 'paid',
       transactionId: 'TXN-AUTH-12001',
-      paidAmount: ONE_TIME_PLANS.pro_individu.price,
+      paidAmount: ONE_TIME_PLANS.regular_annual.price,
       licenseCode: code,
     });
     expect(cbRes.activated).toBe(true);
@@ -620,12 +621,12 @@ describe('Task 7 — Licensing, Subscription & Entitlement Integrity (25 Scenari
     expect(actFail.statusCode).toBe(403);
     expect(actFail.body.paymentUnverified).toBe(true);
 
-    // Underpaid school license (< 749.000) rejected cleanly on client receipt verification
-    const codeUnder = makeSerial('SK26', 'PAY15B');
+    // Underpaid reseller/regular license (< expected min) rejected cleanly on client receipt verification
+    const codeUnder = generateOrderLicenseCodeServer('reseller_one_time', 'PAY15B');
     const underRes = verifyGatewayReceiptCode(codeUnder, {
       transactionId: 'TXN-UNDER-15',
       paidAmount: 10000,
-      expectedMinAmount: ONE_TIME_PLANS.pro_sekolah.price,
+      expectedMinAmount: ONE_TIME_PLANS.reseller_one_time.price,
     });
     expect(underRes.success).toBe(false);
     expect(underRes.message).toMatch(/tidak mencukupi/i);

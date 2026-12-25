@@ -14,13 +14,17 @@ import {
   Sparkles,
   Loader2,
   Layers,
+  ShieldAlert,
+  History,
+  UserCheck,
+  Ban,
 } from 'lucide-react';
 import type {
   AdminLicenseItem,
   AdminPlanType,
   CreateLicensePayload,
 } from '../../types/admin';
-import { ADMIN_PLANS, ADMIN_PLAN_META } from '../../types/admin';
+import { ADMIN_ACTIVE_PLANS, ADMIN_PLANS, ADMIN_PLAN_META } from '../../types/admin';
 import {
   fetchAdminLicenses,
   createAdminLicense,
@@ -28,6 +32,11 @@ import {
   deleteAdminLicense,
   manageSchoolTeacherSeatAdmin,
   renewAdminLicense,
+  activateResellerAdmin,
+  provisionResellerCustomerAdmin,
+  suspendResellerAdmin,
+  reactivateResellerAdmin,
+  renewResellerCustomerAdmin,
 } from '../../utils/adminService';
 
 export interface AdminLicenseTabProps {
@@ -50,6 +59,23 @@ function formatDate(isoString: string): string {
   }
 }
 
+function computeRenewalPreview(expiresAt?: string | null): {
+  isCurrentlyActive: boolean;
+  modeLabel: string;
+  estimatedNewIso: string;
+} {
+  const oneYearMs = 365 * 24 * 60 * 60 * 1000;
+  const nowMs = Date.now();
+  const parsedMs =
+    typeof expiresAt === 'string' && expiresAt.trim() ? Date.parse(expiresAt) : NaN;
+  const isCurrentlyActive = !Number.isNaN(parsedMs) && parsedMs > nowMs;
+  const estimatedNewIso = new Date(nowMs + oneYearMs).toISOString();
+  const modeLabel = isCurrentlyActive
+    ? 'Dihitung +365 hari sejak waktu server saat konfirmasi (renewal sebelum kedaluwarsa)'
+    : 'Dihitung +365 hari sejak waktu server saat konfirmasi';
+  return { isCurrentlyActive, modeLabel, estimatedNewIso };
+}
+
 export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) => {
   // Data State
   const [licenses, setLicenses] = useState<AdminLicenseItem[]>([]);
@@ -57,8 +83,11 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
   const [actionNotice, setActionNotice] = useState<{ text: string; isError: boolean } | null>(null);
 
   // Generator State
-  const [selectedPlanType, setSelectedPlanType] = useState<AdminPlanType>('individu');
+  const [selectedPlanType, setSelectedPlanType] = useState<AdminPlanType>('regular_annual');
   const [buyerLabel, setBuyerLabel] = useState('');
+  const [paymentRefInput, setPaymentRefInput] = useState('');
+  const [verificationNoteInput, setVerificationNoteInput] = useState('');
+  const [selectedResellerId, setSelectedResellerId] = useState('');
   const [batchCount, setBatchCount] = useState<number>(1);
   const [customMaxSeats, setCustomMaxSeats] = useState<number | ''>('');
   const [isGenerating, setIsGenerating] = useState(false);
@@ -69,12 +98,32 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'semua' | 'aktif' | 'belum_aktif'>('semua');
   const [planFilter, setPlanFilter] = useState<'semua' | AdminPlanType>('semua');
+  const [roleFilter, setRoleFilter] = useState<
+    | 'semua'
+    | 'regular_annual'
+    | 'reseller_active'
+    | 'reseller_suspended'
+    | 'reseller_customer'
+    | 'legacy'
+  >('semua');
 
   // Interactive Actions State
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [resetConfirmLicense, setResetConfirmLicense] = useState<AdminLicenseItem | null>(null);
   const [deleteConfirmLicense, setDeleteConfirmLicense] = useState<AdminLicenseItem | null>(null);
   const [manageSeatsLicense, setManageSeatsLicense] = useState<AdminLicenseItem | null>(null);
+  const [suspendModalLicense, setSuspendModalLicense] = useState<AdminLicenseItem | null>(null);
+  const [suspendReasonInput, setSuspendReasonInput] = useState('');
+  const [reactivateModalLicense, setReactivateModalLicense] = useState<AdminLicenseItem | null>(null);
+  const [reactivateReasonInput, setReactivateReasonInput] = useState('');
+  const [auditModalLicense, setAuditModalLicense] = useState<AdminLicenseItem | null>(null);
+  const [renewCustomerModalLicense, setRenewCustomerModalLicense] =
+    useState<AdminLicenseItem | null>(null);
+  const [customerRenewalRefInput, setCustomerRenewalRefInput] = useState('');
+  const [customerRenewalReasonInput, setCustomerRenewalReasonInput] = useState('');
+  const [customerRenewalCustomerRefInput, setCustomerRenewalCustomerRefInput] = useState('');
+  const [customerRenewalResellerIdInput, setCustomerRenewalResellerIdInput] = useState('');
+  const [renewCustomerModalError, setRenewCustomerModalError] = useState<string | null>(null);
   const [renewingCode, setRenewingCode] = useState<string | null>(null);
   const [isActionLoading, setIsActionLoading] = useState(false);
 
@@ -108,7 +157,7 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
     e.preventDefault();
     const cleanLabel = buyerLabel.trim();
     if (!cleanLabel) {
-      setActionNotice({ text: 'Nama atau instansi pemesan wajib diisi sebagai identitas lisensi.', isError: true });
+      setActionNotice({ text: 'Nama atau identifikasi pemesan wajib diisi sebagai identitas lisensi.', isError: true });
       return;
     }
 
@@ -118,14 +167,85 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
     setIsGenerating(true);
     setActionNotice(null);
 
-    const payload: CreateLicensePayload = {
-      planType: selectedPlanType,
-      label: cleanLabel,
-      count,
-      customMaxSeats: finalCustomSeats,
-    };
-
     try {
+      if (selectedPlanType === 'reseller') {
+        const cleanPaymentRef = paymentRefInput.trim();
+        const res = cleanPaymentRef
+          ? await activateResellerAdmin(adminPin, {
+              label: cleanLabel,
+              paymentRef: cleanPaymentRef,
+              verificationNote: verificationNoteInput.trim() || undefined,
+              verifiedAmount: 999000,
+              customMaxSeats: finalCustomSeats,
+            })
+          : await createAdminLicense(adminPin, {
+              planType: 'reseller',
+              label: cleanLabel,
+              count: 1,
+              customMaxSeats: finalCustomSeats,
+              verificationNote: verificationNoteInput.trim() || undefined,
+            });
+
+        if (res.ok && res.created.length > 0) {
+          setRecentlyCreated(res.created);
+          setBuyerLabel('');
+          setPaymentRefInput('');
+          setVerificationNoteInput('');
+          setBatchCount(1);
+          setCustomMaxSeats('');
+          setActionNotice({
+            text: res.idempotentReplay
+              ? `Idempotent Replay: referensi pembayaran ${cleanPaymentRef} sudah terdaftar (${res.created[0].code}).`
+              : res.message || `Hak Reseller berhasil diaktifkan untuk "${cleanLabel}"!`,
+            isError: false,
+          });
+          await loadLicenses();
+        } else {
+          setActionNotice({ text: res.message || 'Gagal mengaktifkan hak reseller.', isError: true });
+        }
+        return;
+      }
+
+      if (selectedPlanType === 'reseller_customer') {
+        const cleanResellerId = selectedResellerId.trim();
+        if (!cleanResellerId) {
+          setActionNotice({
+            text: 'Pilih akun Reseller Aktif pemilik terlebih dahulu sebelum menerbitkan akses pelanggan.',
+            isError: true,
+          });
+          return;
+        }
+        const res = await provisionResellerCustomerAdmin(adminPin, {
+          resellerId: cleanResellerId,
+          label: cleanLabel,
+          count,
+        });
+        if (res.ok && res.created.length > 0) {
+          setRecentlyCreated(res.created);
+          setBuyerLabel('');
+          setBatchCount(1);
+          setCustomMaxSeats('');
+          setActionNotice({
+            text: res.message || `${res.created.length} kode pelanggan reseller berhasil diterbitkan (Rp0 ke reseller).`,
+            isError: false,
+          });
+          await loadLicenses();
+        } else {
+          setActionNotice({
+            text: res.message || 'Gagal menerbitkan akses pelanggan reseller.',
+            isError: true,
+          });
+        }
+        return;
+      }
+
+      const payload: CreateLicensePayload = {
+        planType: selectedPlanType,
+        label: cleanLabel,
+        count,
+        customMaxSeats: finalCustomSeats,
+      };
+
       const res = await createAdminLicense(adminPin, payload);
       if (res.ok && res.created.length > 0) {
         setRecentlyCreated(res.created);
@@ -136,7 +256,6 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
           text: `Berhasil membuat ${res.created.length} kode lisensi resmi untuk "${cleanLabel}"!`,
           isError: false,
         });
-        // Reload list to synchronize
         await loadLicenses();
       } else {
         setActionNotice({
@@ -151,6 +270,121 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
       });
     } finally {
       setIsGenerating(false);
+    }
+  };
+
+  const handleExecuteSuspendReseller = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!suspendModalLicense) return;
+    const reason = suspendReasonInput.trim();
+    if (reason.length < 5) {
+      setActionNotice({
+        text: 'Alasan penangguhan reseller wajib diisi (minimal 5 karakter) untuk jejak audit.',
+        isError: true,
+      });
+      return;
+    }
+    setIsActionLoading(true);
+    setActionNotice(null);
+    try {
+      const res = await suspendResellerAdmin(adminPin, suspendModalLicense.code, reason);
+      setActionNotice({ text: res.message, isError: !res.ok });
+      if (res.ok) {
+        setSuspendModalLicense(null);
+        setSuspendReasonInput('');
+        await loadLicenses();
+      }
+    } finally {
+      setIsActionLoading(false);
+    }
+  };
+
+  const handleExecuteReactivateReseller = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reactivateModalLicense) return;
+    const reason = reactivateReasonInput.trim();
+    if (reason.length < 3) {
+      setActionNotice({
+        text: 'Alasan pengaktifan kembali reseller wajib diisi (minimal 3 karakter).',
+        isError: true,
+      });
+      return;
+    }
+    setIsActionLoading(true);
+    setActionNotice(null);
+    try {
+      const res = await reactivateResellerAdmin(adminPin, reactivateModalLicense.code, reason);
+      setActionNotice({ text: res.message, isError: !res.ok });
+      if (res.ok) {
+        setReactivateModalLicense(null);
+        setReactivateReasonInput('');
+        await loadLicenses();
+      }
+    } finally {
+      setIsActionLoading(false);
+    }
+  };
+
+  const handleExecuteRenewCustomer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renewCustomerModalLicense || isActionLoading) return;
+    const renewalRef = customerRenewalRefInput.trim().toUpperCase();
+    const reason = customerRenewalReasonInput.trim();
+    const customerRef = customerRenewalCustomerRefInput.trim();
+    const requestedResellerId = customerRenewalResellerIdInput.trim().toUpperCase();
+
+    if (!requestedResellerId) {
+      const msg = 'ID Reseller pemilik / pemohon wajib diisi untuk verifikasi otorisasi.';
+      setRenewCustomerModalError(msg);
+      return;
+    }
+    if (!renewalRef) {
+      const msg = 'Referensi perpanjangan (renewalRef) wajib diisi untuk mencegah duplikasi.';
+      setRenewCustomerModalError(msg);
+      return;
+    }
+    if (reason.length < 3) {
+      const msg = 'Alasan audit perpanjangan wajib diisi (minimal 3 karakter).';
+      setRenewCustomerModalError(msg);
+      return;
+    }
+
+    const ownerMatches = Boolean(
+      renewCustomerModalLicense.resellerOwnerId &&
+        requestedResellerId === renewCustomerModalLicense.resellerOwnerId.trim().toUpperCase()
+    );
+
+    setRenewCustomerModalError(null);
+    setIsActionLoading(true);
+    setRenewingCode(renewCustomerModalLicense.code);
+    setActionNotice(null);
+    try {
+      const res = await renewResellerCustomerAdmin(adminPin, {
+        licenseCode: renewCustomerModalLicense.code,
+        renewalRef,
+        reason,
+        resellerId: requestedResellerId,
+        ...(ownerMatches && renewCustomerModalLicense.resellerOwnerCode
+          ? { resellerCode: renewCustomerModalLicense.resellerOwnerCode }
+          : {}),
+        ...(customerRef ? { customerRef } : {}),
+      });
+      if (res.ok) {
+        setRenewCustomerModalError(null);
+        setActionNotice({ text: res.message, isError: false });
+        setRenewCustomerModalLicense(null);
+        setCustomerRenewalRefInput('');
+        setCustomerRenewalReasonInput('');
+        setCustomerRenewalCustomerRefInput('');
+        setCustomerRenewalResellerIdInput('');
+        await loadLicenses();
+      } else {
+        setRenewCustomerModalError(res.message);
+        setActionNotice({ text: res.message, isError: true });
+      }
+    } finally {
+      setIsActionLoading(false);
+      setRenewingCode(null);
     }
   };
 
@@ -284,6 +518,10 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
     let activeCount = 0;
     let unusedCount = 0;
     let totalLockedDevices = 0;
+    let regularCount = 0;
+    let activeResellerCount = 0;
+    let suspendedResellerCount = 0;
+    let customerCount = 0;
 
     for (const lic of licenses) {
       const used = lic.usedSeats || (lic.devices ? lic.devices.length : 0);
@@ -293,9 +531,39 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
       } else {
         unusedCount++;
       }
+      if (lic.resellerRights || lic.planType === 'reseller') {
+        if (lic.resellerStatus === 'suspended' || lic.lifecycleState === 'suspended') {
+          suspendedResellerCount++;
+        } else {
+          activeResellerCount++;
+        }
+      } else if (lic.entitlementType === 'reseller_customer' || lic.planType === 'reseller_customer') {
+        customerCount++;
+      } else if (lic.entitlementType === 'regular_annual' || lic.planType === 'regular_annual') {
+        regularCount++;
+      }
     }
 
-    return { total, activeCount, unusedCount, totalLockedDevices };
+    return {
+      total,
+      activeCount,
+      unusedCount,
+      totalLockedDevices,
+      regularCount,
+      activeResellerCount,
+      suspendedResellerCount,
+      customerCount,
+    };
+  }, [licenses]);
+
+  const activeResellers = useMemo(() => {
+    return licenses.filter(
+      (lic) =>
+        Boolean(lic.resellerRights || lic.planType === 'reseller') &&
+        lic.resellerStatus !== 'suspended' &&
+        lic.lifecycleState !== 'suspended' &&
+        lic.lifecycleState !== 'revoked'
+    );
   }, [licenses]);
 
   // Filtered Licenses
@@ -307,8 +575,38 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
         const matchCode = item.code.toLowerCase().includes(q);
         const matchLabel = (item.label || '').toLowerCase().includes(q);
         const matchTier = (item.tier || '').toLowerCase().includes(q);
+        const matchResellerId = (item.resellerId || '').toLowerCase().includes(q);
+        const matchOwnerId = (item.resellerOwnerId || '').toLowerCase().includes(q);
+        const matchPaymentRef = (item.paymentRef || '').toLowerCase().includes(q);
         const matchDevices = (item.devices || []).some((d) => d.toLowerCase().includes(q));
-        if (!matchCode && !matchLabel && !matchTier && !matchDevices) return false;
+        if (
+          !matchCode &&
+          !matchLabel &&
+          !matchTier &&
+          !matchResellerId &&
+          !matchOwnerId &&
+          !matchPaymentRef &&
+          !matchDevices
+        ) {
+          return false;
+        }
+      }
+
+      // Role filter (Regular, Active Reseller, Suspended Reseller, Reseller Customer, Legacy)
+      if (roleFilter !== 'semua') {
+        const isResellerItem = Boolean(item.resellerRights || item.planType === 'reseller');
+        const isResellerSuspended =
+          isResellerItem &&
+          (item.resellerStatus === 'suspended' || item.lifecycleState === 'suspended');
+        const isResellerCustomer =
+          item.entitlementType === 'reseller_customer' || item.planType === 'reseller_customer';
+        const isRegularAnnual =
+          item.entitlementType === 'regular_annual' || item.planType === 'regular_annual';
+        if (roleFilter === 'regular_annual' && !isRegularAnnual) return false;
+        if (roleFilter === 'reseller_active' && !(isResellerItem && !isResellerSuspended)) return false;
+        if (roleFilter === 'reseller_suspended' && !isResellerSuspended) return false;
+        if (roleFilter === 'reseller_customer' && !isResellerCustomer) return false;
+        if (roleFilter === 'legacy' && (isRegularAnnual || isResellerItem || isResellerCustomer)) return false;
       }
 
       // Status filter
@@ -327,9 +625,9 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
 
       return true;
     });
-  }, [licenses, searchQuery, statusFilter, planFilter]);
+  }, [licenses, searchQuery, statusFilter, planFilter, roleFilter]);
 
-  const activePlanMeta = ADMIN_PLAN_META[selectedPlanType] || ADMIN_PLAN_META.individu;
+  const activePlanMeta = ADMIN_PLAN_META[selectedPlanType] || ADMIN_PLAN_META.regular_annual;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -424,13 +722,13 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
           </div>
         </div>
 
-        {/* Aktif / Terkunci */}
+        {/* Reseller Aktif */}
         <div
           style={{
             background: '#ffffff',
             borderRadius: 'var(--radius-md)',
             padding: '16px 18px',
-            border: '1px solid var(--border-subtle)',
+            border: '1px solid #a7f3d0',
             boxShadow: 'var(--shadow-sm)',
             display: 'flex',
             alignItems: 'center',
@@ -449,25 +747,25 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
               justifyContent: 'center',
             }}
           >
-            <CheckCircle2 size={22} />
+            <UserCheck size={22} />
           </div>
           <div>
             <div style={{ fontSize: 11, fontWeight: 700, color: '#047857', textTransform: 'uppercase' }}>
-              Aktif Digunakan Guru
+              Reseller Aktif
             </div>
             <div style={{ fontSize: 24, fontWeight: 900, color: '#064e3b', lineHeight: 1.15 }}>
-              {stats.activeCount}
+              {stats.activeResellerCount}
             </div>
           </div>
         </div>
 
-        {/* Belum Aktif / Stok */}
+        {/* Reseller Ditangguhkan */}
         <div
           style={{
             background: '#ffffff',
             borderRadius: 'var(--radius-md)',
             padding: '16px 18px',
-            border: '1px solid var(--border-subtle)',
+            border: '1px solid #fde68a',
             boxShadow: 'var(--shadow-sm)',
             display: 'flex',
             alignItems: 'center',
@@ -486,14 +784,51 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
               justifyContent: 'center',
             }}
           >
-            <Layers size={22} />
+            <ShieldAlert size={22} />
           </div>
           <div>
             <div style={{ fontSize: 11, fontWeight: 700, color: '#b45309', textTransform: 'uppercase' }}>
-              Belum Aktif (Stok Siap)
+              Reseller Ditangguhkan
             </div>
             <div style={{ fontSize: 24, fontWeight: 900, color: '#78350f', lineHeight: 1.15 }}>
-              {stats.unusedCount}
+              {stats.suspendedResellerCount}
+            </div>
+          </div>
+        </div>
+
+        {/* Pelanggan Reseller */}
+        <div
+          style={{
+            background: '#ffffff',
+            borderRadius: 'var(--radius-md)',
+            padding: '16px 18px',
+            border: '1px solid var(--border-subtle)',
+            boxShadow: 'var(--shadow-sm)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 14,
+          }}
+        >
+          <div
+            style={{
+              width: 44,
+              height: 44,
+              borderRadius: 12,
+              background: '#f5f3ff',
+              color: '#7c3aed',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Layers size={22} />
+          </div>
+          <div>
+            <div style={{ fontSize: 11, fontWeight: 700, color: '#6d28d9', textTransform: 'uppercase' }}>
+              Pelanggan Reseller (Rp0)
+            </div>
+            <div style={{ fontSize: 24, fontWeight: 900, color: '#4c1d95', lineHeight: 1.15 }}>
+              {stats.customerCount}
             </div>
           </div>
         </div>
@@ -527,7 +862,7 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
           </div>
           <div>
             <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
-              Total Perangkat Terkunci
+              Perangkat Terkunci ({stats.activeCount} Aktif)
             </div>
             <div style={{ fontSize: 24, fontWeight: 900, color: 'var(--text-main)', lineHeight: 1.15 }}>
               {stats.totalLockedDevices}
@@ -589,7 +924,7 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                 gap: 8,
               }}
             >
-              {ADMIN_PLANS.map((plan) => {
+              {ADMIN_ACTIVE_PLANS.map((plan) => {
                 const isSelected = selectedPlanType === plan.id;
                 return (
                   <button
@@ -597,6 +932,7 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                     type="button"
                     onClick={() => {
                       setSelectedPlanType(plan.id);
+                      if (plan.id === 'reseller') setBatchCount(1);
                       if (customMaxSeats) setCustomMaxSeats('');
                     }}
                     style={{
@@ -639,9 +975,84 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
               })}
             </div>
             <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
-              📌 {activePlanMeta.description} (Default kursi: <strong>{activePlanMeta.defaultMaxSeats} perangkat</strong>)
+              📌 {activePlanMeta.description} (Default kursi perangkat pribadi: <strong>{activePlanMeta.defaultMaxSeats} perangkat</strong>)
             </div>
           </div>
+
+          {selectedPlanType === 'reseller' && (
+            <div
+              style={{
+                background: '#ecfdf5',
+                border: '1px solid #a7f3d0',
+                borderRadius: 'var(--radius-md)',
+                padding: '12px 14px',
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                gap: 12,
+              }}
+            >
+              <div className="form-group" style={{ marginBottom: 0 }}>
+                <label htmlFor="admin-reseller-payment-ref" className="form-label" style={{ fontSize: 12 }}>
+                  Referensi Bukti Pembayaran Rp999.000 (Idempoten)
+                </label>
+                <input
+                  id="admin-reseller-payment-ref"
+                  type="text"
+                  value={paymentRefInput}
+                  onChange={(e) => setPaymentRefInput(e.target.value)}
+                  placeholder="Misal: WA-TRF-20261123-001"
+                  className="form-input"
+                />
+              </div>
+              <div className="form-group" style={{ marginBottom: 0 }}>
+                <label htmlFor="admin-reseller-note" className="form-label" style={{ fontSize: 12 }}>
+                  Catatan Verifikasi Pembayaran Admin (Opsional)
+                </label>
+                <input
+                  id="admin-reseller-note"
+                  type="text"
+                  value={verificationNoteInput}
+                  onChange={(e) => setVerificationNoteInput(e.target.value)}
+                  placeholder="Misal: Transfer BCA Rp999.000 terverifikasi WA"
+                  className="form-input"
+                />
+              </div>
+            </div>
+          )}
+
+          {selectedPlanType === 'reseller_customer' && (
+            <div
+              style={{
+                background: '#f5f3ff',
+                border: '1px solid #ddd6fe',
+                borderRadius: 'var(--radius-md)',
+                padding: '12px 14px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <label htmlFor="admin-reseller-owner-select" className="form-label" style={{ fontSize: 12, marginBottom: 0 }}>
+                Pilih Akun Reseller Aktif Pemilik Pelanggan <span style={{ color: '#dc2626' }}>*</span>
+              </label>
+              <select
+                id="admin-reseller-owner-select"
+                value={selectedResellerId}
+                onChange={(e) => setSelectedResellerId(e.target.value)}
+                className="form-select"
+              >
+                <option value="">-- Pilih Reseller Aktif --</option>
+                {activeResellers.map((r) => (
+                  <option key={r.code} value={r.resellerId || r.code}>
+                    {r.resellerId || r.code} • {r.label} ({r.provisionedCustomerCount ?? 0} pelanggan • Unlimited)
+                  </option>
+                ))}
+              </select>
+              <div style={{ fontSize: 11.5, color: '#5b21b6', fontWeight: 600 }}>
+                Tanpa biaya per pelanggan (Rp0), tanpa pemotongan saldo/kredit, dan tanpa batasan jumlah pelanggan. Reseller berstatus ditangguhkan tidak muncul dan ditolak oleh server.
+              </div>
+            </div>
+          )}
 
           {/* Form Inputs: Label, Count, Custom Seats */}
           <div
@@ -662,7 +1073,13 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                 type="text"
                 value={buyerLabel}
                 onChange={(e) => setBuyerLabel(e.target.value)}
-                placeholder="Misal: Bu Rina - SDN 1 Merdeka (WA 0812345678)"
+                placeholder={
+                  selectedPlanType === 'reseller'
+                    ? 'Misal: Pak Budi - Reseller (WA 0812345678)'
+                    : selectedPlanType === 'reseller_customer'
+                    ? 'Misal: Pelanggan Pak Budi - Ibu Ani S.Pd.'
+                    : 'Misal: Bu Rina - SDN 1 Merdeka (WA 0812345678)'
+                }
                 className="form-input"
                 required
               />
@@ -677,8 +1094,9 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                 id="admin-batch-count"
                 type="number"
                 min={1}
-                max={100}
-                value={batchCount}
+                max={selectedPlanType === 'reseller' ? 1 : 100}
+                disabled={selectedPlanType === 'reseller'}
+                value={selectedPlanType === 'reseller' ? 1 : batchCount}
                 onChange={(e) => setBatchCount(Math.max(1, Math.min(100, Number(e.target.value) || 1)))}
                 className="form-input"
               />
@@ -924,6 +1342,32 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
             </button>
           </div>
 
+          {/* Role Filter Pills */}
+          <select
+            aria-label="Filter Peran Akun"
+            value={roleFilter}
+            onChange={(e) =>
+              setRoleFilter(
+                e.target.value as
+                  | 'semua'
+                  | 'regular_annual'
+                  | 'reseller_active'
+                  | 'reseller_suspended'
+                  | 'reseller_customer'
+                  | 'legacy'
+              )
+            }
+            className="form-select"
+            style={{ fontSize: 11.5, padding: '5px 10px', maxWidth: 185 }}
+          >
+            <option value="semua">Semua Peran</option>
+            <option value="regular_annual">Regular User ({stats.regularCount})</option>
+            <option value="reseller_active">Active Reseller ({stats.activeResellerCount})</option>
+            <option value="reseller_suspended">Suspended Reseller ({stats.suspendedResellerCount})</option>
+            <option value="reseller_customer">Reseller Customer ({stats.customerCount})</option>
+            <option value="legacy">Arsip Legacy</option>
+          </select>
+
           {/* Plan Filter */}
           <select
             value={planFilter}
@@ -1040,6 +1484,48 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                   const isFullyBound = used >= item.maxSeats;
                   const isUnused = used === 0;
                   const planMeta = ADMIN_PLAN_META[item.planType] || ADMIN_PLAN_META.individu;
+                  const isResellerAccount = Boolean(item.resellerRights || item.planType === 'reseller');
+                  const isResellerSuspended =
+                    isResellerAccount &&
+                    (item.resellerStatus === 'suspended' || item.lifecycleState === 'suspended');
+                  const isResellerCustomer =
+                    item.entitlementType === 'reseller_customer' || item.planType === 'reseller_customer';
+
+                  const roleBadgeText = isResellerAccount
+                    ? isResellerSuspended
+                      ? 'RESELLER DITANGGUHKAN'
+                      : 'RESELLER AKTIF'
+                    : isResellerCustomer
+                    ? 'PELANGGAN RESELLER'
+                    : planMeta.badge;
+
+                  const roleBadgeBg = isResellerAccount
+                    ? isResellerSuspended
+                      ? '#fef2f2'
+                      : '#ecfdf5'
+                    : isResellerCustomer
+                    ? '#f5f3ff'
+                    : item.planType === 'regular_annual'
+                    ? '#eff6ff'
+                    : item.planType === 'pro' || item.planType === 'sekolah_pro'
+                    ? '#eff6ff'
+                    : item.planType === 'sekolah'
+                    ? '#f0fdfa'
+                    : '#f8fafc';
+
+                  const roleBadgeColor = isResellerAccount
+                    ? isResellerSuspended
+                      ? '#991b1b'
+                      : '#047857'
+                    : isResellerCustomer
+                    ? '#6d28d9'
+                    : item.planType === 'regular_annual'
+                    ? '#1d4ed8'
+                    : item.planType === 'pro' || item.planType === 'sekolah_pro'
+                    ? '#2563eb'
+                    : item.planType === 'sekolah'
+                    ? '#0d9488'
+                    : '#475569';
 
                   return (
                     <tr
@@ -1086,11 +1572,24 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                         </div>
                       </td>
 
-                      {/* 2. Label Pemesan */}
+                      {/* 2. Label Pemesan & Relasi Reseller */}
                       <td style={{ padding: '12px 16px', verticalAlign: 'middle' }}>
                         <div style={{ fontWeight: 700, color: '#1e293b' }}>
                           {item.label || 'Umum'}
                         </div>
+                        {isResellerAccount && (
+                          <div style={{ fontSize: 11, color: isResellerSuspended ? '#991b1b' : '#047857', marginTop: 2 }}>
+                            ID: <code style={{ fontWeight: 700 }}>{item.resellerId || '-'}</code> • Pelanggan:{' '}
+                            <strong>{item.provisionedCustomerCount ?? 0}</strong> (Unlimited • Rp0/pelanggan)
+                            {item.paymentRef ? ` • Ref: ${item.paymentRef}` : ''}
+                            {isResellerSuspended && item.suspensionReason ? ` • Alasan: ${item.suspensionReason}` : ''}
+                          </div>
+                        )}
+                        {isResellerCustomer && item.resellerOwnerId && (
+                          <div style={{ fontSize: 11, color: '#6d28d9', marginTop: 2 }}>
+                            Milik Reseller: <code style={{ fontWeight: 700 }}>{item.resellerOwnerId}</code>
+                          </div>
+                        )}
                       </td>
 
                       {/* 3. Paket Badge */}
@@ -1101,24 +1600,19 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                             fontWeight: 800,
                             padding: '3px 8px',
                             borderRadius: 6,
-                            background:
-                              item.planType === 'pro' || item.planType === 'sekolah_pro'
-                                ? '#eff6ff'
-                                : item.planType === 'sekolah'
-                                ? '#f0fdfa'
-                                : '#f8fafc',
-                            color:
-                              item.planType === 'pro' || item.planType === 'sekolah_pro'
-                                ? '#2563eb'
-                                : item.planType === 'sekolah'
-                                ? '#0d9488'
-                                : '#475569',
+                            background: roleBadgeBg,
+                            color: roleBadgeColor,
                             border: '1px solid #cbd5e1',
                             display: 'inline-block',
                           }}
                         >
-                          {planMeta.badge}
+                          {roleBadgeText}
                         </span>
+                        {isResellerAccount && (
+                          <div style={{ fontSize: 10, color: '#475569', marginTop: 3 }}>
+                            Bayar Sekali • Tanpa Renewal
+                          </div>
+                        )}
                       </td>
 
                       {/* 4. Kuota Kursi */}
@@ -1138,7 +1632,9 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                               ? `${item.activeTeacherCount ?? used} / ${item.maxSeats} Guru`
                               : `${used} / ${item.maxSeats} Kursi`}
                           </span>
-                          {(item.lifecycleState && item.lifecycleState !== 'active') || item.expiresAt ? (
+                          {(item.lifecycleState && item.lifecycleState !== 'active') ||
+                          item.expiresAt ||
+                          isResellerCustomer ? (
                             <span
                               style={{
                                 fontSize: 10,
@@ -1150,12 +1646,16 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                                     ? '#fee2e2'
                                     : item.lifecycleState === 'suspended'
                                     ? '#fef3c7'
+                                    : isResellerCustomer && !item.expiresAt
+                                    ? '#f5f3ff'
                                     : '#eff6ff',
                                 color:
                                   item.lifecycleState === 'expired' || item.lifecycleState === 'revoked'
                                     ? '#991b1b'
                                     : item.lifecycleState === 'suspended'
                                     ? '#92400e'
+                                    : isResellerCustomer && !item.expiresAt
+                                    ? '#6d28d9'
                                     : '#1d4ed8',
                               }}
                             >
@@ -1165,6 +1665,8 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                                 ? 'Dicabut'
                                 : item.lifecycleState === 'suspended'
                                 ? 'Ditangguhkan'
+                                : isResellerCustomer && !item.expiresAt
+                                ? 'Belum Aktif (365 Hr sejak aktivasi)'
                                 : `Aktif${item.expiresAt ? ` s.d. ${new Date(item.expiresAt).toLocaleDateString('id-ID')}` : ''}`}
                             </span>
                           ) : null}
@@ -1231,22 +1733,140 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                             </button>
                           )}
 
-                          <button
-                            type="button"
-                            disabled={renewingCode === item.code}
-                            onClick={() => handleRenewLicense(item)}
-                            title="Perpanjang Masa Aktif (+1 Tahun)"
-                            className="btn btn-outline btn-sm"
-                            style={{
-                              padding: '5px 8px',
-                              fontSize: 11,
-                              color: '#1d4ed8',
-                              borderColor: '#bfdbfe',
-                              background: '#eff6ff',
-                            }}
-                          >
-                            {renewingCode === item.code ? '...' : 'Perpanjang'}
-                          </button>
+                          {isResellerAccount ? (
+                            <>
+                              {isResellerSuspended ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReactivateModalLicense(item);
+                                    setReactivateReasonInput('');
+                                  }}
+                                  title="Aktifkan Kembali Hak Reseller"
+                                  className="btn btn-outline btn-sm"
+                                  style={{
+                                    padding: '5px 8px',
+                                    fontSize: 11,
+                                    color: '#047857',
+                                    borderColor: '#a7f3d0',
+                                    background: '#ecfdf5',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                  }}
+                                >
+                                  <UserCheck size={12} />
+                                  <span>Aktifkan</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSuspendModalLicense(item);
+                                    setSuspendReasonInput('');
+                                  }}
+                                  title="Tangguhkan Akun Reseller (Sesuai Kebijakan & Alasan Wajib)"
+                                  className="btn btn-outline btn-sm"
+                                  style={{
+                                    padding: '5px 8px',
+                                    fontSize: 11,
+                                    color: '#b45309',
+                                    borderColor: '#fde68a',
+                                    background: '#fffbeb',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                  }}
+                                >
+                                  <Ban size={12} />
+                                  <span>Tangguhkan</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setAuditModalLicense(item)}
+                                title="Lihat Audit Perubahan Status Reseller"
+                                className="btn btn-outline btn-sm"
+                                style={{
+                                  padding: '5px 8px',
+                                  fontSize: 11,
+                                  color: '#475569',
+                                  borderColor: '#cbd5e1',
+                                  background: '#f8fafc',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                }}
+                              >
+                                <History size={12} />
+                                <span>Audit</span>
+                              </button>
+                            </>
+                          ) : isResellerCustomer ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={renewingCode === item.code}
+                                onClick={() => {
+                                  setRenewCustomerModalLicense(item);
+                                  setRenewCustomerModalError(null);
+                                  setCustomerRenewalRefInput('');
+                                  setCustomerRenewalReasonInput('');
+                                  setCustomerRenewalCustomerRefInput(item.label || '');
+                                  setCustomerRenewalResellerIdInput(item.resellerOwnerId || '');
+                                }}
+                                title="Perpanjang Akses Pelanggan Reseller (+365 Hari Server-Clock • Rp0 Biaya Reseller)"
+                                className="btn btn-outline btn-sm"
+                                style={{
+                                  padding: '5px 8px',
+                                  fontSize: 11,
+                                  color: '#6d28d9',
+                                  borderColor: '#ddd6fe',
+                                  background: '#f5f3ff',
+                                }}
+                              >
+                                {renewingCode === item.code ? '...' : 'Perpanjang'}
+                              </button>
+                              {item.renewalHistory && item.renewalHistory.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setAuditModalLicense(item)}
+                                  title="Lihat Riwayat Perpanjangan Pelanggan"
+                                  className="btn btn-outline btn-sm"
+                                  style={{
+                                    padding: '5px 8px',
+                                    fontSize: 11,
+                                    color: '#475569',
+                                    borderColor: '#cbd5e1',
+                                    background: '#f8fafc',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                  }}
+                                >
+                                  <History size={12} />
+                                  <span>Audit</span>
+                                </button>
+                              )}
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={renewingCode === item.code}
+                              onClick={() => handleRenewLicense(item)}
+                              title="Perpanjang Masa Aktif (+1 Tahun)"
+                              className="btn btn-outline btn-sm"
+                              style={{
+                                padding: '5px 8px',
+                                fontSize: 11,
+                                color: '#1d4ed8',
+                                borderColor: '#bfdbfe',
+                                background: '#eff6ff',
+                              }}
+                            >
+                              {renewingCode === item.code ? '...' : 'Perpanjang'}
+                            </button>
+                          )}
 
                           {/* Reset Kunci Perangkat */}
                           <button
@@ -1634,6 +2254,730 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
           </div>
         </div>
       )}
+
+      {/* Modal Penangguhan Reseller */}
+      {suspendModalLicense && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="modal-overlay"
+          onClick={() => {
+            if (!isActionLoading) {
+              setSuspendModalLicense(null);
+              setSuspendReasonInput('');
+            }
+          }}
+        >
+          <form
+            className="modal-content"
+            onSubmit={handleExecuteSuspendReseller}
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              maxWidth: 'min(480px, calc(100vw - 24px))',
+              width: '100%',
+              padding: '22px',
+              borderRadius: 'var(--radius-lg)',
+              background: '#ffffff',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 14,
+              boxShadow: 'var(--shadow-lg)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <div
+                style={{
+                  width: 42,
+                  height: 42,
+                  borderRadius: 12,
+                  background: '#fef3c7',
+                  color: '#b45309',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                }}
+              >
+                <ShieldAlert size={20} />
+              </div>
+              <div>
+                <h3 style={{ fontSize: 15.5, fontWeight: 800, color: '#92400e', margin: 0 }}>
+                  Tangguhkan Hak Reseller
+                </h3>
+                <p style={{ fontSize: 11.5, color: 'var(--text-muted)', margin: '2px 0 0 0' }}>
+                  {suspendModalLicense.label} • <span style={{ fontFamily: 'monospace' }}>{suspendModalLicense.code}</span>
+                  {suspendModalLicense.resellerId ? ` • ${suspendModalLicense.resellerId}` : ''}
+                </p>
+              </div>
+            </div>
+
+            <div
+              style={{
+                fontSize: 12,
+                color: '#78350f',
+                lineHeight: 1.5,
+                background: '#fffbeb',
+                padding: '11px 13px',
+                borderRadius: 'var(--radius-md)',
+                border: '1px solid #fde68a',
+              }}
+            >
+              Penangguhan ini menghentikan penerbitan lisensi pelanggan baru oleh reseller ini sesuai kebijakan program, tetapi <strong>TIDAK menghapus atau menonaktifkan</strong> lisensi pelanggan yang sudah terbit.
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <label style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>
+                Alasan Penangguhan (Wajib min. 5 karakter — tersimpan di audit log)
+              </label>
+              <textarea
+                rows={3}
+                required
+                minLength={5}
+                value={suspendReasonInput}
+                onChange={(e) => setSuspendReasonInput(e.target.value)}
+                placeholder="Contoh: Pelanggaran ketentuan program reseller (lampirkan nomor tiket/bukti audit)..."
+                className="form-input"
+                style={{ fontSize: 12.5, width: '100%', resize: 'vertical' }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+              <button
+                type="button"
+                disabled={isActionLoading}
+                onClick={() => {
+                  setSuspendModalLicense(null);
+                  setSuspendReasonInput('');
+                }}
+                className="btn btn-outline"
+                style={{ fontSize: 12.5 }}
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={isActionLoading}
+                className="btn btn-primary"
+                style={{
+                  fontSize: 12.5,
+                  fontWeight: 800,
+                  background: '#d97706',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+              >
+                {isActionLoading ? (
+                  <>
+                    <Loader2 size={14} className="animate-spin" />
+                    <span>Memproses...</span>
+                  </>
+                ) : (
+                  <>
+                    <Ban size={14} />
+                    <span>Tangguhkan Reseller</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal Pengaktifan Kembali Reseller */}
+      {reactivateModalLicense && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="modal-overlay"
+          onClick={() => {
+            if (!isActionLoading) {
+              setReactivateModalLicense(null);
+              setReactivateReasonInput('');
+            }
+          }}
+        >
+          <form
+            className="modal-content"
+            onSubmit={handleExecuteReactivateReseller}
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              maxWidth: 'min(480px, calc(100vw - 24px))',
+              width: '100%',
+              padding: '22px',
+              borderRadius: 'var(--radius-lg)',
+              background: '#ffffff',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 14,
+              boxShadow: 'var(--shadow-lg)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <div
+                style={{
+                  width: 42,
+                  height: 42,
+                  borderRadius: 12,
+                  background: '#d1fae5',
+                  color: '#059669',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                }}
+              >
+                <UserCheck size={20} />
+              </div>
+              <div>
+                <h3 style={{ fontSize: 15.5, fontWeight: 800, color: '#065f46', margin: 0 }}>
+                  Aktifkan Kembali Hak Reseller
+                </h3>
+                <p style={{ fontSize: 11.5, color: 'var(--text-muted)', margin: '2px 0 0 0' }}>
+                  {reactivateModalLicense.label} • <span style={{ fontFamily: 'monospace' }}>{reactivateModalLicense.code}</span>
+                  {reactivateModalLicense.resellerId ? ` • ${reactivateModalLicense.resellerId}` : ''}
+                </p>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <label style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>
+                Catatan Verifikasi Pemulihan Status (Min. 3 karakter)
+              </label>
+              <textarea
+                rows={3}
+                required
+                minLength={3}
+                value={reactivateReasonInput}
+                onChange={(e) => setReactivateReasonInput(e.target.value)}
+                placeholder="Contoh: Klarifikasi selesai & akun memenuhi ketentuan program kembali..."
+                className="form-input"
+                style={{ fontSize: 12.5, width: '100%', resize: 'vertical' }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+              <button
+                type="button"
+                disabled={isActionLoading}
+                onClick={() => {
+                  setReactivateModalLicense(null);
+                  setReactivateReasonInput('');
+                }}
+                className="btn btn-outline"
+                style={{ fontSize: 12.5 }}
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={isActionLoading}
+                className="btn btn-success"
+                style={{
+                  fontSize: 12.5,
+                  fontWeight: 800,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+              >
+                {isActionLoading ? (
+                  <>
+                    <Loader2 size={14} className="animate-spin" />
+                    <span>Memproses...</span>
+                  </>
+                ) : (
+                  <>
+                    <UserCheck size={14} />
+                    <span>Aktifkan Kembali</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal Jejak Audit Status Reseller */}
+      {auditModalLicense && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="modal-overlay"
+          onClick={() => setAuditModalLicense(null)}
+        >
+          <div
+            className="modal-content"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              maxWidth: 'min(580px, calc(100vw - 24px))',
+              width: '100%',
+              maxHeight: '88vh',
+              overflowY: 'auto',
+              padding: '22px',
+              borderRadius: 'var(--radius-lg)',
+              background: '#ffffff',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 14,
+              boxShadow: 'var(--shadow-lg)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <div
+                  style={{
+                    width: 38,
+                    height: 38,
+                    borderRadius: 10,
+                    background: '#eff6ff',
+                    color: '#1d4ed8',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <History size={18} />
+                </div>
+                <div>
+                  <h3 style={{ fontSize: 15.5, fontWeight: 800, color: '#0f172a', margin: 0 }}>
+                    {auditModalLicense.entitlementType === 'reseller_customer' ||
+                    auditModalLicense.planType === 'reseller_customer'
+                      ? `Riwayat Perpanjangan Pelanggan (${auditModalLicense.code})`
+                      : `Jejak Audit Reseller (${auditModalLicense.code})`}
+                  </h3>
+                  <p style={{ fontSize: 11.5, color: 'var(--text-muted)', margin: '2px 0 0 0' }}>
+                    {auditModalLicense.label}
+                    {auditModalLicense.resellerId ? ` • ID: ${auditModalLicense.resellerId}` : ''}
+                    {auditModalLicense.resellerOwnerId
+                      ? ` • Milik Reseller: ${auditModalLicense.resellerOwnerId}`
+                      : ''}
+                    {auditModalLicense.resellerStatus ? ` • Status: ${auditModalLicense.resellerStatus.toUpperCase()}` : ''}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                onClick={() => setAuditModalLicense(null)}
+              >
+                Tutup
+              </button>
+            </div>
+
+            {auditModalLicense.entitlementType === 'reseller_customer' ||
+            auditModalLicense.planType === 'reseller_customer' ? (
+              <>
+                <div
+                  style={{
+                    background: '#f5f3ff',
+                    border: '1px solid #ddd6fe',
+                    borderRadius: 8,
+                    padding: '10px 12px',
+                    fontSize: 11.5,
+                    color: '#4c1d95',
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                    gap: 6,
+                  }}
+                >
+                  <div>
+                    <strong>Reseller Pemilik:</strong>{' '}
+                    <span style={{ fontFamily: 'monospace' }}>
+                      {auditModalLicense.resellerOwnerId || '-'}
+                    </span>
+                  </div>
+                  <div>
+                    <strong>Aktivasi Pertama:</strong>{' '}
+                    {auditModalLicense.activatedAt
+                      ? formatDate(auditModalLicense.activatedAt)
+                      : 'Belum diaktivasi'}
+                  </div>
+                  <div>
+                    <strong>Akhir Masa Aktif:</strong>{' '}
+                    {auditModalLicense.expiresAt
+                      ? formatDate(auditModalLicense.expiresAt)
+                      : 'Belum aktif (365 hari saat aktivasi)'}
+                  </div>
+                  <div style={{ gridColumn: '1 / -1' }}>
+                    <strong>Kebijakan Biaya:</strong> Rp0 biaya ke AsesMerdeka • Perpanjangan dijual
+                    &amp; dikelola 100% oleh reseller.
+                  </div>
+                </div>
+
+                {auditModalLicense.renewalHistory && auditModalLicense.renewalHistory.length > 0 ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {[...auditModalLicense.renewalHistory].reverse().map((entry, idx) => (
+                      <div
+                        key={`${entry.renewalRef}-${idx}`}
+                        style={{
+                          border: '1px solid #e2e8f0',
+                          borderRadius: 8,
+                          padding: '10px 12px',
+                          background: '#ffffff',
+                          fontSize: 12,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                          <strong style={{ color: '#0f172a' }}>
+                            Ref: <span style={{ fontFamily: 'monospace' }}>{entry.renewalRef}</span>{' '}
+                            <span style={{ fontWeight: 600, color: '#6d28d9' }}>
+                              ({entry.renewalMode === 'before_expiry' ? 'Sebelum Kedaluwarsa (+365d dari Waktu Server)' : 'Setelah Kedaluwarsa (+365d dari Waktu Server)'})
+                            </span>
+                          </strong>
+                          <span style={{ fontSize: 11, color: '#64748b' }}>
+                            {formatDate(entry.renewedAt)}
+                          </span>
+                        </div>
+                        <div style={{ color: '#334155', fontSize: 11.5 }}>
+                          <strong>Masa Aktif:</strong>{' '}
+                          {entry.previousExpiresAt ? formatDate(entry.previousExpiresAt) : 'Belum aktif'}{' '}
+                          → <strong>{formatDate(entry.newExpiresAt)}</strong>
+                        </div>
+                        <div style={{ color: '#334155' }}>
+                          <strong>Alasan:</strong> {entry.reason}
+                        </div>
+                        <div style={{ fontSize: 11, color: '#64748b', display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                          <span>Customer Ref: {entry.customerRef}</span>
+                          <span>Reseller: {entry.resellerOwnerId}</span>
+                          <span>Aktor: {entry.actor}</span>
+                          <span>Biaya Platform: Rp{entry.perCustomerFee ?? 0}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 12, color: '#64748b', padding: '12px 0' }}>
+                    Belum ada riwayat perpanjangan tercatat pada lisensi pelanggan ini.
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <div
+                  style={{
+                    background: '#f8fafc',
+                    border: '1px solid #e2e8f0',
+                    borderRadius: 8,
+                    padding: '10px 12px',
+                    fontSize: 11.5,
+                    color: '#334155',
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                    gap: 6,
+                  }}
+                >
+                  <div>
+                    <strong>Payment Ref:</strong>{' '}
+                    <span style={{ fontFamily: 'monospace' }}>{auditModalLicense.paymentRef || '-'}</span>
+                  </div>
+                  <div>
+                    <strong>Pelanggan Terbit:</strong>{' '}
+                    <strong>{auditModalLicense.provisionedCustomerCount ?? 0}</strong>{' '}
+                    <span style={{ color: '#64748b' }}>(Jumlah informasional — tanpa batas kuota & Rp0 biaya per pelanggan)</span>
+                  </div>
+                  {auditModalLicense.suspensionReason && (
+                    <div style={{ gridColumn: '1 / -1', color: '#92400e' }}>
+                      <strong>Alasan Penangguhan:</strong> {auditModalLicense.suspensionReason}
+                    </div>
+                  )}
+                  {auditModalLicense.paymentVerifiedAt && (
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <strong>Terverifikasi Pada:</strong> {formatDate(auditModalLicense.paymentVerifiedAt)}
+                    </div>
+                  )}
+                </div>
+
+                {auditModalLicense.statusAuditLog && auditModalLicense.statusAuditLog.length > 0 ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {[...auditModalLicense.statusAuditLog].reverse().map((entry, idx) => (
+                      <div
+                        key={`${entry.at}-${idx}`}
+                        style={{
+                          border: '1px solid #e2e8f0',
+                          borderRadius: 8,
+                          padding: '10px 12px',
+                          background: '#ffffff',
+                          fontSize: 12,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                          <strong style={{ color: '#0f172a' }}>
+                            {entry.action}{' '}
+                            <span style={{ fontWeight: 600, color: '#475569' }}>
+                              ({entry.previousStatus || '-'} → {entry.nextStatus})
+                            </span>
+                          </strong>
+                          <span style={{ fontSize: 11, color: '#64748b' }}>{formatDate(entry.at)}</span>
+                        </div>
+                        <div style={{ color: '#334155' }}>
+                          <strong>Alasan:</strong> {entry.reason}
+                        </div>
+                        <div style={{ fontSize: 11, color: '#64748b', display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                          <span>Aktor: {entry.actor}</span>
+                          {entry.paymentRef && <span>Payment Ref: {entry.paymentRef}</span>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 12, color: '#64748b', padding: '12px 0' }}>
+                    Belum ada riwayat perubahan status tercatat pada akun reseller ini.
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Modal Perpanjangan Pelanggan Reseller (Admin-Assisted • Server Clock • Rp0 Biaya) */}
+      {renewCustomerModalLicense && (() => {
+        const renewalPreview = computeRenewalPreview(renewCustomerModalLicense.expiresAt);
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="modal-overlay"
+            onClick={() => {
+              if (!isActionLoading) {
+                setRenewCustomerModalError(null);
+                setRenewCustomerModalLicense(null);
+              }
+            }}
+          >
+            <form
+              className="modal-content"
+              onSubmit={handleExecuteRenewCustomer}
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                maxWidth: 'min(520px, calc(100vw - 24px))',
+                width: '100%',
+                maxHeight: '90vh',
+                overflowY: 'auto',
+                padding: '22px',
+                borderRadius: 'var(--radius-lg)',
+                background: '#ffffff',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 14,
+                boxShadow: 'var(--shadow-lg)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 }}>
+                <div>
+                  <h3 style={{ fontSize: 15.5, fontWeight: 800, color: '#4c1d95', margin: 0 }}>
+                    Perpanjang Akses Pelanggan Reseller (+365 Hari)
+                  </h3>
+                  <p style={{ fontSize: 11.5, color: 'var(--text-muted)', margin: '4px 0 0 0' }}>
+                    <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>
+                      {renewCustomerModalLicense.code}
+                    </span>{' '}
+                    • Reseller Terdaftar:{' '}
+                    <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>
+                      {renewCustomerModalLicense.resellerOwnerId || '-'}
+                    </span>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isActionLoading}
+                  onClick={() => {
+                    setRenewCustomerModalError(null);
+                    setRenewCustomerModalLicense(null);
+                  }}
+                  className="btn btn-outline btn-sm"
+                  style={{ fontSize: 11.5, padding: '4px 10px', flexShrink: 0 }}
+                >
+                  Tutup
+                </button>
+              </div>
+
+              {renewCustomerModalError && (
+                <div
+                  role="alert"
+                  data-testid="renew-customer-modal-error"
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    background: '#fef2f2',
+                    border: '1.5px solid #ef4444',
+                    color: '#991b1b',
+                    fontSize: 12,
+                    fontWeight: 700,
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    lineHeight: 1.45,
+                  }}
+                >
+                  <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{renewCustomerModalError}</span>
+                </div>
+              )}
+
+              <div
+                style={{
+                  background: '#f5f3ff',
+                  border: '1px solid #ddd6fe',
+                  borderRadius: 8,
+                  padding: '10px 12px',
+                  fontSize: 11.5,
+                  color: '#4c1d95',
+                  lineHeight: 1.55,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 3,
+                }}
+              >
+                <div>
+                  <strong>Waktu Aktivasi Pertama:</strong>{' '}
+                  {renewCustomerModalLicense.activatedAt
+                    ? formatDate(renewCustomerModalLicense.activatedAt)
+                    : 'Belum diaktivasi (365 hari dimulai saat aktivasi pertama)'}
+                </div>
+                <div>
+                  <strong>Kedaluwarsa Lama (Saat Ini):</strong>{' '}
+                  {renewCustomerModalLicense.expiresAt
+                    ? formatDate(renewCustomerModalLicense.expiresAt)
+                    : 'Belum diaktivasi'}
+                </div>
+                <div>
+                  <strong>Estimasi Kedaluwarsa Baru (+365 Hari):</strong>{' '}
+                  <strong style={{ color: '#047857' }}>
+                    {formatDate(renewalPreview.estimatedNewIso)}
+                  </strong>
+                  <span style={{ display: 'block', fontSize: 11, color: '#5b21b6' }}>
+                    • {renewalPreview.modeLabel}
+                  </span>
+                </div>
+                <div>
+                  <strong>Biaya ke Reseller / AsesMerdeka:</strong> Rp0 (hasil perpanjangan 100%
+                  milik reseller).
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>
+                  ID Reseller Pemohon / Verifikasi Kepemilikan (Wajib)
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={customerRenewalResellerIdInput}
+                  onChange={(e) => {
+                    setRenewCustomerModalError(null);
+                    setCustomerRenewalResellerIdInput(e.target.value);
+                  }}
+                  placeholder="Contoh: RSL-34348819"
+                  className="form-input"
+                  style={{ fontSize: 12.5, fontFamily: 'monospace' }}
+                />
+                <span style={{ fontSize: 11, color: '#64748b' }}>
+                  Harus cocok dengan pemilik resmi di server ({renewCustomerModalLicense.resellerOwnerId || '-'}); ID reseller lain ditolak (403).
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>
+                  Referensi Perpanjangan Unik (Wajib / Idempotent)
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={customerRenewalRefInput}
+                  onChange={(e) => {
+                    setRenewCustomerModalError(null);
+                    setCustomerRenewalRefInput(e.target.value);
+                  }}
+                  placeholder="Contoh: RNW-RSL01-2027-001"
+                  className="form-input"
+                  style={{ fontSize: 12.5, fontFamily: 'monospace' }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>
+                  Referensi Pelanggan (Opsional)
+                </label>
+                <input
+                  type="text"
+                  value={customerRenewalCustomerRefInput}
+                  onChange={(e) => {
+                    setRenewCustomerModalError(null);
+                    setCustomerRenewalCustomerRefInput(e.target.value);
+                  }}
+                  placeholder="Nama / ID referensi pelanggan dari reseller"
+                  className="form-input"
+                  style={{ fontSize: 12.5 }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>
+                  Catatan / Alasan Audit (Min. 3 karakter)
+                </label>
+                <textarea
+                  rows={2}
+                  required
+                  minLength={3}
+                  value={customerRenewalReasonInput}
+                  onChange={(e) => {
+                    setRenewCustomerModalError(null);
+                    setCustomerRenewalReasonInput(e.target.value);
+                  }}
+                  placeholder="Contoh: Konfirmasi perpanjangan tahunan dari reseller mitra"
+                  className="form-input"
+                  style={{ fontSize: 12.5, width: '100%', resize: 'vertical' }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+                <button
+                  type="button"
+                  disabled={isActionLoading}
+                  onClick={() => {
+                    setRenewCustomerModalError(null);
+                    setRenewCustomerModalLicense(null);
+                  }}
+                  className="btn btn-outline"
+                  style={{ fontSize: 12.5 }}
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={isActionLoading}
+                  className="btn btn-primary"
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: 800,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                  }}
+                >
+                  {isActionLoading ? (
+                    <>
+                      <Loader2 size={14} className="animate-spin" />
+                      <span>Memperpanjang...</span>
+                    </>
+                  ) : (
+                    <span>Perpanjang +365 Hari</span>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
     </div>
   );
 };

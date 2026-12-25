@@ -262,24 +262,31 @@ function installPersistentUpstashAndApiBridge(
           } as Response;
         }
 
+        if (script.includes('ASESMERDEKA_REGISTER_PENDING_CHUNKS_V1')) {
+          return { ok: true, status: 200, json: async () => ({ result: ['OK'] }) } as Response;
+        }
+
+        const numKeys = Number(cmd[2] || 1);
+        const arg0 = 3 + numKeys;
+
         if (script.includes('STALE')) {
           if (!currentRaw) {
             return { ok: true, status: 200, json: async () => ({ result: ['MISSING'] }) } as Response;
           }
           const current = JSON.parse(currentRaw) as { revision?: number };
-          const expectedRev = Number(cmd[4]);
+          const expectedRev = Number(cmd[arg0]);
           if ((Number(current.revision) || 1) !== expectedRev) {
             return { ok: true, status: 200, json: async () => ({ result: ['STALE'] }) } as Response;
           }
-          backingRedisKv.set(key, cmd[5]);
+          backingRedisKv.set(key, cmd[arg0 + 1]);
           return { ok: true, status: 200, json: async () => ({ result: ['OK'] }) } as Response;
         }
 
-        const expectedRev = Number(cmd[4]);
-        const nextRecordJson = cmd[5] || '{}';
-        const reqId = cmd[6] || '';
-        const reqHash = cmd[7] || '';
-        const reqDevice = cmd[8] || '';
+        const expectedRev = Number(cmd[arg0]);
+        const nextRecordJson = cmd[arg0 + 1] || '{}';
+        const reqId = cmd[arg0 + 2] || '';
+        const reqHash = cmd[arg0 + 3] || '';
+        const reqDevice = cmd[arg0 + 4] || '';
 
         if (!currentRaw) {
           if (!Number.isNaN(expectedRev) && expectedRev > 0) {

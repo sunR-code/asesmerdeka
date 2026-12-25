@@ -8,6 +8,7 @@
 import type {
   AdminLicenseItem,
   CreateLicensePayload,
+  CustomerRenewalAuditEntry,
 } from '../types/admin';
 import {
   normalizeLicenseCodeInput,
@@ -369,6 +370,7 @@ export async function createAdminLicense(
 ): Promise<{
   ok: boolean;
   created: AdminLicenseItem[];
+  idempotentReplay?: boolean;
   errorKind?: AdminApiErrorKind;
   message?: string;
 }> {
@@ -377,7 +379,7 @@ export async function createAdminLicense(
     return { ok: false, created: [], errorKind: 'unauthorized', message: 'PIN Admin wajib diisi.' };
   }
 
-  const planType = payload.planType || 'individu';
+  const planType = payload.planType || 'regular_annual';
   const label = (payload.label || '').trim() || 'Umum';
   const count = Math.max(1, Math.min(100, Number(payload.count) || 1));
   const customMaxSeats =
@@ -385,7 +387,12 @@ export async function createAdminLicense(
       ? Math.round(payload.customMaxSeats)
       : undefined;
 
-  const res = await postAdminPortal<{ ok: boolean; created?: AdminLicenseItem[]; message?: string }>(
+  const res = await postAdminPortal<{
+    ok: boolean;
+    created?: AdminLicenseItem[];
+    idempotentReplay?: boolean;
+    message?: string;
+  }>(
     cleanPin,
     {
       action: 'create_license',
@@ -393,6 +400,11 @@ export async function createAdminLicense(
       label,
       count,
       customMaxSeats,
+      ...(payload.expiresAt ? { expiresAt: payload.expiresAt } : {}),
+      ...(payload.paymentRef ? { paymentRef: payload.paymentRef } : {}),
+      ...(payload.verificationNote ? { verificationNote: payload.verificationNote } : {}),
+      ...(payload.resellerId ? { resellerId: payload.resellerId } : {}),
+      ...(payload.resellerCode ? { resellerCode: payload.resellerCode } : {}),
     },
     options
   );
@@ -407,7 +419,8 @@ export async function createAdminLicense(
     return {
       ok: true,
       created: res.data.created,
-      message: 'Lisensi berhasil dibuat.',
+      ...(res.data.idempotentReplay ? { idempotentReplay: true } : {}),
+      message: res.data.message || 'Lisensi berhasil dibuat.',
     };
   }
 
@@ -667,31 +680,29 @@ export async function renewAdminLicense(
     return { ok: false, errorKind: 'request_failed', message: 'Kode lisensi wajib diisi.' };
   }
 
-  const targetExpiry =
-    expiresAt || new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
-
   const res = await postAdminPortal<{ ok: boolean; expiresAt?: string; message?: string }>(
     cleanPin,
     {
       action: 'renew_license',
       licenseCode: cleanCode,
-      expiresAt: targetExpiry,
+      ...(expiresAt ? { expiresAt } : {}),
     },
     options
   );
 
   if (res.ok) {
+    const resolvedExpiresAt = res.data.expiresAt || expiresAt;
     const list = getStoredAdminLicenses();
     const item = list.find((l) => l.code === cleanCode);
-    if (item) {
-      item.expiresAt = res.data.expiresAt || targetExpiry;
+    if (item && resolvedExpiresAt) {
+      item.expiresAt = resolvedExpiresAt;
       item.renewedAt = new Date().toISOString();
       item.lifecycleState = item.usedSeats > 0 ? 'active' : 'paid';
       saveStoredAdminLicenses(list);
     }
     return {
       ok: true,
-      expiresAt: res.data.expiresAt || targetExpiry,
+      expiresAt: resolvedExpiresAt,
       message: res.data.message || 'Masa berlaku lisensi berhasil diperpanjang.',
     };
   }
@@ -700,5 +711,338 @@ export async function renewAdminLicense(
     ok: false,
     errorKind: res.errorKind,
     message: res.message,
+  };
+}
+
+/**
+ * Mengaktifkan hak reseller (Rp999.000 satu kali) secara idempoten berdasarkan referensi pembayaran terverifikasi.
+ */
+export async function activateResellerAdmin(
+  pin: string,
+  payload: {
+    label: string;
+    paymentRef: string;
+    verificationNote?: string;
+    verifiedAmount?: number;
+    customMaxSeats?: number;
+  },
+  options?: AdminRequestOptions
+): Promise<{
+  ok: boolean;
+  idempotentReplay?: boolean;
+  reseller?: AdminLicenseItem;
+  created: AdminLicenseItem[];
+  errorKind?: AdminApiErrorKind;
+  message: string;
+}> {
+  const cleanPin = (pin || '').trim();
+  if (!cleanPin) {
+    return { ok: false, created: [], errorKind: 'unauthorized', message: 'PIN Admin wajib diisi.' };
+  }
+  const res = await postAdminPortal<{
+    ok: boolean;
+    idempotentReplay?: boolean;
+    reseller?: AdminLicenseItem;
+    created?: AdminLicenseItem[];
+    message?: string;
+  }>(
+    cleanPin,
+    {
+      action: 'activate_reseller',
+      label: (payload.label || '').trim() || 'Mitra Reseller',
+      paymentRef: (payload.paymentRef || '').trim(),
+      ...(payload.verificationNote ? { verificationNote: payload.verificationNote } : {}),
+      ...(payload.verifiedAmount !== undefined ? { verifiedAmount: payload.verifiedAmount } : {}),
+      ...(payload.customMaxSeats ? { customMaxSeats: payload.customMaxSeats } : {}),
+    },
+    options
+  );
+
+  if (res.ok && Array.isArray(res.data.created)) {
+    return {
+      ok: true,
+      idempotentReplay: Boolean(res.data.idempotentReplay),
+      reseller: res.data.reseller || res.data.created[0],
+      created: res.data.created,
+      message: res.data.message || 'Hak Reseller berhasil diaktifkan.',
+    };
+  }
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      created: [],
+      errorKind: res.errorKind,
+      message: res.message,
+    };
+  }
+
+  return {
+    ok: false,
+    created: [],
+    errorKind: 'request_failed',
+    message: res.data.message || 'Gagal mengaktifkan hak reseller.',
+  };
+}
+export async function provisionResellerCustomerAdmin(
+  pin: string,
+  payload: {
+    resellerCode?: string;
+    resellerId?: string;
+    label: string;
+    count?: number;
+    expiresAt?: string;
+  },
+  options?: AdminRequestOptions
+): Promise<{
+  ok: boolean;
+  created: AdminLicenseItem[];
+  errorKind?: AdminApiErrorKind;
+  message: string;
+}> {
+  const cleanPin = (pin || '').trim();
+  if (!cleanPin) {
+    return { ok: false, created: [], errorKind: 'unauthorized', message: 'PIN Admin wajib diisi.' };
+  }
+
+  const res = await postAdminPortal<{
+    ok: boolean;
+    created?: AdminLicenseItem[];
+    message?: string;
+  }>(
+    cleanPin,
+    {
+      action: 'provision_reseller_customer',
+      resellerCode: payload.resellerCode,
+      resellerId: payload.resellerId,
+      label: (payload.label || '').trim() || 'Pelanggan Reseller',
+      count: Math.max(1, Math.min(100, Number(payload.count) || 1)),
+      ...(payload.expiresAt ? { expiresAt: payload.expiresAt } : {}),
+    },
+    options
+  );
+
+  if (res.ok && Array.isArray(res.data.created)) {
+    return {
+      ok: true,
+      created: res.data.created,
+      message: res.data.message || 'Lisensi pelanggan reseller berhasil diterbitkan.',
+    };
+  }
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      created: [],
+      errorKind: res.errorKind,
+      message: res.message,
+    };
+  }
+
+  return {
+    ok: false,
+    created: [],
+    errorKind: 'request_failed',
+    message: res.data.message || 'Gagal menerbitkan lisensi pelanggan reseller.',
+  };
+}
+
+/**
+ * Menangguhkan akun reseller berdasarkan kebijakan resmi dengan alasan & jejak audit wajib.
+ * Tidak menonaktifkan atau menghapus lisensi pelanggan reseller yang sudah terbit.
+ */
+export async function suspendResellerAdmin(
+  pin: string,
+  licenseCode: string,
+  reason: string,
+  options?: AdminRequestOptions
+): Promise<{ ok: boolean; errorKind?: AdminApiErrorKind; message: string }> {
+  const cleanPin = (pin || '').trim();
+  const cleanCode = normalizeLicenseCodeInput(licenseCode);
+  const cleanReason = (reason || '').trim();
+  if (!cleanPin) {
+    return { ok: false, errorKind: 'unauthorized', message: 'PIN Admin wajib diisi.' };
+  }
+  if (!cleanCode) {
+    return { ok: false, errorKind: 'request_failed', message: 'Kode lisensi wajib diisi.' };
+  }
+  if (cleanReason.length < 5) {
+    return {
+      ok: false,
+      errorKind: 'request_failed',
+      message: 'Alasan penangguhan reseller wajib diisi (minimal 5 karakter).',
+    };
+  }
+
+  const res = await postAdminPortal<{ ok: boolean; message?: string }>(
+    cleanPin,
+    {
+      action: 'suspend_reseller',
+      licenseCode: cleanCode,
+      reason: cleanReason,
+    },
+    options
+  );
+
+  return {
+    ok: res.ok,
+    ...(res.ok ? {} : { errorKind: res.errorKind }),
+    message: res.ok ? res.data.message || 'Akun reseller ditangguhkan.' : res.message,
+  };
+}
+
+/**
+ * Mengaktifkan kembali akun reseller yang ditangguhkan dengan catatan alasan audit.
+ */
+export async function reactivateResellerAdmin(
+  pin: string,
+  licenseCode: string,
+  reason: string,
+  options?: AdminRequestOptions
+): Promise<{ ok: boolean; errorKind?: AdminApiErrorKind; message: string }> {
+  const cleanPin = (pin || '').trim();
+  const cleanCode = normalizeLicenseCodeInput(licenseCode);
+  const cleanReason = (reason || '').trim();
+  if (!cleanPin) {
+    return { ok: false, errorKind: 'unauthorized', message: 'PIN Admin wajib diisi.' };
+  }
+  if (!cleanCode) {
+    return { ok: false, errorKind: 'request_failed', message: 'Kode lisensi wajib diisi.' };
+  }
+  if (cleanReason.length < 3) {
+    return {
+      ok: false,
+      errorKind: 'request_failed',
+      message: 'Alasan pengaktifan kembali wajib diisi (minimal 3 karakter).',
+    };
+  }
+
+  const res = await postAdminPortal<{ ok: boolean; message?: string }>(
+    cleanPin,
+    {
+      action: 'reactivate_reseller',
+      licenseCode: cleanCode,
+      reason: cleanReason,
+    },
+    options
+  );
+
+  return {
+    ok: res.ok,
+    ...(res.ok ? {} : { errorKind: res.errorKind }),
+    message: res.ok ? res.data.message || 'Akun reseller diaktifkan kembali.' : res.message,
+  };
+}
+
+/**
+ * Memperpanjang akses pelanggan reseller (365 hari, Rp0 biaya ke reseller/platform) melalui otoritas Admin & waktu server.
+ * newExpiresAt selalu dihitung = serverRenewalTimestamp + 365 hari (baik sebelum, tepat pada, maupun setelah kedaluwarsa).
+ */
+export async function renewResellerCustomerAdmin(
+  pin: string,
+  payload: {
+    licenseCode: string;
+    renewalRef: string;
+    reason: string;
+    resellerId?: string;
+    resellerCode?: string;
+    customerRef?: string;
+    adminActor?: string;
+  },
+  options?: AdminRequestOptions
+): Promise<{
+  ok: boolean;
+  idempotentReplay?: boolean;
+  conflict?: boolean;
+  expiresAt?: string;
+  previousExpiresAt?: string | null;
+  renewalMode?: 'before_expiry' | 'after_expiry';
+  renewal?: CustomerRenewalAuditEntry;
+  errorKind?: AdminApiErrorKind;
+  message: string;
+}> {
+  const cleanPin = (pin || '').trim();
+  const cleanCode = normalizeLicenseCodeInput(payload.licenseCode);
+  const cleanRenewalRef = (payload.renewalRef || '').trim().toUpperCase();
+  const cleanReason = (payload.reason || '').trim();
+
+  if (!cleanPin) {
+    return { ok: false, errorKind: 'unauthorized', message: 'PIN Admin wajib diisi.' };
+  }
+  if (!cleanCode) {
+    return { ok: false, errorKind: 'request_failed', message: 'Kode lisensi pelanggan wajib diisi.' };
+  }
+  if (!cleanRenewalRef) {
+    return {
+      ok: false,
+      errorKind: 'request_failed',
+      message: 'Referensi perpanjangan (renewalRef) wajib diisi.',
+    };
+  }
+  if (cleanReason.length < 3) {
+    return {
+      ok: false,
+      errorKind: 'request_failed',
+      message: 'Alasan audit perpanjangan wajib diisi (minimal 3 karakter).',
+    };
+  }
+
+  const res = await postAdminPortal<{
+    ok: boolean;
+    idempotentReplay?: boolean;
+    conflict?: boolean;
+    expiresAt?: string;
+    previousExpiresAt?: string | null;
+    renewalMode?: 'before_expiry' | 'after_expiry';
+    renewal?: CustomerRenewalAuditEntry;
+    renewalHistory?: CustomerRenewalAuditEntry[];
+    message?: string;
+  }>(
+    cleanPin,
+    {
+      action: 'renew_reseller_customer',
+      licenseCode: cleanCode,
+      renewalRef: cleanRenewalRef,
+      reason: cleanReason,
+      ...(payload.resellerId ? { resellerId: payload.resellerId.trim().toUpperCase() } : {}),
+      ...(payload.resellerCode
+        ? { resellerCode: normalizeLicenseCodeInput(payload.resellerCode) }
+        : {}),
+      ...(payload.customerRef ? { customerRef: payload.customerRef.trim() } : {}),
+      ...(payload.adminActor ? { adminActor: payload.adminActor.trim() } : {}),
+    },
+    options
+  );
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      errorKind: res.errorKind,
+      message: res.message,
+    };
+  }
+
+  if (res.data.expiresAt) {
+    const list = getStoredAdminLicenses();
+    const item = list.find((l) => l.code === cleanCode);
+    if (item) {
+      item.expiresAt = res.data.expiresAt;
+      item.renewedAt = res.data.renewal?.renewedAt || new Date().toISOString();
+      item.lifecycleState = item.usedSeats > 0 ? 'active' : 'paid';
+      if (Array.isArray(res.data.renewalHistory)) {
+        item.renewalHistory = res.data.renewalHistory;
+      }
+      saveStoredAdminLicenses(list);
+    }
+  }
+
+  return {
+    ok: true,
+    idempotentReplay: Boolean(res.data.idempotentReplay),
+    expiresAt: res.data.expiresAt,
+    previousExpiresAt: res.data.previousExpiresAt,
+    renewalMode: res.data.renewalMode,
+    renewal: res.data.renewal,
+    message: res.data.message || 'Masa aktif pelanggan reseller berhasil diperpanjang 365 hari.',
   };
 }

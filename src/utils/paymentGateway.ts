@@ -8,7 +8,12 @@ import {
   isLegacyRevokedCode,
   normalizeLicenseCodeInput,
 } from './licenseManager';
-import type { UserQuota } from '../types/assessment';
+import type {
+  LicenseEntitlementType,
+  LicenseTier,
+  ResellerStatus,
+  UserQuota,
+} from '../types/assessment';
 
 export { deductQuota, refundQuota };
 
@@ -18,7 +23,9 @@ export function getQuotaRemaining(): number {
   return quota.remainingCredits;
 }
 
-export type OneTimePlanId = 'pro_individu' | 'pro_sekolah' | 'pro_ai' | 'sekolah_pro';
+export type ActivePlanId = 'regular_annual' | 'reseller_one_time';
+export type LegacyPlanId = 'pro_individu' | 'pro_sekolah' | 'pro_ai' | 'sekolah_pro';
+export type OneTimePlanId = ActivePlanId;
 
 export type PaymentMethodId =
   | 'qris'
@@ -29,18 +36,40 @@ export type PaymentMethodId =
   | 'ewallet_dana_gopay';
 
 export interface OneTimePlan {
-  id: OneTimePlanId;
+  id: ActivePlanId;
+  sku: ActivePlanId;
   name: string;
+  label: string;
   badge: string;
-  originalPrice: number;
   price: number;
   priceFormatted: string;
-  originalPriceFormatted: string;
+  originalPrice?: number;
+  originalPriceFormatted?: string;
+  billingSummary: string;
+  validityDays: number | null;
+  renewalRequired: boolean;
+  resellerRights: boolean;
+  monthlyFee: number;
+  perCustomerFee: number;
+  wholesalePrice: number;
+  platformCommissionRate: number;
+  revenueDeductionRate: number;
+  customerLimit: number | null;
+  pricingAuthority: 'PLATFORM' | 'RESELLER';
   subtitle: string;
   targetAudience: string;
   features: string[];
+  clarificationNote?: string;
   paymentLinkEnv?: string;
   isComingSoon?: boolean;
+}
+
+export interface ArchivedLegacyPlan {
+  id: LegacyPlanId;
+  name: string;
+  price: number;
+  priceFormatted: string;
+  retired: true;
 }
 
 export interface PaymentMethodOption {
@@ -54,7 +83,7 @@ export interface PaymentMethodOption {
 
 export interface PaymentInvoiceSession {
   invoiceId: string;
-  planId: OneTimePlanId;
+  planId: ActivePlanId | LegacyPlanId;
   planName: string;
   methodId: PaymentMethodId;
   methodName: string;
@@ -78,7 +107,15 @@ const STORAGE_KEY_PAYMENT_TX_BINDINGS = 'asesmerdeka_payment_tx_bindings_v1';
 interface ServerVerifiedTxRecord {
   transactionId?: string;
   licenseCode?: string;
+  planId?: string;
   planType?: string;
+  tier?: string;
+  entitlementType?: string;
+  resellerRights?: boolean;
+  resellerId?: string;
+  resellerStatus?: 'active' | 'suspended';
+  resellerOwnerId?: string;
+  expiresAt?: string | null;
   amount?: number;
   invoiceId?: string | null;
   orderId?: string | null;
@@ -148,7 +185,7 @@ function getServerVerifiedTransaction(txId: string): ServerVerifiedTxRecord | nu
 /**
  * @deprecated Integrasi payment link Mayar telah dipensiunkan permanen. Selalu mengembalikan string kosong.
  */
-export function getMayarPaymentLink(_planId: OneTimePlanId): string {
+export function getMayarPaymentLink(_planId: OneTimePlanId | LegacyPlanId | string): string {
   return '';
 }
 
@@ -159,83 +196,113 @@ export function saveMayarPaymentLinks(_individuUrl: string, _sekolahUrl: string)
   // Mayar decommissioned (no-op)
 }
 
-export const ONE_TIME_PLANS: Record<OneTimePlanId, OneTimePlan> = {
-  pro_individu: {
-    id: 'pro_individu',
-    name: 'Lisensi Guru Mandiri',
-    badge: 'Paling Populer • Sekali Beli',
-    originalPrice: 249000,
-    price: 99000,
-    priceFormatted: 'Rp 99.000',
-    originalPriceFormatted: 'Rp 249.000',
-    subtitle: 'Sekali bayar akses selamanya (Lifetime) — Didukung Gemini Flash AI Cepat',
-    targetAudience: '1 Guru Mandiri (Dukungan 2 Perangkat: Laptop + HP)',
+export const ONE_TIME_PLANS: Record<ActivePlanId, OneTimePlan> = {
+  regular_annual: {
+    id: 'regular_annual',
+    sku: 'regular_annual',
+    name: 'AsesMerdeka Biasa',
+    label: 'Untuk Guru',
+    badge: 'Untuk Guru',
+    price: 149000,
+    priceFormatted: 'Rp149.000',
+    billingSummary: '12 Bulan (365 Hari)',
+    validityDays: 365,
+    renewalRequired: true,
+    resellerRights: false,
+    monthlyFee: 0,
+    perCustomerFee: 0,
+    wholesalePrice: 0,
+    platformCommissionRate: 0,
+    revenueDeductionRate: 0,
+    customerLimit: null,
+    pricingAuthority: 'PLATFORM',
+    subtitle:
+      'Akses aplikasi untuk kebutuhan pribadi guru selama 12 bulan (365 hari). Perpanjangan dilakukan saat masa aktif berakhir.',
+    targetAudience: 'Guru individu (maksimal 2 perangkat pribadi: Laptop + HP)',
     features: [
-      'Akses Selamanya (Sekali Beli, Tanpa Tagihan Bulanan)',
-      'Generator Soal Evaluasi, Rangkuman, & LKPD Tanpa Batas Kuota',
-      'Ekspor Word (.docx) Resmi & Paket Supervisi (.zip) Bebas Watermark',
-      'Modul Ajar, ATP, Prota, Promes, Presensi, & Jurnal Lengkap',
+      'Masa aktif 12 bulan (365 hari)',
+      'Akses aplikasi untuk kebutuhan pribadi sesuai fitur reguler yang tersedia',
+      'Dukungan perbaikan bug, error, dan bantuan Admin untuk gangguan aplikasi',
+      'Tidak memiliki hak reseller',
     ],
     paymentLinkEnv: '',
   },
-  pro_sekolah: {
-    id: 'pro_sekolah',
-    name: 'Lisensi Kolektif Sekolah',
-    badge: 'Hemat 70% • Dana BOS / SPJ',
-    originalPrice: 1499000,
-    price: 749000,
-    priceFormatted: 'Rp 749.000',
-    originalPriceFormatted: 'Rp 1.499.000',
-    subtitle: 'Sekali bayar untuk 25 Guru — Dilengkapi Kwitansi Resmi SPJ Sekolah',
-    targetAudience: 'Hingga 25 Guru / Perangkat dalam 1 Sekolah atau Komunitas MGMP',
+  reseller_one_time: {
+    id: 'reseller_one_time',
+    sku: 'reseller_one_time',
+    name: 'AsesMerdeka Reseller',
+    label: 'Untuk Guru yang Ingin Menjual AsesMerdeka',
+    badge: 'Untuk Guru yang Ingin Menjual AsesMerdeka',
+    price: 999000,
+    priceFormatted: 'Rp999.000',
+    billingSummary: 'Bayar Sekali • Tanpa Renewal • Tanpa Biaya Bulanan',
+    validityDays: null,
+    renewalRequired: false,
+    resellerRights: true,
+    monthlyFee: 0,
+    perCustomerFee: 0,
+    wholesalePrice: 0,
+    platformCommissionRate: 0,
+    revenueDeductionRate: 0,
+    customerLimit: null,
+    pricingAuthority: 'RESELLER',
+    subtitle:
+      'Bayar sekali untuk memperoleh hak reseller penuh beserta akses aplikasi pribadi. Seluruh hasil penjualan menjadi milik reseller.',
+    targetAudience: 'Untuk Guru yang Ingin Menjual AsesMerdeka — Pelanggan Tanpa Batas',
     features: [
-      'Lisensi Guru Mandiri Permanen untuk 25 Guru (Hanya ~Rp 29.900 / guru)',
-      'Bebas Kuota Dokumen untuk Seluruh Mata Pelajaran & Jenjang',
-      'Kwitansi & Faktur Pembelian Digital Resmi untuk SPJ Dana BOS',
-      'Kustomisasi Penuh Kop Surat & Identitas Instansi Sekolah',
+      'Bayar sekali (Rp999.000) — tidak ada renewal reseller dan tidak ada biaya bulanan',
+      'Termasuk akses aplikasi pribadi tanpa biaya lisensi terpisah',
+      'Bebas menentukan harga jual sendiri kepada pelanggan',
+      'Tidak ada potongan penjualan, tidak ada komisi, dan tidak ada biaya per pelanggan',
+      'Tidak dibatasi jumlah pelanggan dan tanpa sistem deposit/kredit pelanggan',
+      'Seluruh hasil penjualan menjadi milik reseller',
+      'Dukungan Admin untuk bug, error, dan gangguan aplikasi',
     ],
+    clarificationNote:
+      'Pembayaran Rp999.000 adalah pembelian hak reseller (bayar sekali), bukan deposit atau saldo untuk membeli lisensi pelanggan.',
     paymentLinkEnv: '',
-  },
-  pro_ai: {
-    id: 'pro_ai',
-    name: 'Lisensi Guru Mandiri PRO',
-    badge: 'Segera Hadir • Model AI Cerdas',
-    originalPrice: 399000,
-    price: 199000,
-    priceFormatted: 'Rp 199.000',
-    originalPriceFormatted: 'Rp 399.000',
-    subtitle: 'Didukung Gemini Pro AI dengan penalaran mendalam & analisis soal HOTS kompleks',
-    targetAudience: 'Guru Profesional & Penulis Soal Standar AKM / Olimpiade',
-    features: [
-      'Model AI Gemini Pro untuk Penalaran Logika & HOTS Tingkat Tinggi',
-      'Kualitas Narasi Stimulus & Pembahasan Soal Jauh Lebih Mendalam',
-      'Seluruh Fitur Lisensi Guru Mandiri Tanpa Batas Kuota & Bebas Watermark',
-      'Prioritas Pemrosesan AI dengan Respon Optimal',
-    ],
-    isComingSoon: true,
-  },
-  sekolah_pro: {
-    id: 'sekolah_pro',
-    name: 'Lisensi Kolektif Sekolah PRO',
-    badge: 'Segera Hadir • AI Enterprise',
-    originalPrice: 2999000,
-    price: 1499000,
-    priceFormatted: 'Rp 1.499.000',
-    originalPriceFormatted: 'Rp 2.999.000',
-    subtitle: 'Kecerdasan Gemini Pro AI untuk 25 Guru dalam 1 Instansi Sekolah',
-    targetAudience: 'Sekolah Penggerak & Lembaga Pendidikan Unggulan',
-    features: [
-      'Model Gemini Pro AI untuk 25 Guru di Sekolah Anda',
-      'SPJ & Kwitansi Resmi Pembelian Berbadan Hukum Dana BOS',
-      'Dukungan Prioritas Dedicated dan Pelatihan Guru',
-      'Kustomisasi Kurikulum Berdiferensiasi & P5 Sekolah Penuh',
-    ],
-    isComingSoon: true,
   },
 };
 
-export const PUBLIC_VISIBLE_PLAN_IDS: OneTimePlanId[] = ['pro_individu', 'pro_sekolah'];
-export const HIDDEN_AI_PRO_PLAN_IDS: OneTimePlanId[] = ['pro_ai', 'sekolah_pro'];
+export const LEGACY_ARCHIVED_PLANS: Record<LegacyPlanId, ArchivedLegacyPlan> = {
+  pro_individu: {
+    id: 'pro_individu',
+    name: 'Lisensi Guru Mandiri (Arsip)',
+    price: 99000,
+    priceFormatted: 'Rp 99.000',
+    retired: true,
+  },
+  pro_sekolah: {
+    id: 'pro_sekolah',
+    name: 'Lisensi Kolektif Sekolah (Arsip)',
+    price: 749000,
+    priceFormatted: 'Rp 749.000',
+    retired: true,
+  },
+  pro_ai: {
+    id: 'pro_ai',
+    name: 'Lisensi Guru Mandiri PRO (Arsip)',
+    price: 199000,
+    priceFormatted: 'Rp 199.000',
+    retired: true,
+  },
+  sekolah_pro: {
+    id: 'sekolah_pro',
+    name: 'Lisensi Kolektif Sekolah PRO (Arsip)',
+    price: 1499000,
+    priceFormatted: 'Rp 1.499.000',
+    retired: true,
+  },
+};
+
+export const PUBLIC_VISIBLE_PLAN_IDS: ActivePlanId[] = ['regular_annual', 'reseller_one_time'];
+export const RETIRED_LEGACY_PLAN_IDS: LegacyPlanId[] = [
+  'pro_individu',
+  'pro_sekolah',
+  'pro_ai',
+  'sekolah_pro',
+];
+export const HIDDEN_AI_PRO_PLAN_IDS: LegacyPlanId[] = [];
 
 // Sumber tunggal konfigurasi WhatsApp Admin untuk pembelian pra-rilis
 const DEFAULT_ADMIN_WHATSAPP_NUMBER = '6282114625243';
@@ -268,42 +335,57 @@ export function getAdminWhatsAppNumber(overrideRaw?: string): string {
 
 /**
  * Menyusun pesan WhatsApp siap kirim (masih dapat diedit calon pembeli di WhatsApp) sesuai paket pilihan.
+ * Menolak SKU lama yang sudah dipensiunkan dari penawaran publik.
  */
 export function buildWhatsAppPurchaseMessage(planId: OneTimePlanId): string {
-  const plan = ONE_TIME_PLANS[planId] || ONE_TIME_PLANS.pro_individu;
-  if (plan.id === 'pro_sekolah' || plan.id === 'sekolah_pro') {
+  const plan = ONE_TIME_PLANS[planId];
+  if (!plan) {
+    throw new Error(`LEGACY_PLAN_RETIRED: Paket '${String(planId)}' sudah tidak tersedia.`);
+  }
+
+  if (plan.id === 'reseller_one_time') {
     return [
       "Assalamu'alaikum Admin AsesMerdeka.",
       '',
-      `Saya tertarik membeli ${plan.name} (${plan.priceFormatted} — Hingga 25 Guru / SPJ Dana BOS).`,
+      'Saya ingin membeli paket berikut:',
+      `- Paket: ${plan.name}`,
+      `- SKU: ${plan.sku}`,
+      `- Harga: ${plan.priceFormatted}`,
+      '- Payment: One-time (Bayar sekali)',
+      '- Renewal: None (Tanpa perpanjangan berbayar)',
+      '- Per-customer fee: None (Tanpa biaya per pelanggan)',
+      '- Monthly fee: None (Tanpa biaya bulanan)',
       '',
-      'Mohon informasi mengenai harga, ketentuan jumlah guru, proses pembelian, dan cara aktivasi lisensi kolektif sekolah.',
+      'Catatan untuk Admin: Pembelian ini mengaktifkan Hak Reseller (Reseller Entitlement + akses aplikasi pribadi), bukan regular license saja. Pembayaran Rp999.000 adalah pembelian hak reseller, bukan deposit/saldo lisensi.',
       '',
-      'Terima kasih.',
+      'Mohon informasi proses pembayaran dan aktivasi Hak Reseller-nya. Terima kasih.',
     ].join('\n');
   }
 
   return [
     "Assalamu'alaikum Admin AsesMerdeka.",
     '',
-    `Saya tertarik membeli ${plan.name} (${plan.priceFormatted} — Sekali Bayar / 1 Guru, 2 Perangkat).`,
+    'Saya ingin membeli paket berikut:',
+    `- Paket: ${plan.name}`,
+    `- SKU: ${plan.sku}`,
+    `- Harga: ${plan.priceFormatted}`,
+    '- Validity: 12 bulan (365 hari)',
+    '- Hak Reseller: Tidak (akses pribadi)',
     '',
-    'Mohon informasi mengenai harga, proses pembelian, dan cara aktivasi lisensinya.',
-    '',
-    'Terima kasih.',
+    'Mohon informasi proses pembayaran dan aktivasi lisensinya. Terima kasih.',
   ].join('\n');
 }
 
 /**
  * Membangun URL WhatsApp wa.me resmi dengan query pesan terenkode.
- * Mengembalikan string kosong apabila nomor Admin belum tersedia/tidak valid.
+ * Mengembalikan string kosong apabila nomor Admin belum tersedia/tidak valid atau paket tidak aktif.
  */
 export function buildAdminWhatsAppPurchaseUrl(
   planId: OneTimePlanId,
   overrideNumber?: string
 ): string {
   const adminNumber = getAdminWhatsAppNumber(overrideNumber);
-  if (!adminNumber) return '';
+  if (!adminNumber || !ONE_TIME_PLANS[planId]) return '';
   const text = buildWhatsAppPurchaseMessage(planId);
   return `https://wa.me/${adminNumber}?text=${encodeURIComponent(text)}`;
 }
@@ -364,6 +446,23 @@ function deterministicDigitsFromDevice(deviceId: string, length: number): string
   return String(positive).padStart(length, '4').slice(0, length);
 }
 
+export function resolvePlanMetadata(planId: string): {
+  id: ActivePlanId | LegacyPlanId;
+  name: string;
+  price: number;
+  retired: boolean;
+} | null {
+  if (planId in ONE_TIME_PLANS) {
+    const active = ONE_TIME_PLANS[planId as ActivePlanId];
+    return { id: active.id, name: active.name, price: active.price, retired: false };
+  }
+  if (planId in LEGACY_ARCHIVED_PLANS) {
+    const legacy = LEGACY_ARCHIVED_PLANS[planId as LegacyPlanId];
+    return { id: legacy.id, name: legacy.name, price: legacy.price, retired: true };
+  }
+  return null;
+}
+
 export function createPaymentInvoiceSession(params: {
   planId: OneTimePlanId;
   methodId: PaymentMethodId;
@@ -372,6 +471,14 @@ export function createPaymentInvoiceSession(params: {
   deviceId: string;
 }): PaymentInvoiceSession {
   const plan = ONE_TIME_PLANS[params.planId];
+  if (!plan) {
+    const isLegacy = RETIRED_LEGACY_PLAN_IDS.includes(params.planId as LegacyPlanId);
+    throw new Error(
+      isLegacy
+        ? `LEGACY_PLAN_RETIRED: Paket '${String(params.planId)}' sudah dipensiunkan dari penawaran publik.`
+        : `INVALID_PLAN: Paket '${String(params.planId)}' tidak ditemukan.`
+    );
+  }
   const method = PAYMENT_METHODS.find((m) => m.id === params.methodId) || PAYMENT_METHODS[0];
 
   const devDigits = deterministicDigitsFromDevice(params.deviceId, 8);
@@ -482,7 +589,7 @@ export function applyPaymentGatewayCallback(
   }
 
   // Zero-Trust Browser Check: Validasi pesanan & catatan transaksi otoritatif dari server pembayaran AsesMerdeka
-  const canonicalPlan = ONE_TIME_PLANS[session.planId];
+  const canonicalPlan = resolvePlanMetadata(session.planId);
   const originalOrder =
     createdInvoiceRegistry.get(String(session.invoiceId || '').trim().toUpperCase()) ||
     getServerAuthorityOrder(session.invoiceId);
@@ -548,15 +655,32 @@ export function applyPaymentGatewayCallback(
     };
   }
 
+  const cleanCode = normalizeLicenseCodeInput(callback.licenseCode || serverTx.licenseCode || '');
+  const expectReseller = session.planId === 'reseller_one_time';
+  const txIsReseller =
+    serverTx.planType === 'reseller' ||
+    serverTx.planId === 'reseller_one_time' ||
+    serverTx.resellerRights === true;
+  const codeIsReseller =
+    cleanCode.startsWith('ASM-RS26-') || cleanCode.startsWith('ASM-STG2-RS26-');
+
+  const expectRegularAnnual = session.planId === 'regular_annual';
   const expectSchool = session.planId === 'pro_sekolah' || session.planId === 'sekolah_pro';
   const txIsSchool = serverTx.planType === 'sekolah' || serverTx.planType === 'sekolah_pro';
-  const cleanCode = normalizeLicenseCodeInput(callback.licenseCode || serverTx.licenseCode || '');
   const codeIsSchool =
     cleanCode.startsWith('ASM-SK26-') ||
     cleanCode.startsWith('ASM-SP26-') ||
     cleanCode.startsWith('ASM-STG2-SK26-') ||
     cleanCode.startsWith('ASM-STG2-SP26-');
-  if (expectSchool !== txIsSchool || (cleanCode && expectSchool !== codeIsSchool)) {
+
+  const planMismatch =
+    expectReseller !== txIsReseller ||
+    (cleanCode && expectReseller !== codeIsReseller) ||
+    expectSchool !== txIsSchool ||
+    (cleanCode && expectSchool !== codeIsSchool) ||
+    (expectRegularAnnual && (txIsReseller || txIsSchool || codeIsReseller || codeIsSchool));
+
+  if (planMismatch) {
     return {
       ok: false,
       activated: false,
@@ -614,11 +738,25 @@ export function applyPaymentGatewayCallback(
     };
   }
 
+  const resolvedExpiresAt =
+    serverTx.expiresAt !== undefined
+      ? serverTx.expiresAt
+      : expectRegularAnnual
+      ? new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString()
+      : null;
+
   const verify = verifyGatewayReceiptCode(cleanCode, {
     transactionId: txId,
     paidAmount: Number(serverTx.amount),
     expectedMinAmount: canonicalMinAmount,
     teacherPin: callback.teacherPin,
+    expiresAt: resolvedExpiresAt,
+    tier: serverTx.tier as LicenseTier | undefined,
+    entitlementType: serverTx.entitlementType as LicenseEntitlementType | undefined,
+    resellerRights: expectReseller ? Boolean(serverTx.resellerRights) : false,
+    resellerId: expectReseller ? serverTx.resellerId : undefined,
+    resellerStatus: expectReseller ? serverTx.resellerStatus : undefined,
+    resellerOwnerId: serverTx.resellerOwnerId,
   });
 
   if (!verify.success) {
@@ -701,15 +839,23 @@ export async function verifyPaymentOrderStatusOnline(
     }
 
     const txId = String(data.transactionId || options?.transactionId || '').trim().toUpperCase();
-    const resolvedPlanId = (data.planId as OneTimePlanId) || session.planId;
-    const canonicalPlan = ONE_TIME_PLANS[resolvedPlanId] || ONE_TIME_PLANS[session.planId];
+    const resolvedPlanId = String(data.planId || session.planId);
+    const canonicalPlan = resolvePlanMetadata(resolvedPlanId) || resolvePlanMetadata(session.planId);
     const resolvedOrderId = String(data.invoiceId || session.invoiceId || '').trim().toUpperCase();
 
     if (txId) {
       serverVerifiedTxCache.set(txId, {
         transactionId: txId,
         licenseCode: data.licenseCode || options?.licenseCode,
+        planId: data.planId || session.planId,
         planType: data.planType,
+        tier: data.tier,
+        entitlementType: data.entitlementType,
+        resellerRights: Boolean(data.resellerRights),
+        resellerId: data.resellerId,
+        resellerStatus: data.resellerStatus,
+        resellerOwnerId: data.resellerOwnerId,
+        expiresAt: data.expiresAt,
         amount: Number(data.amount),
         invoiceId: data.invoiceId || session.invoiceId,
         orderId: data.orderId || data.invoiceId || session.invoiceId,
@@ -760,6 +906,13 @@ export function verifyGatewayReceiptCode(
     paidAmount?: number;
     expectedMinAmount?: number;
     teacherPin?: string;
+    expiresAt?: string | null;
+    tier?: LicenseTier;
+    entitlementType?: LicenseEntitlementType;
+    resellerRights?: boolean;
+    resellerId?: string;
+    resellerStatus?: ResellerStatus;
+    resellerOwnerId?: string;
   }
 ): {
   success: boolean;
@@ -784,6 +937,17 @@ export function verifyGatewayReceiptCode(
     };
   }
 
+  const activateOpts = {
+    teacherPin: options?.teacherPin,
+    expiresAt: options?.expiresAt,
+    tier: options?.tier,
+    entitlementType: options?.entitlementType,
+    resellerRights: options?.resellerRights,
+    resellerId: options?.resellerId,
+    resellerStatus: options?.resellerStatus,
+    resellerOwnerId: options?.resellerOwnerId,
+  };
+
   const txId = String(options?.transactionId || '').trim().toUpperCase();
   if (txId) {
     const existingBindings = getTxBindings();
@@ -796,7 +960,7 @@ export function verifyGatewayReceiptCode(
           quota: getUserQuota(),
         };
       }
-      const replayRes = activateLicense(clean, { teacherPin: options?.teacherPin });
+      const replayRes = activateLicense(clean, activateOpts);
       return {
         ...replayRes,
         idempotentReplay: true,
@@ -804,7 +968,7 @@ export function verifyGatewayReceiptCode(
     }
   }
 
-  const act = activateLicense(clean, { teacherPin: options?.teacherPin });
+  const act = activateLicense(clean, activateOpts);
   if (act.success && txId) {
     saveTxBinding(txId, clean, options?.paidAmount ?? 0);
   }
