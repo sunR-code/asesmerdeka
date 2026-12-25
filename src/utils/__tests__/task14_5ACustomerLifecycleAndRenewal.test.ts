@@ -174,7 +174,7 @@ describe('Task 14.5A — Reseller Customer Lifecycle & Renewal Policy Finalizati
     delete process.env.KV_REST_API_URL;
     delete process.env.KV_REST_API_TOKEN;
     delete process.env.GEMINI_API_KEY;
-    process.env.VERCEL_ENV = 'production';
+    delete process.env.VERCEL_ENV;
     process.env.ADMIN_PIN = TEST_ADMIN_PIN;
     process.env.CLOUD_SYNC_PIN_PEPPER = 'Task145ACloudSyncPepper_UltraSecure_2026!';
 

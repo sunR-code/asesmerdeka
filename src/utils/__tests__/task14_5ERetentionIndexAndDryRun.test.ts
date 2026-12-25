@@ -317,16 +317,22 @@ class UpstashRetentionRedisSim {
           const list = curRaw ? (JSON.parse(curRaw) as Record<string, unknown>[]) : [];
           const idx = list.findIndex((item) => item && item.code === patch.code);
           if (idx >= 0) {
-            list[idx] = {
-              ...list[idx],
-              updatedAt: patch.updatedAt,
-              usedSeats: patch.usedSeats,
-              status: patch.status,
-              lifecycleState: patch.lifecycleState,
-              ...(patch.hasExpiresAt ? { expiresAt: patch.expiresAt } : {}),
-              ...(patch.activatedAt && !list[idx].activatedAt ? { activatedAt: patch.activatedAt } : {}),
-              ...(patch.teacherSeats ? { teacherSeats: patch.teacherSeats } : {}),
-            };
+            if (patch.replaceEntry && typeof patch.replaceEntry === 'object') {
+              list[idx] = patch.replaceEntry as Record<string, unknown>;
+            } else {
+              list[idx] = {
+                ...list[idx],
+                updatedAt: patch.updatedAt,
+                usedSeats: patch.usedSeats,
+                status: patch.status,
+                lifecycleState: patch.lifecycleState,
+                ...(patch.hasExpiresAt ? { expiresAt: patch.expiresAt } : {}),
+                ...(patch.activatedAt && !list[idx].activatedAt ? { activatedAt: patch.activatedAt } : {}),
+                ...(patch.teacherSeats ? { teacherSeats: patch.teacherSeats } : {}),
+              };
+            }
+          } else if (patch.replaceEntry && typeof patch.replaceEntry === 'object') {
+            list.unshift(patch.replaceEntry as Record<string, unknown>);
           } else if (patch.newEntry) {
             list.unshift(patch.newEntry as Record<string, unknown>);
           }

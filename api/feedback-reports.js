@@ -1,4 +1,9 @@
-import crypto from 'node:crypto';
+import {
+  assertRedisConfiguredForProduction,
+  evaluateAdminPinCheck,
+  RedisUnavailableError,
+} from './activate-license.js';
+import { fetchWithTimeout } from './_lib/workspaceRetention.js';
 
 /**
  * Vercel Serverless Function: /api/feedback-reports
@@ -10,49 +15,25 @@ import crypto from 'node:crypto';
  * - PATCH: Admin mengubah status penanganan laporan kendala (wajib PIN Admin)
  * - DELETE: Admin menghapus laporan kendala (wajib PIN Admin)
  *
- * Backend storage: Upstash Redis (key: asesmerdeka:feedback_reports:list) dengan in-memory fallback.
+ * Backend storage: Upstash Redis (key: asesmerdeka:feedback_reports:list) dengan in-memory fallback lokal non-produksi.
  */
 
 const REDIS_KEY = 'asesmerdeka:feedback_reports:list';
-const ADMIN_PIN_SHA256 = '1b088972675a71586edd3702980f4228826fbb266e8b0efd2e06ab57faf18a8c';
-const EXPECTED_ADMIN_PIN_HASH_36 = '2ID3PNQBIO';
 
 let localFeedbackMemoryStore = [];
 
-function computeHash36(input) {
-  let h1 = 0xdeadbeef ^ input.length;
-  let h2 = 0x41c6ce57 ^ input.length;
-  for (let i = 0; i < input.length; i++) {
-    const ch = input.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
+function hasAdminPinInQueryString(req) {
+  if (req?.query && Object.prototype.hasOwnProperty.call(req.query, 'adminPin')) {
+    return true;
   }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  const combined = 4294967296 * (2097151 & h2) + (h1 >>> 0);
-  return combined.toString(36).toUpperCase();
-}
-
-function verifyAdminPin(pin) {
-  if (!pin || typeof pin !== 'string') return false;
-  const cleanPin = pin.trim();
-  if (cleanPin.length < 4) return false;
-
-  const envPin = (process.env.ADMIN_PIN || process.env.VITE_ADMIN_PIN || '').trim();
-  if (envPin && cleanPin === envPin) return true;
-
-  const hash36 = computeHash36(`ADMIN_KEYGEN_V1:${cleanPin}:MERDEKA_SALT_2026`);
-  if (hash36 === EXPECTED_ADMIN_PIN_HASH_36) return true;
-
-  try {
-    const inputSha = crypto.createHash('sha256').update(cleanPin).digest('hex');
-    const a = Buffer.from(inputSha, 'hex');
-    const b = Buffer.from(ADMIN_PIN_SHA256, 'hex');
-    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-      return true;
+  if (typeof req?.url === 'string' && req.url.includes('?')) {
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      return url.searchParams.has('adminPin');
+    } catch {
+      return false;
     }
-  } catch {}
-
+  }
   return false;
 }
 
@@ -88,50 +69,63 @@ export function getRedisCredentials() {
 }
 
 async function getStoredReports() {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     return [...localFeedbackMemoryStore];
   }
+  const endpoint = `${url.replace(/\/$/, '')}/get/${encodeURIComponent(REDIS_KEY)}`;
+  let res;
   try {
-    const endpoint = `${url.replace(/\/$/, '')}/get/${encodeURIComponent(REDIS_KEY)}`;
-    const res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!res.ok) {
-      return [...localFeedbackMemoryStore];
-    }
-    const data = await res.json();
-    if (!data || data.result === null || data.result === undefined) {
+  } catch {
+    throw new RedisUnavailableError(
+      'Gagal membaca laporan kendala dari Redis.',
+      'REDIS_FEEDBACK_READ_FAILED'
+    );
+  }
+  if (!res || !res.ok) {
+    throw new RedisUnavailableError(
+      'Gagal membaca laporan kendala dari Redis.',
+      'REDIS_FEEDBACK_READ_FAILED'
+    );
+  }
+  const data = await res.json().catch(() => null);
+  if (!data || data.error) {
+    throw new RedisUnavailableError(
+      'Respons laporan kendala dari Redis tidak valid.',
+      'REDIS_FEEDBACK_READ_FAILED'
+    );
+  }
+  if (data.result === null || data.result === undefined) {
+    return [];
+  }
+  if (Array.isArray(data.result)) {
+    return data.result;
+  }
+  if (typeof data.result === 'string') {
+    try {
+      const parsed = JSON.parse(data.result);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
       return [];
     }
-    if (Array.isArray(data.result)) {
-      return data.result;
-    }
-    if (typeof data.result === 'string') {
-      try {
-        const parsed = JSON.parse(data.result);
-        if (Array.isArray(parsed)) return parsed;
-      } catch {
-        return [];
-      }
-    }
-    return [];
-  } catch (e) {
-    console.error('Failed to get feedback reports from Redis:', e);
-    return [...localFeedbackMemoryStore];
   }
+  return [];
 }
 
 async function saveStoredReports(reports) {
-  localFeedbackMemoryStore = [...reports];
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
+    localFeedbackMemoryStore = [...reports];
     return { configured: false, ok: true };
   }
+  const endpoint = `${url.replace(/\/$/, '')}/set/${encodeURIComponent(REDIS_KEY)}`;
+  let res;
   try {
-    const endpoint = `${url.replace(/\/$/, '')}/set/${encodeURIComponent(REDIS_KEY)}`;
-    const res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -139,14 +133,26 @@ async function saveStoredReports(reports) {
       },
       body: JSON.stringify(reports),
     });
-    if (!res.ok) {
-      throw new Error(`Upstash SET failed: ${res.status}`);
-    }
-    return { configured: true, ok: true };
-  } catch (e) {
-    console.error('Failed to save feedback reports to Redis:', e);
-    return { configured: false, ok: false, error: e.message };
+  } catch {
+    throw new RedisUnavailableError(
+      'Gagal menyimpan laporan kendala ke Redis.',
+      'REDIS_FEEDBACK_WRITE_FAILED'
+    );
   }
+  if (!res || !res.ok) {
+    throw new RedisUnavailableError(
+      'Gagal menyimpan laporan kendala ke Redis.',
+      'REDIS_FEEDBACK_WRITE_FAILED'
+    );
+  }
+  const data = await res.json().catch(() => null);
+  if (data && data.error) {
+    throw new RedisUnavailableError(
+      'Respons penyimpanan laporan kendala dari Redis tidak valid.',
+      'REDIS_FEEDBACK_WRITE_FAILED'
+    );
+  }
+  return { configured: true, ok: true };
 }
 
 function safeParseJson(data) {
@@ -165,15 +171,6 @@ function extractAdminPin(req) {
     if (body && typeof body.adminPin === 'string') {
       pin = body.adminPin;
     }
-  }
-  if (!pin && req.query && typeof req.query.adminPin === 'string') {
-    pin = req.query.adminPin;
-  }
-  if (!pin && req.url && req.url.includes('?')) {
-    try {
-      const url = new URL(req.url, 'http://localhost');
-      pin = url.searchParams.get('adminPin') || '';
-    } catch {}
   }
   if (!pin && req.headers) {
     if (typeof req.headers['x-admin-pin'] === 'string') {
@@ -231,9 +228,25 @@ export default async function handler(req, res) {
       });
     }
 
+    if (hasAdminPinInQueryString(req)) {
+      return res.status(400).json({
+        ok: false,
+        reason: 'QUERY_PIN_FORBIDDEN',
+        error: 'PIN Admin tidak diizinkan melalui parameter URL. Gunakan header X-Admin-Pin atau body.',
+      });
+    }
+
     if (req.method === 'GET') {
       const pin = extractAdminPin(req);
-      if (!verifyAdminPin(pin)) {
+      const pinCheck = evaluateAdminPinCheck(pin);
+      if (!pinCheck.configured) {
+        return res.status(503).json({
+          ok: false,
+          reason: 'ADMIN_PIN_NOT_CONFIGURED',
+          error: 'Konfigurasi PIN Admin server belum tersedia.',
+        });
+      }
+      if (!pinCheck.valid) {
         return res.status(401).json({
           ok: false,
           error: 'Unauthorized: PIN Admin tidak valid',
@@ -249,7 +262,15 @@ export default async function handler(req, res) {
 
     if (req.method === 'PATCH') {
       const pin = extractAdminPin(req);
-      if (!verifyAdminPin(pin)) {
+      const pinCheck = evaluateAdminPinCheck(pin);
+      if (!pinCheck.configured) {
+        return res.status(503).json({
+          ok: false,
+          reason: 'ADMIN_PIN_NOT_CONFIGURED',
+          error: 'Konfigurasi PIN Admin server belum tersedia.',
+        });
+      }
+      if (!pinCheck.valid) {
         return res.status(401).json({
           ok: false,
           error: 'Unauthorized: PIN Admin tidak valid',
@@ -291,7 +312,15 @@ export default async function handler(req, res) {
 
     if (req.method === 'DELETE') {
       const pin = extractAdminPin(req);
-      if (!verifyAdminPin(pin)) {
+      const pinCheck = evaluateAdminPinCheck(pin);
+      if (!pinCheck.configured) {
+        return res.status(503).json({
+          ok: false,
+          reason: 'ADMIN_PIN_NOT_CONFIGURED',
+          error: 'Konfigurasi PIN Admin server belum tersedia.',
+        });
+      }
+      if (!pinCheck.valid) {
         return res.status(401).json({
           ok: false,
           error: 'Unauthorized: PIN Admin tidak valid',
@@ -330,9 +359,18 @@ export default async function handler(req, res) {
       error: 'Metode HTTP tidak diizinkan.',
     });
   } catch (error) {
+    if (error instanceof RedisUnavailableError || error?.name === 'RedisUnavailableError' || error?.statusCode === 503) {
+      return res.status(503).json({
+        ok: false,
+        redisUnavailable: true,
+        reason: error?.reason || 'REDIS_UNAVAILABLE',
+        error: error?.message || 'Layanan penyimpanan server sementara tidak tersedia.',
+      });
+    }
     return res.status(500).json({
       ok: false,
-      error: error?.message || 'Terjadi kesalahan pada server.',
+      reason: 'INTERNAL_SERVER_ERROR',
+      error: 'Terjadi kesalahan internal pada server.',
     });
   }
 }

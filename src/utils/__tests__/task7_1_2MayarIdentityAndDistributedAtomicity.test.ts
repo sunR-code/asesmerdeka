@@ -274,11 +274,18 @@ class AtomicRedisSimulator {
       const patch = JSON.parse(String(args[0] || '{}'));
       const curRaw = this.kv.get(registryKey);
       const list: Array<Record<string, unknown>> = curRaw ? JSON.parse(curRaw) : [];
-      const idx = list.findIndex((item) => item.licenseCode === patch.licenseCode);
+      const entry =
+        patch.replaceEntry && typeof patch.replaceEntry === 'object'
+          ? (patch.replaceEntry as Record<string, unknown>)
+          : patch;
+      const matchKey = entry.code ?? entry.licenseCode;
+      const idx = list.findIndex((item) =>
+        matchKey !== undefined ? (item.code ?? item.licenseCode) === matchKey : false
+      );
       if (idx >= 0) {
-        list[idx] = { ...list[idx], ...patch };
+        list[idx] = patch.replaceEntry ? entry : { ...list[idx], ...patch };
       } else {
-        list.unshift(patch);
+        list.unshift(entry);
       }
       this.kv.set(registryKey, JSON.stringify(list));
       return ['OK', String(list.length)];

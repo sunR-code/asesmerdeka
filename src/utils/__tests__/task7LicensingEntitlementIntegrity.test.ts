@@ -763,18 +763,24 @@ describe('Task 7 — Licensing, Subscription & Entitlement Integrity (25 Scenari
       lifecycleState: 'expired',
     });
 
-    const newExpiry = new Date(Date.now() + 365 * 86_400_000).toISOString();
+    const spoofedExpiry = new Date(Date.now() + 999 * 86_400_000).toISOString();
+    const beforeRenewMs = Date.now();
     const renewRes = await invokeHandler(adminPortalHandler, {
       body: {
         action: 'renew_license',
         adminPin: TEST_ADMIN_PIN,
         licenseCode: code,
-        expiresAt: newExpiry,
+        expiresAt: spoofedExpiry,
       },
     });
+    const afterRenewMs = Date.now();
     expect(renewRes.statusCode).toBe(200);
     expect(renewRes.body.ok).toBe(true);
-    expect(renewRes.body.expiresAt).toBe(newExpiry);
+    const actualExpMs = Date.parse(renewRes.body.expiresAt);
+    expect(actualExpMs).toBeGreaterThanOrEqual(beforeRenewMs + 365 * 86_400_000 - 1000);
+    expect(actualExpMs).toBeLessThanOrEqual(afterRenewMs + 365 * 86_400_000 + 1000);
+    expect(Array.isArray(renewRes.body.renewalHistory)).toBe(true);
+    expect(renewRes.body.renewalHistory.length).toBeGreaterThanOrEqual(1);
 
     const statusAfter = await invokeHandler(activateLicenseHandler, {
       body: { action: 'check_status', licenseCode: code, deviceId: 'REN-DEV-1', teacherPin: 'BU_ANI' },

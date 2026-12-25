@@ -950,16 +950,23 @@ test('AUD-215: API feedback-reports menangani POST laporan baru, menolak GET/PAT
   assert.equal(getNoPinRes.result.body.ok, false);
   assert.equal(getNoPinRes.result.body.error, 'Unauthorized: PIN Admin tidak valid');
 
-  // 4. GET dengan PIN salah ditolak (401)
+  // 4. GET dengan PIN salah ditolak (401) melalui header X-Admin-Pin
   const getWrongPinRes = makeMockRes();
-  await feedbackHandler({ method: 'GET', query: { adminPin: '999999' } }, getWrongPinRes);
+  await feedbackHandler({ method: 'GET', headers: { 'x-admin-pin': '999999' } }, getWrongPinRes);
   assert.equal(getWrongPinRes.result.statusCode, 401);
   assert.equal(getWrongPinRes.result.body.ok, false);
   assert.equal(getWrongPinRes.result.body.error, 'Unauthorized: PIN Admin tidak valid');
 
-  // 5. GET dengan PIN benar ('141317!@#') berhasil dan menampilkan daftar laporan
+  // 4b. GET dengan adminPin di query URL WAJIB ditolak (400 QUERY_PIN_FORBIDDEN)
+  const getQueryPinRes = makeMockRes();
+  await feedbackHandler({ method: 'GET', query: { adminPin: '141317!@#' } }, getQueryPinRes);
+  assert.equal(getQueryPinRes.result.statusCode, 400);
+  assert.equal(getQueryPinRes.result.body.ok, false);
+  assert.equal(getQueryPinRes.result.body.reason, 'QUERY_PIN_FORBIDDEN');
+
+  // 5. GET dengan PIN benar melalui header X-Admin-Pin berhasil dan menampilkan daftar laporan
   const getValidPinRes = makeMockRes();
-  await feedbackHandler({ method: 'GET', query: { adminPin: '141317!@#' } }, getValidPinRes);
+  await feedbackHandler({ method: 'GET', headers: { 'x-admin-pin': '141317!@#' } }, getValidPinRes);
   assert.equal(getValidPinRes.result.statusCode, 200);
   assert.equal(getValidPinRes.result.body.ok, true);
   assert.ok(Array.isArray(getValidPinRes.result.body.reports));
@@ -1017,7 +1024,7 @@ test('AUD-215: API feedback-reports menangani POST laporan baru, menolak GET/PAT
 
   // 10. Verifikasi laporan sudah hilang dari list
   const verifyDeletedRes = makeMockRes();
-  await feedbackHandler({ method: 'GET', query: { adminPin: '141317!@#' } }, verifyDeletedRes);
+  await feedbackHandler({ method: 'GET', headers: { 'x-admin-pin': '141317!@#' } }, verifyDeletedRes);
   assert.equal(
     verifyDeletedRes.result.body.reports.some((r) => r.id === reportId),
     false

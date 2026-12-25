@@ -205,28 +205,38 @@ describe('Task 12.4.4.2 — Staging Branch Detection Hardening & Registry Isolat
       process.env.VERCEL_ENV = 'production';
       process.env.VERCEL_GIT_COMMIT_REF = branch;
       process.env.NODE_ENV = 'production';
+      process.env.UPSTASH_REDIS_REST_URL = 'https://prod-mock.upstash.test';
+      process.env.UPSTASH_REDIS_REST_TOKEN = 'prod-mock-token';
+      const origFetchLocal = globalThis.fetch;
+      globalThis.fetch = vi.fn(async () => {
+        return new Response(JSON.stringify({ result: null }), { status: 200 });
+      }) as typeof fetch;
 
-      const ctx = validateStagingBranchContext();
-      expect(ctx.allowed, branch).toBe(false);
-      expect(ctx.reason, branch).toBe('STAGING_SIGNING_FORBIDDEN_IN_PRODUCTION');
-      expect(() => generateStagingLicenseCode('GP26', 'PRODERR'), branch).toThrow();
+      try {
+        const ctx = validateStagingBranchContext();
+        expect(ctx.allowed, branch).toBe(false);
+        expect(ctx.reason, branch).toBe('STAGING_SIGNING_FORBIDDEN_IN_PRODUCTION');
+        expect(() => generateStagingLicenseCode('GP26', 'PRODERR'), branch).toThrow();
 
-      const adminCreateStg = await callHandler(adminPortalHandler, 'POST', {
-        adminPin: TEST_ADMIN_PIN,
-        action: 'create_license',
-        planType: 'pro',
-        targetEnvironment: 'staging',
-      });
-      expect(adminCreateStg.statusCode, branch).toBe(403);
-      expect(adminCreateStg.body.errorCode, branch).toBe('STAGING_SIGNING_FORBIDDEN_IN_PRODUCTION');
+        const adminCreateStg = await callHandler(adminPortalHandler, 'POST', {
+          adminPin: TEST_ADMIN_PIN,
+          action: 'create_license',
+          planType: 'pro',
+          targetEnvironment: 'staging',
+        });
+        expect(adminCreateStg.statusCode, branch).toBe(403);
+        expect(adminCreateStg.body.errorCode, branch).toBe('STAGING_SIGNING_FORBIDDEN_IN_PRODUCTION');
 
-      const verifyRes = await callHandler(activateLicenseHandler, 'POST', {
-        action: 'verify',
-        licenseCode: validStg2,
-        deviceId: 'DEV-PROD-BLOCK',
-      });
-      expect(verifyRes.statusCode, branch).toBe(403);
-      expect(verifyRes.body.reason, branch).toBe('STAGING_LICENSE_FORBIDDEN_IN_PRODUCTION');
+        const verifyRes = await callHandler(activateLicenseHandler, 'POST', {
+          action: 'verify',
+          licenseCode: validStg2,
+          deviceId: 'DEV-PROD-BLOCK',
+        });
+        expect(verifyRes.statusCode, branch).toBe(403);
+        expect(verifyRes.body.reason, branch).toBe('STAGING_LICENSE_FORBIDDEN_IN_PRODUCTION');
+      } finally {
+        globalThis.fetch = origFetchLocal;
+      }
     }
   });
 
@@ -394,6 +404,36 @@ describe('Task 12.4.4.2 — Staging Branch Detection Hardening & Registry Isolat
         const key = decodeURIComponent(suffix.slice('/set/'.length).split('?')[0]);
         stagingStore.set(key, String(init?.body || ''));
         return new Response(JSON.stringify({ result: 'OK' }), { status: 200 });
+      }
+      if (suffix.startsWith('/del/')) {
+        const key = decodeURIComponent(suffix.slice('/del/'.length));
+        stagingStore.delete(key);
+        return new Response(JSON.stringify({ result: 1 }), { status: 200 });
+      }
+      if (suffix === '' || suffix === '/') {
+        const cmd = JSON.parse(String(init?.body || '[]')) as unknown[];
+        if (String(cmd[0] || '').toUpperCase() === 'EVAL') {
+          const script = String(cmd[1] || '');
+          const numKeys = Number(cmd[2] || 1);
+          const firstKey = String(cmd[3] || '');
+          const firstArg = String(cmd[3 + numKeys] || '');
+          if (script.includes('ASESMERDEKA_UPSERT_ADMIN_REGISTRY_V1')) {
+            const patch = JSON.parse(firstArg || '{}') as { code?: string; replaceEntry?: Record<string, unknown>; newEntry?: Record<string, unknown> };
+            const curRaw = stagingStore.get(firstKey);
+            const list = curRaw ? (JSON.parse(curRaw) as Array<Record<string, unknown>>) : [];
+            const entry = patch.replaceEntry || patch.newEntry;
+            if (entry) {
+              const idx = list.findIndex((item) => item && item.code === patch.code);
+              if (idx >= 0) list[idx] = entry;
+              else list.unshift(entry);
+            }
+            stagingStore.set(firstKey, JSON.stringify(list));
+            return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
+          }
+          if (script.includes('ASESMERDEKA_SYNC_RETENTION_ZSET_V1')) {
+            return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
+          }
+        }
       }
       return new Response(JSON.stringify({ error: 'Unsupported path' }), { status: 400 });
     }) as typeof fetch;

@@ -181,6 +181,73 @@ function restoreLocalStorage(snapshot: Record<string, string>) {
   }
 }
 
+function installFakeRedisBackedByLocalStore(store: Map<string, unknown>, delegateAppFetch?: typeof fetch) {
+  const prevUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const prevTok = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const prevFetch = globalThis.fetch;
+  process.env.UPSTASH_REDIS_REST_URL = 'https://task641-prod.upstash.test';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'task641-prod-token';
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = String(input);
+    if (urlStr.startsWith('https://task641-prod.upstash.test')) {
+      if (urlStr.includes('/get/')) {
+        const k = decodeURIComponent(urlStr.split('/get/')[1].split('?')[0]);
+        const val = store.has(k) ? store.get(k) : null;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ result: val === null ? null : typeof val === 'string' ? val : JSON.stringify(val) }),
+        } as Response;
+      }
+      if (init?.method === 'POST' && init.body) {
+        const cmd = JSON.parse(String(init.body)) as unknown[];
+        if (String(cmd[0] || '').toUpperCase() === 'EVAL') {
+          const script = String(cmd[1] || '');
+          const numKeys = Number(cmd[2] || 1);
+          const key = String(cmd[3] || '');
+          const args = cmd.slice(3 + numKeys).map((v) => String(v ?? ''));
+          if (script.includes('ASESMERDEKA_RATE_LIMIT_V1')) {
+            return { ok: true, status: 200, json: async () => ({ result: [0, -1] }) } as Response;
+          }
+          if (script.includes('ASESMERDEKA_REGISTER_PENDING_CHUNKS_V1')) {
+            return { ok: true, status: 200, json: async () => ({ result: ['OK'] }) } as Response;
+          }
+          if (script.includes('STALE')) {
+            store.set(key, JSON.parse(args[1] || '{}'));
+            return { ok: true, status: 200, json: async () => ({ result: ['OK'] }) } as Response;
+          }
+          const curRaw = store.get(key) as { revision?: number } | undefined;
+          const expectedRev = Number(args[0]);
+          const nextObj = JSON.parse(args[1] || '{}');
+          if (curRaw && expectedRev >= 0 && (Number(curRaw.revision) || 1) !== expectedRev) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ result: ['CONFLICT', String(Number(curRaw.revision) || 1), JSON.stringify(curRaw)] }),
+            } as Response;
+          }
+          store.set(key, nextObj);
+          return { ok: true, status: 200, json: async () => ({ result: ['OK', JSON.stringify(nextObj)] }) } as Response;
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({ result: 'OK' }) } as Response;
+    }
+    if (delegateAppFetch) {
+      return delegateAppFetch(input, init);
+    }
+    return prevFetch(input, init);
+  }) as typeof fetch;
+
+  return () => {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL;
+    else process.env.UPSTASH_REDIS_REST_URL = prevUrl;
+    if (prevTok === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    else process.env.UPSTASH_REDIS_REST_TOKEN = prevTok;
+  };
+}
+
 describe('Task 6.4.1 — Legacy Pepper Migration Closure & Staging Readiness', () => {
   let prevUrl: string | undefined;
   let prevToken: string | undefined;
@@ -350,10 +417,11 @@ describe('Task 6.4.1 — Legacy Pepper Migration Closure & Staging Readiness', (
     expect(devRecord.securitySchemaVersion).toBe(LEGACY_INTERNAL_SECURITY_SCHEMA_VERSION);
     expect(isEligibleLegacyDefaultPepperRecord(devRecord)).toBe(true);
 
-    // Aktifkan Production dengan active pepper & tanggal sunset sudah lewat
+    // Aktifkan Production dengan active pepper & tanggal sunset sudah lewat + Redis terkonfigurasi
     process.env.VERCEL_ENV = 'production';
     process.env.CLOUD_SYNC_PIN_PEPPER = prodPepper;
     process.env.CLOUD_SYNC_LEGACY_PEPPER_SUNSET_AT = '2026-01-01T00:00:00.000Z';
+    const restoreBridge = installFakeRedisBackedByLocalStore(localDevMemoryStore);
     expect(isLegacyDefaultPepperSunsetActive().sunsetPassed).toBe(true);
 
     // A. Login rutin pasca-sunset harus meminta verifikasi ulang / pembaruan PIN aman (403) TANPA menghapus data
@@ -426,10 +494,12 @@ describe('Task 6.4.1 — Legacy Pepper Migration Closure & Staging Readiness', (
     const metrics = getCloudSyncMigrationMetrics();
     expect(metrics.sunsetBlockedCount).toBe(1);
     expect(metrics.migratedBySource.post_sunset_recovery).toBe(1);
+    restoreBridge();
   });
 
   it('3. Pelacakan rotasi CLOUD_SYNC_PIN_PEPPER_PREVIOUS memastikan previous pepper baru aman dihapus setelah seluruh akun bermigrasi', async () => {
     process.env.VERCEL_ENV = 'production';
+    const restoreBridge = installFakeRedisBackedByLocalStore(localDevMemoryStore);
     const pepperV1 = 'synthetic-rot-pepper-v1-secret-2026';
     const pepperV2 = 'synthetic-rot-pepper-v2-secret-2027';
     const schoolLicense = licenseManager.computeSerialLicenseCode('ROTSAFE1');
@@ -499,6 +569,7 @@ describe('Task 6.4.1 — Legacy Pepper Migration Closure & Staging Readiness', (
       teacherPin: 'PIN-G2-22',
     });
     expect(pullAfterCleanup.statusCode).toBe(200);
+    restoreBridge();
   });
 
   it('4. Regresi penuh pasca-hardening: SHA-256 legacy, scrypt p=1, rate limit, 2-device 409 merge, backup/restore & license manager', async () => {
@@ -506,21 +577,23 @@ describe('Task 6.4.1 — Legacy Pepper Migration Closure & Staging Readiness', (
     process.env.CLOUD_SYNC_PIN_PEPPER = 'synthetic-regression-prod-pepper-641';
     process.env.CLOUD_SYNC_DISABLE_LEGACY_DEFAULT_PEPPER = 'true';
 
-    // Mock /api/cloud-sync fetch ke handler in-process
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const urlStr = typeof input === 'string' ? input : input.toString();
-      if (urlStr.includes('/api/cloud-sync')) {
-        const parsedBody = init?.body ? JSON.parse(String(init.body)) : {};
-        const result = await invokeCloudSyncApi(parsedBody);
-        return {
-          ok: result.statusCode >= 200 && result.statusCode < 300,
-          status: result.statusCode,
-          json: async () => result.body,
-        } as Response;
-      }
-      throw new Error(`Unexpected fetch URL: ${urlStr}`);
-    }) as typeof fetch;
+    // Mock /api/cloud-sync + Redis Production fetch ke handler in-process
+    const restoreBridge = installFakeRedisBackedByLocalStore(
+      localDevMemoryStore,
+      (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        if (urlStr.includes('/api/cloud-sync')) {
+          const parsedBody = init?.body ? JSON.parse(String(init.body)) : {};
+          const result = await invokeCloudSyncApi(parsedBody);
+          return {
+            ok: result.statusCode >= 200 && result.statusCode < 300,
+            status: result.statusCode,
+            json: async () => result.body,
+          } as Response;
+        }
+        throw new Error(`Unexpected fetch URL: ${urlStr}`);
+      }) as typeof fetch
+    );
 
     try {
       const license = licenseManager.computeSerialLicenseCode('REGR641');
@@ -628,7 +701,7 @@ describe('Task 6.4.1 — Legacy Pepper Migration Closure & Staging Readiness', (
       expect(merged.daftarNilai[0]?.nilaiSTS).toBe(93);
       expect(merged.daftarPresensi[0]?.catatanPertemuan).toBe('Presensi perangkat 2');
     } finally {
-      globalThis.fetch = originalFetch;
+      restoreBridge();
     }
   });
 });

@@ -190,7 +190,7 @@ describe('Task 14.5 — Two-Package Reset & One-Time Unlimited Reseller Entitlem
     delete process.env.KV_REST_API_URL;
     delete process.env.KV_REST_API_TOKEN;
     delete process.env.GEMINI_API_KEY;
-    process.env.VERCEL_ENV = 'production';
+    delete process.env.VERCEL_ENV;
     process.env.ADMIN_PIN = TEST_ADMIN_PIN;
     process.env.CLOUD_SYNC_PIN_PEPPER = 'Task145CloudSyncPepper_UltraSecure_2026!';
 
@@ -246,12 +246,8 @@ describe('Task 14.5 — Two-Package Reset & One-Time Unlimited Reseller Entitlem
     expect(createdItem.entitlementType).toBe('regular_annual');
     expect(createdItem.resellerRights).toBe(false);
     expect(createdItem.renewalRequired).toBe(true);
-    expect(typeof createdItem.expiresAt).toBe('string');
-
-    const expiresMs = Date.parse(createdItem.expiresAt);
-    const diffDays = (expiresMs - Date.now()) / (24 * 60 * 60 * 1000);
-    expect(diffDays).toBeGreaterThan(364);
-    expect(diffDays).toBeLessThan(366);
+    // Kebijakan 365 hari: masa aktif belum dimulai saat kode dicetak (baru dimulai saat aktivasi pertama)
+    expect(createdItem.expiresAt).toBeNull();
 
     // Simpan data akademik lokal sebelum aktivasi
     const academicKelas = JSON.stringify([{ id: 'KLS-REG', nama: 'Kelas 7A' }]);
@@ -266,6 +262,11 @@ describe('Task 14.5 — Two-Package Reset & One-Time Unlimited Reseller Entitlem
     expect(verifyOnline.entitlementType).toBe('regular_annual');
     expect(verifyOnline.resellerRights).toBe(false);
     expect(verifyOnline.renewalRequired).toBe(true);
+    expect(typeof verifyOnline.expiresAt).toBe('string');
+    const expiresMs = Date.parse(verifyOnline.expiresAt as string);
+    const diffDays = (expiresMs - Date.now()) / (24 * 60 * 60 * 1000);
+    expect(diffDays).toBeGreaterThan(364);
+    expect(diffDays).toBeLessThan(366);
 
     const actClient = activateLicense(createdItem.code, {
       tier: verifyOnline.tier,

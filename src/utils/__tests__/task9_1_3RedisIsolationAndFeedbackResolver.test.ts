@@ -289,8 +289,9 @@ describe('Task 9.1.3 — Redis Isolation & Atomic Feedback Resolver Verification
       method: 'POST',
       body: { category: 'error', description: 'Laporan saat Redis gangguan jaringan' },
     });
-    expect(postOutage.statusCode).toBe(200);
-    expect(postOutage.body.ok).toBe(true);
+    expect(postOutage.statusCode).toBe(503);
+    expect(postOutage.body.ok).toBe(false);
+    expect(postOutage.body.redisUnavailable).toBe(true);
     expect(sim.prodCalls.length).toBe(0);
 
     sim.outageOnStaging = false;
@@ -299,12 +300,11 @@ describe('Task 9.1.3 — Redis Isolation & Atomic Feedback Resolver Verification
       method: 'GET',
       headers: { 'x-admin-pin': '913913' },
     });
-    expect(getHttp500.statusCode).toBe(200);
-    expect((getHttp500.body.reports as Array<{ description: string }>)[0]?.description).toContain(
-      'Laporan saat Redis gangguan'
-    );
+    expect(getHttp500.statusCode).toBe(503);
+    expect(getHttp500.body.ok).toBe(false);
+    expect(getHttp500.body.redisUnavailable).toBe(true);
     expect(sim.prodCalls.length).toBe(0);
-    expect(errSpy).toHaveBeenCalled();
+    errSpy.mockRestore();
   });
 
   it('5. Preview /api/diagnostics/staging-redis memakai asesmerdeka-staging (UPSTASH_*), PING/SET/GET/DEL sukses, & 0 akses ke upstash-kv-sky-fountain', async () => {

@@ -247,7 +247,12 @@ class SimpleRedisKV {
         const list = curRaw ? (JSON.parse(curRaw) as any[]) : [];
         const idx = list.findIndex((item) => item && item.code === patch.code);
         if (idx >= 0) {
-          list[idx] = { ...list[idx], ...patch };
+          list[idx] =
+            patch.replaceEntry && typeof patch.replaceEntry === 'object'
+              ? patch.replaceEntry
+              : { ...list[idx], ...patch };
+        } else if (patch.replaceEntry && typeof patch.replaceEntry === 'object') {
+          list.unshift(patch.replaceEntry);
         } else if (patch.newEntry) {
           list.unshift(patch.newEntry);
         }
@@ -572,8 +577,8 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
     expect(genOrderRes.body.ok).toBe(true);
     expect(genOrderRes.body.order.status).toBe('pending_payment');
 
-    // Individu & Sekolah activations in production mode
-    process.env.VERCEL_ENV = 'production';
+    // Individu & Sekolah activations in local offline mode (Production requires configured Redis — tested in Task 14.5I)
+    delete process.env.VERCEL_ENV;
     const indivCode = computeSerialLicenseCode('INDIVREG13');
     const actIndiv = await invokeHandler(activateLicenseHandler, {
       body: { licenseCode: indivCode, deviceId: 'DEV-GURU-A' },

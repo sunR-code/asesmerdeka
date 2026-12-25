@@ -312,7 +312,7 @@ export function createIsolatedSyntheticCleanupClient({
   }
 
   function fencePhysicalKey(cleanCode) {
-    return toPhysicalKey(`asesmerdeka:fence:v1:CLEANUP:${normalizeCleanCode(cleanCode)}`);
+    return toPhysicalKey(`asesmerdeka:fence:v1:SEAT:${normalizeCleanCode(cleanCode)}`);
   }
 
   function journalPhysicalKey(cleanCode, generation) {

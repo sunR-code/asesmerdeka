@@ -18,6 +18,28 @@ export const OWNED_KEYS_REDIS_PREFIX = 'asesmerdeka:sync:owned_keys:v1:';
 export const SHARED_CURRICULUM_REDIS_PREFIX = 'asesmerdeka:shared:';
 export const DEFAULT_DRY_RUN_BATCH_LIMIT = 25;
 export const MAX_DRY_RUN_BATCH_LIMIT = 25;
+export const DEFAULT_UPSTASH_FETCH_TIMEOUT_MS = 6000;
+
+export async function fetchWithTimeout(url, options = {}, timeoutMs) {
+  const envTimeout = Number(process.env.UPSTASH_FETCH_TIMEOUT_MS);
+  const resolved =
+    Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? Number(timeoutMs)
+      : Number.isFinite(envTimeout) && envTimeout > 0
+      ? envTimeout
+      : DEFAULT_UPSTASH_FETCH_TIMEOUT_MS;
+  const effectiveTimeoutMs = Math.max(50, Math.floor(resolved));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: options?.signal || controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // Store in-memory terisolasi untuk dev lokal & pengujian otomatis tanpa Redis eksternal
 export const localRetentionCleanupDueZset = new Map(); // Map<cleanLicenseCode, number>
@@ -263,7 +285,7 @@ export function isLiveProductionRuntime() {
   if (typeof registeredRuntimeDefaults.resolveRuntimeEnvironment === 'function') {
     const env = registeredRuntimeDefaults.resolveRuntimeEnvironment();
     const vercelEnv = String(process.env.VERCEL_ENV || '').trim().toLowerCase();
-    return env === 'production' && vercelEnv === 'production';
+    return env === 'production' || vercelEnv === 'production';
   }
   const vercelEnv = String(process.env.VERCEL_ENV || '').trim().toLowerCase();
   const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
@@ -590,7 +612,7 @@ export async function registerPendingChunksBeforeWrite({
   let res;
   try {
     const endpoint = creds.url.replace(/\/$/, '');
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${creds.token}`,
@@ -681,7 +703,7 @@ export async function syncCleanupIndexInRedis(creds, directive) {
   }
 
   const endpoint = creds.url.replace(/\/$/, '');
-  const res = await fetch(endpoint, {
+  const res = await fetchWithTimeout(endpoint, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${creds.token}`,
@@ -756,7 +778,7 @@ export function createReadOnlyRetentionClient(options = {}) {
       return lookupLocalRaw(key);
     }
     const endpoint = `${creds.url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`;
-    const res = await fetch(endpoint, {
+    const res = await fetchWithTimeout(endpoint, {
       method: 'GET',
       headers: { Authorization: `Bearer ${creds.token}` },
     });
@@ -819,7 +841,7 @@ export function createReadOnlyRetentionClient(options = {}) {
     }
 
     const endpoint = creds.url.replace(/\/$/, '');
-    const res = await fetch(endpoint, {
+    const res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${creds.token}`,

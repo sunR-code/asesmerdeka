@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
 import {
   getRedisCredentials,
+  assertRedisConfiguredForProduction,
+  evaluateAdminPinCheck,
+  RedisUnavailableError,
+  FencedWriteConflictError,
+  LockContentionError,
+  evalRedisScript,
+  LUA_UPSERT_ADMIN_REGISTRY_SCRIPT,
   getSeatRecordFromRedis,
   saveSeatRecordToRedis,
   deleteSeatRecordFromRedis,
@@ -37,6 +44,7 @@ import {
   runWorkspaceRetentionDryRun,
   simulateWorkspaceRetentionBackfill,
   sanitizeDryRunReportForHttp,
+  fetchWithTimeout,
 } from './_lib/workspaceRetention.js';
 
 export { localLicenseRegistryStore };
@@ -59,25 +67,43 @@ function resolveAdminRateLimitKey(req) {
 async function checkAdminRateLimit(req) {
   const key = resolveAdminRateLimitKey(req);
   const now = Date.now();
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   let entry = null;
 
   if (!configured) {
     entry = localAdminRateLimitStore.get(key) || null;
   } else {
+    let res;
     try {
-      const res = await fetch(`${url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`, {
+      res = await fetchWithTimeout(`${url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`, {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (res.ok) {
-        const data = await res.json().catch(() => null);
-        if (data?.result) {
-          entry = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
-        }
-      }
     } catch {
-      entry = localAdminRateLimitStore.get(key) || null;
+      throw new RedisUnavailableError(
+        'Layanan rate limit Admin tidak tersedia.',
+        'REDIS_RATE_LIMIT_UNAVAILABLE'
+      );
+    }
+    if (!res || !res.ok) {
+      throw new RedisUnavailableError(
+        'Layanan rate limit Admin tidak tersedia.',
+        'REDIS_RATE_LIMIT_UNAVAILABLE'
+      );
+    }
+    const data = await res.json().catch(() => null);
+    if (!data || data.error) {
+      throw new RedisUnavailableError(
+        'Layanan rate limit Admin tidak tersedia.',
+        'REDIS_RATE_LIMIT_UNAVAILABLE'
+      );
+    }
+    if (data.result) {
+      try {
+        entry = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
+      } catch {
+        entry = null;
+      }
     }
   }
 
@@ -101,7 +127,7 @@ async function recordFailedAdminAttempt(req) {
   if (configured) {
     try {
       const ttlSec = Math.max(60, Math.ceil((resetAt - now) / 1000));
-      await fetch(`${url.replace(/\/$/, '')}/set/${encodeURIComponent(key)}?EX=${ttlSec}`, {
+      await fetchWithTimeout(`${url.replace(/\/$/, '')}/set/${encodeURIComponent(key)}?EX=${ttlSec}`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -110,7 +136,7 @@ async function recordFailedAdminAttempt(req) {
         body: JSON.stringify(record),
       });
     } catch {
-      // ignore
+      // ignore write failure during failure logging
     }
   }
 }
@@ -121,19 +147,17 @@ async function clearAdminFailedAttempts(req) {
   const { url, token, configured } = getRedisCredentials();
   if (configured) {
     try {
-      await fetch(`${url.replace(/\/$/, '')}/del/${encodeURIComponent(key)}`, {
+      await fetchWithTimeout(`${url.replace(/\/$/, '')}/del/${encodeURIComponent(key)}`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
     } catch {
-      // ignore
+      // ignore cleanup failure
     }
   }
 }
 
 const REGISTRY_REDIS_KEY = 'asesmerdeka:admin:license_registry:v1';
-const EXPECTED_ADMIN_PIN_HASH_36 = '2ID3PNQBIO';
-const ADMIN_PIN_SHA256 = '1b088972675a71586edd3702980f4228826fbb266e8b0efd2e06ab57faf18a8c';
 
 function computeHash36(input) {
   let h1 = 0xdeadbeef ^ input.length;
@@ -156,32 +180,7 @@ function normalizeLicenseCode(raw) {
     .toUpperCase();
 }
 
-function verifyAdminPin(pin) {
-  if (!pin || typeof pin !== 'string') return false;
-  const cleanPin = pin.trim();
-  if (cleanPin.length < 4) return false;
-
-  const envPin = (process.env.ADMIN_PIN || process.env.VITE_ADMIN_PIN || '').trim();
-  if (envPin) {
-    const a = Buffer.from(cleanPin, 'utf8');
-    const b = Buffer.from(envPin, 'utf8');
-    return a.length === b.length && crypto.timingSafeEqual(a, b);
-  }
-
-  const hash36 = computeHash36(`ADMIN_KEYGEN_V1:${cleanPin}:MERDEKA_SALT_2026`);
-  if (hash36 === EXPECTED_ADMIN_PIN_HASH_36) return true;
-
-  try {
-    const inputSha = crypto.createHash('sha256').update(cleanPin).digest('hex');
-    const a = Buffer.from(inputSha, 'hex');
-    const b = Buffer.from(ADMIN_PIN_SHA256, 'hex');
-    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-      return true;
-    }
-  } catch {}
-
-  return false;
-}
+// Admin PIN verification centralized via evaluateAdminPinCheck (fail-closed 503 in prod/preview when ADMIN_PIN is missing).
 
 function safeParseJson(raw) {
   try {
@@ -200,31 +199,52 @@ function isStagingRegistryEntry(item) {
 }
 
 async function readRawRegistryFromRedis() {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     return [...localLicenseRegistryStore];
   }
 
   const endpoint = `${url.replace(/\/$/, '')}/get/${encodeURIComponent(REGISTRY_REDIS_KEY)}`;
+  let res;
   try {
-    const res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (res.ok) {
-      const data = await res.json().catch(() => null);
-      if (data && data.result) {
-        const parsed = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
-        if (Array.isArray(parsed)) {
-          return parsed;
-        }
-      }
-      return [];
-    }
   } catch {
-    return [...localLicenseRegistryStore];
+    throw new RedisUnavailableError(
+      'Gagal membaca registri lisensi dari Redis.',
+      'REDIS_REGISTRY_READ_FAILED'
+    );
   }
-  return [];
+  if (!res || !res.ok) {
+    throw new RedisUnavailableError(
+      'Gagal membaca registri lisensi dari Redis.',
+      'REDIS_REGISTRY_READ_FAILED'
+    );
+  }
+  const data = await res.json().catch(() => null);
+  if (!data || data.error) {
+    throw new RedisUnavailableError(
+      'Respons pembacaan registri lisensi dari Redis tidak valid.',
+      'REDIS_REGISTRY_READ_FAILED'
+    );
+  }
+  if (data.result === null || data.result === undefined || data.result === '') {
+    return [];
+  }
+  try {
+    const parsed = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
+    if (!Array.isArray(parsed)) {
+      throw new Error('Registry payload is not an array');
+    }
+    return parsed;
+  } catch {
+    throw new RedisUnavailableError(
+      'Format registri lisensi pada Redis tidak valid.',
+      'REDIS_REGISTRY_READ_FAILED'
+    );
+  }
 }
 
 async function getRegistryFromRedis() {
@@ -269,7 +289,8 @@ async function getRegistryFromRedis() {
   });
 }
 
-async function saveRegistryToRedis(registryList) {
+async function upsertRegistryEntryAtomic(entry) {
+  if (!entry || !entry.code) return;
   const runtimeEnv = resolveLicenseRuntimeEnvironment();
   if (
     runtimeEnv !== 'production' &&
@@ -279,54 +300,43 @@ async function saveRegistryToRedis(registryList) {
   ) {
     return;
   }
+  const itemIsStaging = isStagingRegistryEntry(entry);
+  if (runtimeEnv === 'preview' && !itemIsStaging) return;
+  if (runtimeEnv === 'production' && itemIsStaging) return;
 
-  const outgoingItems = (Array.isArray(registryList) ? registryList : []).filter((item) => {
-    if (!item || !item.code) return false;
-    const itemIsStaging = isStagingRegistryEntry(item);
-    if (runtimeEnv === 'preview') return itemIsStaging;
-    if (runtimeEnv === 'production') return !itemIsStaging;
-    return true;
-  });
-
-  const existingRaw = await readRawRegistryFromRedis();
-  const outgoingCodes = new Set(outgoingItems.map((item) => item.code));
-  const preservedItems = existingRaw.filter((item) => {
-    if (!item || !item.code) return false;
-    if (outgoingCodes.has(item.code)) return false;
-    const itemIsStaging = isStagingRegistryEntry(item);
-    if (runtimeEnv === 'preview') {
-      return !itemIsStaging || Boolean(item.deleted);
-    }
-    if (runtimeEnv === 'production') {
-      return itemIsStaging || Boolean(item.deleted);
-    }
-    return Boolean(item.deleted);
-  });
-
-  const mergedRegistry = [...outgoingItems, ...preservedItems];
-
-  const { url, token, configured } = getRedisCredentials();
+  const { configured } = assertRedisConfiguredForProduction(getRedisCredentials());
+  const normalizedEntry = { ...entry, updatedAt: entry.updatedAt || new Date().toISOString() };
   if (!configured) {
-    localLicenseRegistryStore.length = 0;
-    localLicenseRegistryStore.push(...mergedRegistry);
+    const idx = localLicenseRegistryStore.findIndex((item) => item && item.code === normalizedEntry.code);
+    if (idx >= 0) {
+      localLicenseRegistryStore[idx] = normalizedEntry;
+    } else {
+      localLicenseRegistryStore.unshift(normalizedEntry);
+    }
     return;
   }
 
-  const endpoint = `${url.replace(/\/$/, '')}/set/${encodeURIComponent(REGISTRY_REDIS_KEY)}`;
-  try {
-    await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'text/plain;charset=utf-8',
-      },
-      body: JSON.stringify(mergedRegistry),
-    });
-  } catch {
-    localLicenseRegistryStore.length = 0;
-    localLicenseRegistryStore.push(...mergedRegistry);
+  const evalRes = await evalRedisScript(
+    LUA_UPSERT_ADMIN_REGISTRY_SCRIPT,
+    [REGISTRY_REDIS_KEY],
+    [
+      JSON.stringify({
+        code: normalizedEntry.code,
+        updatedAt: normalizedEntry.updatedAt,
+        replaceEntry: normalizedEntry,
+      }),
+    ]
+  );
+  const tag = Array.isArray(evalRes.result) ? evalRes.result[0] : '';
+  if (tag !== 'OK') {
+    throw new RedisUnavailableError(
+      'Gagal memperbarui registri lisensi secara atomik di Redis.',
+      'REDIS_REGISTRY_WRITE_FAILED'
+    );
   }
 }
+
+// Mutasi registri menggunakan upsertRegistryEntryAtomic (LUA_UPSERT_ADMIN_REGISTRY_SCRIPT) — tidak lagi menimpa seluruh array.
 
 function generateOfficialLicenseCode(prefix, seed) {
   const validPrefixes = ['RG26', 'RS26', 'RC26', 'GM26', 'SK26', 'GP26', 'SP26', 'SL26'];
@@ -384,7 +394,15 @@ export default async function handler(req, res) {
     const body = typeof req.body === 'string' ? safeParseJson(req.body) : req.body || {};
     const adminPin = String(body.adminPin || req.headers?.['x-admin-pin'] || '').trim();
 
-    if (!verifyAdminPin(adminPin)) {
+    const pinCheck = evaluateAdminPinCheck(adminPin);
+    if (!pinCheck.configured) {
+      return res.status(503).json({
+        ok: false,
+        reason: 'ADMIN_PIN_NOT_CONFIGURED',
+        message: 'Konfigurasi PIN Admin server belum tersedia.',
+      });
+    }
+    if (!pinCheck.valid) {
       await recordFailedAdminAttempt(req);
       return res.status(403).json({
         ok: false,
@@ -728,8 +746,7 @@ export default async function handler(req, res) {
           updatedAt: nowIso,
         });
 
-        currentRegistry.unshift(resellerItem);
-        await saveRegistryToRedis(currentRegistry);
+        await upsertRegistryEntryAtomic(resellerItem);
 
         if (cleanPaymentRef) {
           await saveResellerPaymentRefRecord(cleanPaymentRef, {
@@ -945,10 +962,8 @@ export default async function handler(req, res) {
         });
 
         created.push(customerItem);
-        currentRegistry.unshift(customerItem);
+        await upsertRegistryEntryAtomic(customerItem);
       }
-
-      await saveRegistryToRedis(currentRegistry);
 
       return {
         ok: true,
@@ -1322,7 +1337,18 @@ export default async function handler(req, res) {
             updatedAt: nowIso,
           };
 
-          await saveSeatRecordToRedis(cleanCode, nextSeat);
+          const seatLockKey =
+            (Array.isArray(lockKeys)
+              ? lockKeys.find((k) => String(k).endsWith(`:SEAT:${cleanCode}`))
+              : null) || lockKeys?.[0];
+          const nextFenceToken = Math.max(fenceToken || 0, Number(existingSeat?.fenceToken) || 0);
+          nextSeat.fenceToken = nextFenceToken;
+
+          await saveSeatRecordToRedis(cleanCode, nextSeat, {
+            lockKey: seatLockKey,
+            ownerToken,
+            expectedFenceToken: nextFenceToken,
+          });
           if (regItem) {
             regItem.customerId = customerId;
             regItem.workspaceGeneration = genTransition.workspaceGeneration;
@@ -1333,13 +1359,13 @@ export default async function handler(req, res) {
             regItem.lifecycleState = nextLifecycle;
             regItem.renewalHistory = nextRenewalHistory;
             regItem.updatedAt = nowIso;
-            await saveRegistryToRedis(currentRegistry);
+            await upsertRegistryEntryAtomic(regItem);
           }
 
           await saveCustomerRenewalRefRecord(cleanRenewalRef, auditEntry, {
-            lockKey: lockKeys?.[0],
+            lockKey: seatLockKey,
             ownerToken,
-            expectedFenceToken: fenceToken,
+            expectedFenceToken: nextFenceToken,
           });
 
           return {
@@ -1379,7 +1405,8 @@ export default async function handler(req, res) {
               message: `Masa berlaku pelanggan ${cleanCode} diperpanjang 365 hari mulai waktu server perpanjangan (${nowIso}) hingga ${newExpiresAt} (Rp0 biaya ke reseller).`,
             },
           };
-        }
+        },
+        { fenceNamespace: `SEAT:${cleanCode}` }
       );
     }
 
@@ -1437,8 +1464,8 @@ export default async function handler(req, res) {
         defaultMaxSeats = 2;
         entitlementType = 'regular_annual';
         renewalRequired = true;
-        effectiveExpiresAt =
-          expiresAt || new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
+        // Kebijakan 365 hari: masa aktif dimulai saat perangkat pertama diaktivasi, kecuali admin menentukan eksplisit.
+        effectiveExpiresAt = expiresAt || null;
       } else if (planType === 'solo') {
         prefix = 'SL26';
         tier = 'guru';
@@ -1465,7 +1492,6 @@ export default async function handler(req, res) {
       const finalMaxSeats = customMaxSeats || defaultMaxSeats;
       const nowIso = new Date().toISOString();
       const created = [];
-      const currentRegistry = await getRegistryFromRedis();
 
       for (let i = 0; i < count; i++) {
         const entropy =
@@ -1492,7 +1518,8 @@ export default async function handler(req, res) {
           status: 'belum_aktif',
           lifecycleState: 'paid',
           activatedAt: null,
-          ...(effectiveExpiresAt ? { expiresAt: effectiveExpiresAt, explicitExpiresAt: Boolean(expiresAt) } : {}),
+          expiresAt: effectiveExpiresAt ?? null,
+          explicitExpiresAt: Boolean(expiresAt),
         };
 
         // Simpan catatan kursi awal ke asesmerdeka:seats:v1:<CODE>
@@ -1511,15 +1538,14 @@ export default async function handler(req, res) {
           devices: [],
           lifecycleState: 'paid',
           activatedAt: null,
-          ...(effectiveExpiresAt ? { expiresAt: effectiveExpiresAt, explicitExpiresAt: Boolean(expiresAt) } : {}),
+          expiresAt: effectiveExpiresAt ?? null,
+          explicitExpiresAt: Boolean(expiresAt),
           updatedAt: nowIso,
         });
 
         created.push(licenseItem);
-        currentRegistry.unshift(licenseItem);
+        await upsertRegistryEntryAtomic(licenseItem);
       }
-
-      await saveRegistryToRedis(currentRegistry);
 
       return res.status(200).json({
         ok: true,
@@ -1627,7 +1653,7 @@ export default async function handler(req, res) {
         if (regItem.teacherSeats) regItem.teacherSeats = {};
         regItem.status = 'belum_aktif';
         regItem.lifecycleState = 'paid';
-        await saveRegistryToRedis(currentRegistry);
+        await upsertRegistryEntryAtomic(regItem);
       }
 
       return res.status(200).json({
@@ -1714,7 +1740,7 @@ export default async function handler(req, res) {
         regItem.teacherSeats = seatRecord.teacherSeats;
         regItem.status = nextUsedSeats > 0 ? 'aktif' : 'belum_aktif';
         regItem.updatedAt = nowIso;
-        await saveRegistryToRedis(currentRegistry);
+        await upsertRegistryEntryAtomic(regItem);
       }
 
       return res.status(200).json({
@@ -1828,7 +1854,7 @@ export default async function handler(req, res) {
           if (cleanReason) regItem.suspensionReason = cleanReason;
           if (existingAudit.length > 0) regItem.statusAuditLog = existingAudit;
           regItem.updatedAt = nowIso;
-          await saveRegistryToRedis(currentRegistry);
+          await upsertRegistryEntryAtomic(regItem);
         }
         return res.status(200).json({
           ok: true,
@@ -1899,7 +1925,7 @@ export default async function handler(req, res) {
           regItem.suspensionReason = null;
           regItem.statusAuditLog = existingAudit;
           regItem.updatedAt = nowIso;
-          await saveRegistryToRedis(currentRegistry);
+          await upsertRegistryEntryAtomic(regItem);
         }
         return res.status(200).json({
           ok: true,
@@ -2018,13 +2044,6 @@ export default async function handler(req, res) {
         const freshEnv = isStagingLicenseCode(cleanCode)
           ? 'staging'
           : freshSeat?.environment || freshRegItem?.environment || 'production';
-        const isRegularAnnualFresh = Boolean(
-          targetPrefix === 'RG26' ||
-            freshSeat?.entitlementType === 'regular_annual' ||
-            freshSeat?.planType === 'regular_annual' ||
-            freshRegItem?.entitlementType === 'regular_annual' ||
-            freshRegItem?.planType === 'regular_annual'
-        );
 
         const renewalNowMs = Date.now();
         const renewalNowIso = new Date(renewalNowMs).toISOString();
@@ -2037,12 +2056,8 @@ export default async function handler(req, res) {
         const isBeforeExpiry = !Number.isNaN(prevExpiryMs) && prevExpiryMs > renewalNowMs;
         const renewalMode = isBeforeExpiry ? 'before_expiry' : 'after_expiry';
 
-        // Kebijakan terbaru: paket tahunan (RG26 / regular_annual) selalu dihitung dari timestamp server saat renewal.
-        const newExpiresAt = isRegularAnnualFresh
-          ? new Date(renewalNowMs + ONE_YEAR_MS).toISOString()
-          : typeof body.expiresAt === 'string' && body.expiresAt.trim()
-          ? body.expiresAt.trim()
-          : new Date(renewalNowMs + ONE_YEAR_MS).toISOString();
+        // Kebijakan terbaru: seluruh lisensi berjangka (RG26 maupun legacy) selalu dihitung dari timestamp server UTC saat renewal.
+        const newExpiresAt = new Date(renewalNowMs + ONE_YEAR_MS).toISOString();
 
         const genTransition = computeRenewalGenerationTransition(freshSeat);
         const customerId =
@@ -2057,31 +2072,34 @@ export default async function handler(req, res) {
           : Array.isArray(freshRegItem?.renewalHistory)
           ? [...freshRegItem.renewalHistory]
           : [];
-        const shouldRecordAudit = Boolean(isRegularAnnualFresh || cleanRenewalRef);
         const resolvedRef = cleanRenewalRef || `DIRECT-${cleanCode}-${renewalNowMs}`;
-        const auditEntry = shouldRecordAudit
-          ? {
-              renewalRef: resolvedRef,
-              licenseCode: cleanCode,
-              customerId,
-              workspaceGeneration: genTransition.workspaceGeneration,
-              workspaceCleanupState: genTransition.workspaceCleanupState,
-              retentionDeadline,
-              customerRef: requestedCustomerRef || String(freshRegItem?.label || cleanCode).trim(),
-              requestedCustomerRef,
-              resellerOwnerId: null,
-              resellerOwnerCode: null,
-              previousExpiresAt,
-              newExpiresAt,
-              renewalMode,
-              renewedAt: renewalNowIso,
-              actor,
-              reason: cleanReason,
-              validityDaysAdded: 365,
-              fenceToken,
-            }
-          : null;
-        const nextRenewalHistory = auditEntry ? [...existingHistory, auditEntry] : existingHistory;
+        const auditEntry = {
+          renewalRef: resolvedRef,
+          licenseCode: cleanCode,
+          customerId,
+          workspaceGeneration: genTransition.workspaceGeneration,
+          workspaceCleanupState: genTransition.workspaceCleanupState,
+          retentionDeadline,
+          customerRef: requestedCustomerRef || String(freshRegItem?.label || cleanCode).trim(),
+          requestedCustomerRef,
+          resellerOwnerId: null,
+          resellerOwnerCode: null,
+          previousExpiresAt,
+          newExpiresAt,
+          renewalMode,
+          renewedAt: renewalNowIso,
+          actor,
+          reason: cleanReason,
+          validityDaysAdded: 365,
+          fenceToken,
+        };
+        const nextRenewalHistory = [...existingHistory, auditEntry];
+
+        const seatLockKey =
+          (Array.isArray(lockKeys)
+            ? lockKeys.find((k) => String(k).endsWith(`:SEAT:${cleanCode}`))
+            : null) || lockKeys?.[0];
+        const nextFenceToken = Math.max(fenceToken || 0, Number(freshSeat?.fenceToken) || 0);
 
         const nextSeat = {
           ...(freshSeat || {}),
@@ -2098,13 +2116,14 @@ export default async function handler(req, res) {
           retentionDeadline,
           renewedAt: renewalNowIso,
           lifecycleState: nextLifecycle,
-          ...(nextRenewalHistory.length > 0 ? { renewalHistory: nextRenewalHistory } : {}),
+          renewalHistory: nextRenewalHistory,
+          fenceToken: nextFenceToken,
           updatedAt: renewalNowIso,
         };
         await saveSeatRecordToRedis(cleanCode, nextSeat, {
-          lockKey: lockKeys?.[0],
+          lockKey: seatLockKey,
           ownerToken,
-          expectedFenceToken: Math.max(fenceToken || 0, Number(freshSeat?.fenceToken) || 0),
+          expectedFenceToken: nextFenceToken,
         });
         if (freshRegItem) {
           freshRegItem.customerId = customerId;
@@ -2114,18 +2133,16 @@ export default async function handler(req, res) {
           freshRegItem.retentionDeadline = retentionDeadline;
           freshRegItem.renewedAt = renewalNowIso;
           freshRegItem.lifecycleState = nextLifecycle;
-          if (nextRenewalHistory.length > 0) {
-            freshRegItem.renewalHistory = nextRenewalHistory;
-          }
+          freshRegItem.renewalHistory = nextRenewalHistory;
           freshRegItem.updatedAt = renewalNowIso;
-          await saveRegistryToRedis(freshRegistry);
+          await upsertRegistryEntryAtomic(freshRegItem);
         }
 
         if (cleanRenewalRef && auditEntry) {
           await saveCustomerRenewalRefRecord(cleanRenewalRef, auditEntry, {
-            lockKey: lockKeys?.[0],
+            lockKey: seatLockKey,
             ownerToken,
-            expectedFenceToken: fenceToken,
+            expectedFenceToken: nextFenceToken,
           });
         }
 
@@ -2150,7 +2167,7 @@ export default async function handler(req, res) {
             message: `Masa berlaku lisensi ${cleanCode} berhasil diperpanjang 365 hari mulai ${renewalNowIso} hingga ${newExpiresAt}.`,
           },
         };
-      });
+      }, { fenceNamespace: `SEAT:${cleanCode}` });
 
       return res.status(renewResult.status).json(renewResult.payload);
     }
@@ -2188,11 +2205,12 @@ export default async function handler(req, res) {
       await revokeLicenseInRedis(cleanCode);
 
       // 3. Hapus dari registri dan tandai terhapus agar master seeds tidak memunculkan kembali
-      const currentRegistry = await getRegistryFromRedis();
-      const nextRegistry = currentRegistry
-        .filter((l) => l.code !== cleanCode)
-        .concat([{ code: cleanCode, deleted: true, environment: deletedEnv }]);
-      await saveRegistryToRedis(nextRegistry);
+      await upsertRegistryEntryAtomic({
+        code: cleanCode,
+        deleted: true,
+        environment: deletedEnv,
+        updatedAt: new Date().toISOString(),
+      });
 
       return res.status(200).json({
         ok: true,
@@ -2227,6 +2245,26 @@ export default async function handler(req, res) {
       message: `Aksi '${action}' tidak dikenal.`,
     });
   } catch (error) {
+    if (error instanceof RedisUnavailableError || error?.name === 'RedisUnavailableError' || error?.statusCode === 503) {
+      return res.status(503).json({
+        ok: false,
+        redisUnavailable: true,
+        reason: error?.reason || 'REDIS_UNAVAILABLE',
+        message: error?.message || 'Layanan penyimpanan server sementara tidak tersedia.',
+      });
+    }
+    if (
+      error instanceof FencedWriteConflictError ||
+      error instanceof LockContentionError ||
+      error?.statusCode === 409
+    ) {
+      return res.status(409).json({
+        ok: false,
+        conflict: true,
+        reason: error?.reason || 'CONFLICT',
+        message: error?.message || 'Terjadi konflik pembaruan data. Silakan coba lagi.',
+      });
+    }
     if (error?.statusCode === 403 || error?.reason === 'PRODUCTION_BACKFILL_BLOCKED') {
       return res.status(403).json({
         ok: false,
@@ -2236,7 +2274,8 @@ export default async function handler(req, res) {
     }
     return res.status(500).json({
       ok: false,
-      message: error?.message || 'Terjadi kesalahan pada server.',
+      reason: 'INTERNAL_SERVER_ERROR',
+      message: 'Terjadi kesalahan internal pada server.',
     });
   }
 }

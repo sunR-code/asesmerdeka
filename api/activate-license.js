@@ -11,6 +11,7 @@ import {
   applyCleanupIndexDirectiveLocal,
   syncCleanupIndexInRedis,
   registerRetentionRuntimeDefaults,
+  fetchWithTimeout,
 } from './_lib/workspaceRetention.js';
 
 export {
@@ -892,6 +893,191 @@ export function getRedisCredentials() {
   return { url: '', token: '', configured: false, source: null };
 }
 
+export function assertRedisConfiguredForProduction(creds = getRedisCredentials()) {
+  if (!creds || !creds.configured) {
+    if (resolveLicenseRuntimeEnvironment() === 'production') {
+      throw new RedisUnavailableError(
+        'Konfigurasi Redis Production belum tersedia. Operasi ditolak (fail-closed) demi melindungi integritas data.',
+        'REDIS_NOT_CONFIGURED_IN_PRODUCTION'
+      );
+    }
+  }
+  return creds;
+}
+
+const STRICT_LOCAL_FALLBACK_HASH_36 = '2ID3PNQBIO';
+const STRICT_LOCAL_FALLBACK_SHA256 = '1b088972675a71586edd3702980f4228826fbb266e8b0efd2e06ab57faf18a8c';
+export const localResetSeatsRateLimitStore = new Map();
+const MAX_RESET_PIN_ATTEMPTS = 5;
+const RESET_PIN_LOCKOUT_MS = 15 * 60 * 1000;
+
+export function clearResetSeatsRateLimitStore() {
+  localResetSeatsRateLimitStore.clear();
+}
+
+export function isStrictAdminPinRuntime() {
+  const runtimeEnv = resolveLicenseRuntimeEnvironment();
+  const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+  return runtimeEnv !== 'local' || nodeEnv === 'production' || Boolean(process.env.VERCEL);
+}
+
+function timingSafeSha256Equals(aStr, bStr) {
+  const digestA = crypto.createHash('sha256').update(String(aStr), 'utf8').digest();
+  const digestB = crypto.createHash('sha256').update(String(bStr), 'utf8').digest();
+  return digestA.length === digestB.length && crypto.timingSafeEqual(digestA, digestB);
+}
+
+export function evaluateAdminPinCheck(pin) {
+  const strict = isStrictAdminPinRuntime();
+  const envPin = String(
+    strict ? process.env.ADMIN_PIN || '' : process.env.ADMIN_PIN || process.env.VITE_ADMIN_PIN || ''
+  ).trim();
+
+  if (strict && !envPin) {
+    return { configured: false, valid: false, reason: 'ADMIN_PIN_NOT_CONFIGURED' };
+  }
+
+  if (!pin || typeof pin !== 'string') {
+    return { configured: true, valid: false, reason: 'INVALID_ADMIN_PIN' };
+  }
+  const cleanPin = pin.trim();
+  if (cleanPin.length < 4) {
+    return { configured: true, valid: false, reason: 'INVALID_ADMIN_PIN' };
+  }
+
+  if (envPin) {
+    const valid = timingSafeSha256Equals(cleanPin, envPin);
+    return { configured: true, valid, reason: valid ? 'OK' : 'INVALID_ADMIN_PIN' };
+  }
+
+  // Fallback lokal non-Vercel dev/test ONLY (dilarang di production/preview/unknown/VERCEL)
+  const hash36 = computeHash36(`ADMIN_KEYGEN_V1:${cleanPin}:MERDEKA_SALT_2026`);
+  if (hash36 === STRICT_LOCAL_FALLBACK_HASH_36) {
+    return { configured: true, valid: true, reason: 'OK_LOCAL_DEV' };
+  }
+  try {
+    const inputSha = crypto.createHash('sha256').update(cleanPin).digest('hex');
+    const a = Buffer.from(inputSha, 'hex');
+    const b = Buffer.from(STRICT_LOCAL_FALLBACK_SHA256, 'hex');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return { configured: true, valid: true, reason: 'OK_LOCAL_DEV' };
+    }
+  } catch {
+    // ignore
+  }
+  return { configured: true, valid: false, reason: 'INVALID_ADMIN_PIN' };
+}
+
+function hasAdminPinInQueryString(req) {
+  if (req?.query && Object.prototype.hasOwnProperty.call(req.query, 'adminPin')) {
+    return true;
+  }
+  if (typeof req?.url === 'string' && req.url.includes('?')) {
+    try {
+      const parsedUrl = new URL(req.url, 'http://localhost');
+      return parsedUrl.searchParams.has('adminPin');
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function resolveResetSeatsRlKey(req) {
+  const fwd = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+  const remote = String(req?.socket?.remoteAddress || req?.ip || 'local').trim();
+  const clientIp = fwd || remote || 'local';
+  return `asesmerdeka:admin:rl:reset_seats:v1:${clientIp}`;
+}
+
+async function checkResetSeatsRateLimit(req) {
+  const key = resolveResetSeatsRlKey(req);
+  const now = Date.now();
+  const creds = assertRedisConfiguredForProduction(getRedisCredentials());
+  let entry = null;
+
+  if (!creds.configured) {
+    entry = localResetSeatsRateLimitStore.get(key) || null;
+  } else {
+    let res;
+    try {
+      res = await fetchWithTimeout(`${creds.url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${creds.token}` },
+      });
+    } catch {
+      throw new RedisUnavailableError(
+        'Layanan pembatasan percobaan reset kursi tidak tersedia.',
+        'REDIS_RATE_LIMIT_UNAVAILABLE'
+      );
+    }
+    if (!res || !res.ok) {
+      throw new RedisUnavailableError(
+        'Layanan pembatasan percobaan reset kursi tidak tersedia.',
+        'REDIS_RATE_LIMIT_UNAVAILABLE'
+      );
+    }
+    const data = await res.json().catch(() => null);
+    if (!data || data.error) {
+      throw new RedisUnavailableError(
+        'Layanan pembatasan percobaan reset kursi tidak tersedia.',
+        'REDIS_RATE_LIMIT_UNAVAILABLE'
+      );
+    }
+    if (data.result) {
+      try {
+        entry = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
+      } catch {
+        entry = null;
+      }
+    }
+  }
+
+  if (entry && entry.attempts >= MAX_RESET_PIN_ATTEMPTS && now < Number(entry.resetAt || 0)) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((Number(entry.resetAt) - now) / 1000));
+    return { allowed: false, retryAfterSeconds };
+  }
+  return { allowed: true };
+}
+
+async function recordResetSeatsFailure(req) {
+  const key = resolveResetSeatsRlKey(req);
+  const now = Date.now();
+  const prev = localResetSeatsRateLimitStore.get(key);
+  const attempts = prev && now < prev.resetAt ? prev.attempts + 1 : 1;
+  const resetAt = prev && now < prev.resetAt ? prev.resetAt : now + RESET_PIN_LOCKOUT_MS;
+  const record = { attempts, resetAt };
+  localResetSeatsRateLimitStore.set(key, record);
+
+  const creds = getRedisCredentials();
+  if (creds.configured) {
+    const ttlSec = Math.max(60, Math.ceil((resetAt - now) / 1000));
+    await fetchWithTimeout(
+      `${creds.url.replace(/\/$/, '')}/set/${encodeURIComponent(key)}?EX=${ttlSec}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${creds.token}`,
+          'Content-Type': 'text/plain;charset=utf-8',
+        },
+        body: JSON.stringify(record),
+      }
+    ).catch(() => null);
+  }
+}
+
+async function clearResetSeatsFailure(req) {
+  const key = resolveResetSeatsRlKey(req);
+  localResetSeatsRateLimitStore.delete(key);
+  const creds = getRedisCredentials();
+  if (creds.configured) {
+    await fetchWithTimeout(`${creds.url.replace(/\/$/, '')}/del/${encodeURIComponent(key)}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${creds.token}` },
+    }).catch(() => null);
+  }
+}
+
 export class FencedWriteConflictError extends Error {
   constructor(message = 'Lock transaksi telah kedaluwarsa atau didahului oleh proses yang lebih baru.', reason = 'STALE_LOCK_FENCE') {
     super(message);
@@ -1042,40 +1228,48 @@ for i = 1, #list do
   end
 end
 if foundIdx > 0 then
-  local target = list[foundIdx]
-  target.updatedAt = patch.updatedAt
-  if patch.label and patch.label ~= '' then target.label = patch.label end
-  if patch.planType and patch.planType ~= '' then target.planType = patch.planType end
-  if patch.tier and patch.tier ~= '' then target.tier = patch.tier end
-  if patch.activatedAt and patch.activatedAt ~= '' and (not target.activatedAt or target.activatedAt == cjson.null or target.activatedAt == '') then target.activatedAt = patch.activatedAt end
-  if patch.hasExpiresAt then target.expiresAt = patch.expiresAt end
-  if patch.transactionId and patch.transactionId ~= '' then target.transactionId = patch.transactionId end
-  if patch.teacherSeats then target.teacherSeats = patch.teacherSeats end
-  if patch.devices and type(patch.devices) == 'table' then
-    if type(target.devices) ~= 'table' then target.devices = {} end
-    for _, dev in ipairs(patch.devices) do
-      local exists = false
-      for _, exDev in ipairs(target.devices) do
-        if exDev == dev then exists = true break end
-      end
-      if not exists then
-        table.insert(target.devices, dev)
+  if patch.replaceEntry and type(patch.replaceEntry) == 'table' then
+    list[foundIdx] = patch.replaceEntry
+  else
+    local target = list[foundIdx]
+    target.updatedAt = patch.updatedAt
+    if patch.label and patch.label ~= '' then target.label = patch.label end
+    if patch.planType and patch.planType ~= '' then target.planType = patch.planType end
+    if patch.tier and patch.tier ~= '' then target.tier = patch.tier end
+    if patch.activatedAt and patch.activatedAt ~= '' and (not target.activatedAt or target.activatedAt == cjson.null or target.activatedAt == '') then target.activatedAt = patch.activatedAt end
+    if patch.hasExpiresAt then target.expiresAt = patch.expiresAt end
+    if patch.transactionId and patch.transactionId ~= '' then target.transactionId = patch.transactionId end
+    if patch.teacherSeats then target.teacherSeats = patch.teacherSeats end
+    if patch.devices and type(patch.devices) == 'table' then
+      if type(target.devices) ~= 'table' then target.devices = {} end
+      for _, dev in ipairs(patch.devices) do
+        local exists = false
+        for _, exDev in ipairs(target.devices) do
+          if exDev == dev then exists = true break end
+        end
+        if not exists then
+          table.insert(target.devices, dev)
+        end
       end
     end
+    target.usedSeats = patch.usedSeats
+    target.status = patch.status
+    target.lifecycleState = patch.lifecycleState
+    list[foundIdx] = target
   end
-  target.usedSeats = patch.usedSeats
-  target.status = patch.status
-  target.lifecycleState = patch.lifecycleState
-  list[foundIdx] = target
 else
-  table.insert(list, 1, patch.newEntry)
+  if patch.replaceEntry and type(patch.replaceEntry) == 'table' then
+    table.insert(list, 1, patch.replaceEntry)
+  else
+    table.insert(list, 1, patch.newEntry)
+  end
 end
 redis.call('SET', KEYS[1], cjson.encode(list))
 return {'OK'}
 `.trim();
 
 export async function evalRedisScript(script, keys = [], args = []) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     return { configured: false, result: null };
   }
@@ -1083,7 +1277,7 @@ export async function evalRedisScript(script, keys = [], args = []) {
   let res;
   try {
     const endpoint = url.replace(/\/$/, '');
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1124,6 +1318,12 @@ function buildRedisLockKey(name) {
 }
 
 function buildRedisFenceKey(names) {
+  const seatName = (Array.isArray(names) ? names : []).find((n) =>
+    String(n || '').trim().toUpperCase().startsWith('SEAT:')
+  );
+  if (seatName) {
+    return `asesmerdeka:fence:v1:${String(seatName).trim().toUpperCase()}`;
+  }
   const joined = names.join('|');
   return `asesmerdeka:fence:v1:${computeHash36(joined)}`;
 }
@@ -1169,7 +1369,7 @@ export async function withDistributedLock(lockNames, task, options = {}) {
     )
   ).sort();
 
-  const { configured } = getRedisCredentials();
+  const { configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     // Fallback dev/test lokal tanpa Redis: serialisasi dalam proses + fencing token lokal
     return withLocalMutexChain(normalizedNames, task);
@@ -1250,7 +1450,7 @@ export async function getSeatRecordFromRedis(cleanCode) {
 
 export async function saveSeatRecordToRedis(cleanCode, record, options = {}) {
   const key = buildSeatRedisKey(cleanCode);
-  const creds = getRedisCredentials();
+  const creds = assertRedisConfiguredForProduction(getRedisCredentials());
   const directive = computeCleanupIndexDirective(cleanCode, record);
   if (!creds.configured) {
     if (options.expectedFenceToken) {
@@ -1299,7 +1499,7 @@ export async function atomicSaveSeatRecordWithCas({
   nextRecord,
 }) {
   const key = buildSeatRedisKey(cleanCode);
-  const { configured } = getRedisCredentials();
+  const { configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   const directive = computeCleanupIndexDirective(cleanCode, nextRecord);
   if (!configured) {
     const existing = localSeatMemoryStore.get(key) || null;
@@ -1347,16 +1547,24 @@ export async function atomicSaveSeatRecordWithCas({
 
 export async function deleteSeatRecordFromRedis(cleanCode) {
   const key = buildSeatRedisKey(cleanCode);
-  const { url, token, configured } = getRedisCredentials();
+  const creds = assertRedisConfiguredForProduction(getRedisCredentials());
+  const { url, token, configured } = creds;
+  const zremDirective = {
+    action: 'ZREM',
+    member: String(cleanCode || '').trim().toUpperCase(),
+    scoreMs: null,
+    retentionDeadline: null,
+  };
   if (!configured) {
     localSeatMemoryStore.delete(key);
+    applyCleanupIndexDirectiveLocal(zremDirective);
     return;
   }
 
   let res;
   try {
     const endpoint = `${url.replace(/\/$/, '')}/del/${encodeURIComponent(key)}`;
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -1366,16 +1574,21 @@ export async function deleteSeatRecordFromRedis(cleanCode) {
   if (!res || !res.ok) {
     throw new RedisUnavailableError();
   }
+  try {
+    await syncCleanupIndexInRedis(creds, zremDirective);
+  } catch {
+    throw new RedisUnavailableError('Gagal menghapus entri indeks retensi workspace.');
+  }
 }
 
 async function fetchRedisJson(key) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) return { configured: false, value: null };
 
   let res;
   try {
     const endpoint = `${url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`;
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -1411,13 +1624,13 @@ async function fetchRedisJson(key) {
 }
 
 async function writeRedisJson(key, record) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) return false;
 
   let res;
   try {
     const endpoint = `${url.replace(/\/$/, '')}/set/${encodeURIComponent(key)}`;
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -2881,7 +3094,7 @@ export async function autoRegisterLicenseInAdminRegistry({
     }
   }
 
-  const { configured } = getRedisCredentials();
+  const { configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     applyRegistryUpdate(localLicenseRegistryStore);
     return;
@@ -3428,11 +3641,7 @@ export default async function handler(req, res) {
       }
 
       const resolvedExpiresAt =
-        seatClaim?.expiresAt !== undefined
-          ? seatClaim.expiresAt
-          : planSpec.planId === 'regular_annual'
-          ? new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString()
-          : null;
+        seatClaim?.expiresAt !== undefined ? seatClaim.expiresAt : null;
 
       return res.status(200).json({
         ok: true,
@@ -3453,6 +3662,12 @@ export default async function handler(req, res) {
         ...(seatClaim?.resellerId ? { resellerId: seatClaim.resellerId } : {}),
         ...(seatClaim?.resellerStatus ? { resellerStatus: seatClaim.resellerStatus } : {}),
         ...(resolvedExpiresAt !== undefined ? { expiresAt: resolvedExpiresAt } : {}),
+        ...(!seatClaim && planSpec.planId === 'regular_annual'
+          ? {
+              activationStartsValidity: true,
+              validityNote: 'Masa aktif 365 hari dimulai saat perangkat pertama diaktivasi.',
+            }
+          : {}),
         ...(seatClaim ? { usedSeats: seatClaim.usedSeats, maxSeats: seatClaim.maxSeats } : {}),
       });
     }
@@ -3642,37 +3857,90 @@ export default async function handler(req, res) {
 
     // Fitur Admin untuk me-reset daftar perangkat pada kode tertentu di Upstash Redis
     if (action === 'reset_seats') {
-      const adminPinHash = computeHash36(`ADMIN_KEYGEN_V1:${String(body.adminPin || '').trim()}:MERDEKA_SALT_2026`);
-      if (adminPinHash !== '2ID3PNQBIO') {
-        return res.status(403).json({ ok: false, message: 'PIN Admin tidak valid.' });
-      }
-      const prevRecord = await getSeatRecordFromRedis(rawCode);
-      const resetEnvCheck = validateLicenseEnvironmentBoundary(rawCode, prevRecord);
-      if (!resetEnvCheck.allowed) {
-        return res.status(resetEnvCheck.status || 403).json({
+      if (hasAdminPinInQueryString(req)) {
+        return res.status(400).json({
           ok: false,
-          forbiddenEnvironment: true,
-          reason: resetEnvCheck.reason,
-          message: resetEnvCheck.message,
+          reason: 'QUERY_PIN_FORBIDDEN',
+          message: 'PIN Admin tidak diizinkan melalui parameter URL. Gunakan header X-Admin-Pin atau body.',
         });
       }
-      const prefixFromCode = extractLicensePlanPrefix(rawCode);
-      const isSchoolReset = prefixFromCode === 'SK26' || prefixFromCode === 'SP26';
-      await saveSeatRecordToRedis(rawCode, {
-        ...(prevRecord || {}),
-        licenseCode: rawCode,
-        environment: isStagingLicenseCode(rawCode) ? 'staging' : prevRecord?.environment || 'production',
-        maxSeats: prevRecord?.maxSeats || (isSchoolReset ? 25 : 2),
-        devices: [],
-        ...(prevRecord?.teacherSeats ? { teacherSeats: {} } : {}),
-        usedSeats: 0,
-        lifecycleState: 'paid',
-        updatedAt: new Date().toISOString(),
-      });
-      return res.status(200).json({
-        ok: true,
-        message: `Daftar kunci perangkat untuk kode ${rawCode} berhasil di-reset di Cloud Redis.`,
-      });
+      const rlCheck = await checkResetSeatsRateLimit(req);
+      if (!rlCheck.allowed) {
+        res.setHeader('Retry-After', String(rlCheck.retryAfterSeconds));
+        return res.status(429).json({
+          ok: false,
+          rateLimited: true,
+          retryAfterSeconds: rlCheck.retryAfterSeconds,
+          message: `Terlalu banyak percobaan PIN Admin yang gagal. Coba lagi dalam ${rlCheck.retryAfterSeconds} detik.`,
+        });
+      }
+      const providedAdminPin = String(body.adminPin || req.headers?.['x-admin-pin'] || '').trim();
+      const pinCheck = evaluateAdminPinCheck(providedAdminPin);
+      if (!pinCheck.configured) {
+        return res.status(503).json({
+          ok: false,
+          reason: 'ADMIN_PIN_NOT_CONFIGURED',
+          message: 'Konfigurasi PIN Admin server belum tersedia.',
+        });
+      }
+      if (!pinCheck.valid) {
+        await recordResetSeatsFailure(req);
+        return res.status(403).json({ ok: false, message: 'PIN Admin tidak valid.' });
+      }
+      await clearResetSeatsFailure(req);
+
+      const resetOutcome = await withDistributedLock(
+        [`seat:${rawCode}`],
+        async ({ lockKeys, ownerToken, fenceToken }) => {
+          const prevRecord = await getSeatRecordFromRedis(rawCode);
+          const resetEnvCheck = validateLicenseEnvironmentBoundary(rawCode, prevRecord);
+          if (!resetEnvCheck.allowed) {
+            return {
+              status: resetEnvCheck.status || 403,
+              payload: {
+                ok: false,
+                forbiddenEnvironment: true,
+                reason: resetEnvCheck.reason,
+                message: resetEnvCheck.message,
+              },
+            };
+          }
+          const prefixFromCode = extractLicensePlanPrefix(rawCode);
+          const isSchoolReset = prefixFromCode === 'SK26' || prefixFromCode === 'SP26';
+          const nextFenceToken = Math.max(fenceToken || 0, Number(prevRecord?.fenceToken) || 0);
+          await saveSeatRecordToRedis(
+            rawCode,
+            {
+              ...(prevRecord || {}),
+              licenseCode: rawCode,
+              environment: isStagingLicenseCode(rawCode)
+                ? 'staging'
+                : prevRecord?.environment || 'production',
+              maxSeats: prevRecord?.maxSeats || (isSchoolReset ? 25 : 2),
+              devices: [],
+              ...(prevRecord?.teacherSeats ? { teacherSeats: {} } : {}),
+              usedSeats: 0,
+              lifecycleState: 'paid',
+              fenceToken: nextFenceToken,
+              updatedAt: new Date().toISOString(),
+            },
+            {
+              lockKey: lockKeys?.[0],
+              ownerToken,
+              expectedFenceToken: nextFenceToken,
+            }
+          );
+          return {
+            status: 200,
+            payload: {
+              ok: true,
+              message: `Daftar kunci perangkat untuk kode ${rawCode} berhasil di-reset di Cloud Redis.`,
+            },
+          };
+        },
+        { fenceNamespace: `SEAT:${rawCode}` }
+      );
+      return res.status(resetOutcome.status).json(resetOutcome.payload);
     }
 
     // Jika aktivasi mewajibkan bukti pembayaran (requirePaymentProof / invoiceId / orderId / transactionId), validasi dari Persistent Registry
@@ -3927,7 +4195,7 @@ export default async function handler(req, res) {
         verified: false,
         activated: false,
         redisUnavailable: true,
-        reason: 'REDIS_UNAVAILABLE',
+        reason: error?.reason || 'REDIS_UNAVAILABLE',
         message: error.message,
       });
     }
@@ -3969,8 +4237,8 @@ export default async function handler(req, res) {
       ok: false,
       verified: false,
       activated: false,
+      reason: 'INTERNAL_SERVER_ERROR',
       message: 'Terjadi kesalahan internal pada server saat memverifikasi lisensi.',
-      error: error?.message,
     });
   }
 }

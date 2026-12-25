@@ -388,6 +388,58 @@ function restoreLocalStorage(snapshot: Record<string, string>) {
   }
 }
 
+function installFakeRedisBackedByLocalStore(store: Map<string, unknown>) {
+  const prevUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const prevTok = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const prevFetch = globalThis.fetch;
+  process.env.UPSTASH_REDIS_REST_URL = 'https://task64-prod.upstash.test';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'task64-prod-token';
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = String(input);
+    if (urlStr.includes('/get/')) {
+      const k = decodeURIComponent(urlStr.split('/get/')[1].split('?')[0]);
+      const val = store.has(k) ? store.get(k) : null;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ result: val === null ? null : typeof val === 'string' ? val : JSON.stringify(val) }),
+      } as Response;
+    }
+    if (init?.method === 'POST' && init.body) {
+      const cmd = JSON.parse(String(init.body)) as unknown[];
+      if (String(cmd[0] || '').toUpperCase() === 'EVAL') {
+        const script = String(cmd[1] || '');
+        const numKeys = Number(cmd[2] || 1);
+        const key = String(cmd[3] || '');
+        const args = cmd.slice(3 + numKeys).map((v) => String(v ?? ''));
+        if (script.includes('ASESMERDEKA_RATE_LIMIT_V1')) {
+          return { ok: true, status: 200, json: async () => ({ result: [0, -1] }) } as Response;
+        }
+        if (script.includes('ASESMERDEKA_REGISTER_PENDING_CHUNKS_V1')) {
+          return { ok: true, status: 200, json: async () => ({ result: ['OK'] }) } as Response;
+        }
+        if (script.includes('STALE')) {
+          store.set(key, JSON.parse(args[1] || '{}'));
+          return { ok: true, status: 200, json: async () => ({ result: ['OK'] }) } as Response;
+        }
+        const nextObj = JSON.parse(args[1] || '{}');
+        store.set(key, nextObj);
+        return { ok: true, status: 200, json: async () => ({ result: ['OK', JSON.stringify(nextObj)] }) } as Response;
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({ result: 'OK' }) } as Response;
+  }) as typeof fetch;
+
+  return () => {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL;
+    else process.env.UPSTASH_REDIS_REST_URL = prevUrl;
+    if (prevTok === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    else process.env.UPSTASH_REDIS_REST_TOKEN = prevTok;
+  };
+}
+
 describe('Task 6.4 — Cloud Sync Security Hardening & Production Preflight', () => {
   let prevUrl: string | undefined;
   let prevToken: string | undefined;
@@ -600,29 +652,34 @@ describe('Task 6.4 — Cloud Sync Security Hardening & Production Preflight', ()
   it('4. Environment produksi dengan CLOUD_SYNC_PIN_PEPPER valid berfungsi normal & aman', async () => {
     process.env.VERCEL_ENV = 'production';
     process.env.CLOUD_SYNC_PIN_PEPPER = 'synthetic-production-32char-pepper-key-ok';
+    const restoreBridge = installFakeRedisBackedByLocalStore(localDevMemoryStore);
 
-    const license = licenseManager.computeSerialLicenseCode('PRODOK01');
-    const pushRes = await invokeCloudSyncApi({
-      action: 'push',
-      licenseCode: license,
-      deviceId: 'DEV-PROD-OK',
-      teacherId: 'GURU_PROD',
-      teacherPin: 'PROD-PIN-88',
-      baseRevision: 0,
-      entries: { kelas8: { mapel: 'Matematika' } },
-    });
-    expect(pushRes.statusCode).toBe(200);
-    expect(pushRes.body.revision).toBe(1);
+    try {
+      const license = licenseManager.computeSerialLicenseCode('PRODOK01');
+      const pushRes = await invokeCloudSyncApi({
+        action: 'push',
+        licenseCode: license,
+        deviceId: 'DEV-PROD-OK',
+        teacherId: 'GURU_PROD',
+        teacherPin: 'PROD-PIN-88',
+        baseRevision: 0,
+        entries: { kelas8: { mapel: 'Matematika' } },
+      });
+      expect(pushRes.statusCode).toBe(200);
+      expect(pushRes.body.revision).toBe(1);
 
-    const pullRes = await invokeCloudSyncApi({
-      action: 'pull',
-      licenseCode: license,
-      deviceId: 'DEV-PROD-OK',
-      teacherId: 'GURU_PROD',
-      teacherPin: 'PROD-PIN-88',
-    });
-    expect(pullRes.statusCode).toBe(200);
-    expect((pullRes.body.entries as Record<string, unknown>).kelas8).toEqual({ mapel: 'Matematika' });
+      const pullRes = await invokeCloudSyncApi({
+        action: 'pull',
+        licenseCode: license,
+        deviceId: 'DEV-PROD-OK',
+        teacherId: 'GURU_PROD',
+        teacherPin: 'PROD-PIN-88',
+      });
+      expect(pullRes.statusCode).toBe(200);
+      expect((pullRes.body.entries as Record<string, unknown>).kelas8).toEqual({ mapel: 'Matematika' });
+    } finally {
+      restoreBridge();
+    }
   });
 
   it('5. Migrasi dari legacy internal pepper ke CLOUD_SYNC_PIN_PEPPER baru & zero-downtime pepper rotation (PREVIOUS -> PRIMARY)', async () => {
@@ -641,58 +698,63 @@ describe('Task 6.4 — Cloud Sync Security Hardening & Production Preflight', ()
     });
     expect(legacyPush.statusCode).toBe(200);
 
-    // Transisi ke Produksi dengan CLOUD_SYNC_PIN_PEPPER v1
+    // Transisi ke Produksi dengan CLOUD_SYNC_PIN_PEPPER v1 + Redis Production terkonfigurasi
     process.env.VERCEL_ENV = 'production';
     const pepperV1 = 'synthetic-prod-pepper-v1-alpha-secret';
     process.env.CLOUD_SYNC_PIN_PEPPER = pepperV1;
+    const restoreBridge = installFakeRedisBackedByLocalStore(localDevMemoryStore);
 
-    const upgradedPull = await invokeCloudSyncApi({
-      action: 'pull',
-      licenseCode: license,
-      deviceId: 'DEV-ROTATE-1',
-      teacherId: 'GURU_MIGRASI',
-      teacherPin: 'PIN-WARISAN-99',
-    });
-    expect(upgradedPull.statusCode).toBe(200);
-    const key = `asesmerdeka:sync:v1:${license}:guru_GURU_MIGRASI`;
-    const recordAfterV1 = localDevMemoryStore.get(key) as Record<string, unknown>;
-    expect(recordAfterV1.pepperKid).toBe(getPepperKeyId(pepperV1));
+    try {
+      const upgradedPull = await invokeCloudSyncApi({
+        action: 'pull',
+        licenseCode: license,
+        deviceId: 'DEV-ROTATE-1',
+        teacherId: 'GURU_MIGRASI',
+        teacherPin: 'PIN-WARISAN-99',
+      });
+      expect(upgradedPull.statusCode).toBe(200);
+      const key = `asesmerdeka:sync:v1:${license}:guru_GURU_MIGRASI`;
+      const recordAfterV1 = localDevMemoryStore.get(key) as Record<string, unknown>;
+      expect(recordAfterV1.pepperKid).toBe(getPepperKeyId(pepperV1));
 
-    // B. Rotasi Pepper v1 -> v2 dengan CLOUD_SYNC_PIN_PEPPER_PREVIOUS (tanpa lockout guru)
-    const pepperV2 = 'synthetic-prod-pepper-v2-beta-secret-new';
-    process.env.CLOUD_SYNC_PIN_PEPPER_PREVIOUS = pepperV1;
-    process.env.CLOUD_SYNC_PIN_PEPPER = pepperV2;
+      // B. Rotasi Pepper v1 -> v2 dengan CLOUD_SYNC_PIN_PEPPER_PREVIOUS (tanpa lockout guru)
+      const pepperV2 = 'synthetic-prod-pepper-v2-beta-secret-new';
+      process.env.CLOUD_SYNC_PIN_PEPPER_PREVIOUS = pepperV1;
+      process.env.CLOUD_SYNC_PIN_PEPPER = pepperV2;
 
-    const wrongDuringRotation = await invokeCloudSyncApi({
-      action: 'pull',
-      licenseCode: license,
-      deviceId: 'DEV-ROTATE-1',
-      teacherId: 'GURU_MIGRASI',
-      teacherPin: 'PIN-SALAH-XX',
-    });
-    expect(wrongDuringRotation.statusCode).toBe(403);
+      const wrongDuringRotation = await invokeCloudSyncApi({
+        action: 'pull',
+        licenseCode: license,
+        deviceId: 'DEV-ROTATE-1',
+        teacherId: 'GURU_MIGRASI',
+        teacherPin: 'PIN-SALAH-XX',
+      });
+      expect(wrongDuringRotation.statusCode).toBe(403);
 
-    const rotatedPull = await invokeCloudSyncApi({
-      action: 'pull',
-      licenseCode: license,
-      deviceId: 'DEV-ROTATE-1',
-      teacherId: 'GURU_MIGRASI',
-      teacherPin: 'PIN-WARISAN-99',
-    });
-    expect(rotatedPull.statusCode).toBe(200);
-    const recordAfterV2 = localDevMemoryStore.get(key) as Record<string, unknown>;
-    expect(recordAfterV2.pepperKid).toBe(getPepperKeyId(pepperV2));
+      const rotatedPull = await invokeCloudSyncApi({
+        action: 'pull',
+        licenseCode: license,
+        deviceId: 'DEV-ROTATE-1',
+        teacherId: 'GURU_MIGRASI',
+        teacherPin: 'PIN-WARISAN-99',
+      });
+      expect(rotatedPull.statusCode).toBe(200);
+      const recordAfterV2 = localDevMemoryStore.get(key) as Record<string, unknown>;
+      expect(recordAfterV2.pepperKid).toBe(getPepperKeyId(pepperV2));
 
-    // Setelah guru login sekali saat masa transisi, CLOUD_SYNC_PIN_PEPPER_PREVIOUS dapat dihapus
-    delete process.env.CLOUD_SYNC_PIN_PEPPER_PREVIOUS;
-    const pullPostRotationCleanup = await invokeCloudSyncApi({
-      action: 'pull',
-      licenseCode: license,
-      deviceId: 'DEV-ROTATE-1',
-      teacherId: 'GURU_MIGRASI',
-      teacherPin: 'PIN-WARISAN-99',
-    });
-    expect(pullPostRotationCleanup.statusCode).toBe(200);
+      // Setelah guru login sekali saat masa transisi, CLOUD_SYNC_PIN_PEPPER_PREVIOUS dapat dihapus
+      delete process.env.CLOUD_SYNC_PIN_PEPPER_PREVIOUS;
+      const pullPostRotationCleanup = await invokeCloudSyncApi({
+        action: 'pull',
+        licenseCode: license,
+        deviceId: 'DEV-ROTATE-1',
+        teacherId: 'GURU_MIGRASI',
+        teacherPin: 'PIN-WARISAN-99',
+      });
+      expect(pullPostRotationCleanup.statusCode).toBe(200);
+    } finally {
+      restoreBridge();
+    }
   });
 
   it('6. Distributed Rate Limiting Redis persisten lintas 2 instance serverless & restart, TTL reset, dan degradasi aman saat Redis outage', async () => {

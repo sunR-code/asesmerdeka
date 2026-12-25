@@ -280,7 +280,12 @@ class DeterministicLuaRedis {
         const list = curRaw ? (JSON.parse(curRaw) as any[]) : [];
         const idx = list.findIndex((item) => item && item.code === patch.code);
         if (idx >= 0) {
-          list[idx] = { ...list[idx], ...patch };
+          list[idx] =
+            patch.replaceEntry && typeof patch.replaceEntry === 'object'
+              ? patch.replaceEntry
+              : { ...list[idx], ...patch };
+        } else if (patch.replaceEntry && typeof patch.replaceEntry === 'object') {
+          list.unshift(patch.replaceEntry);
         } else if (patch.newEntry) {
           list.unshift(patch.newEntry);
         }

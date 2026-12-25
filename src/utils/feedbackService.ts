@@ -251,7 +251,7 @@ export async function fetchFeedbackReports(
   }
 
   try {
-    const res = await fetch(`/api/feedback-reports?adminPin=${encodeURIComponent(cleanPin)}`, {
+    const res = await fetch('/api/feedback-reports', {
       method: 'GET',
       headers: {
         'x-admin-pin': cleanPin,
@@ -282,13 +282,10 @@ export async function fetchFeedbackReports(
       try {
         const syncRes = await syncOfflineReports(cleanPin);
         if (syncRes.syncedCount > 0) {
-          const reloadRes = await fetch(
-            `/api/feedback-reports?adminPin=${encodeURIComponent(cleanPin)}`,
-            {
-              method: 'GET',
-              headers: { 'x-admin-pin': cleanPin },
-            }
-          );
+          const reloadRes = await fetch('/api/feedback-reports', {
+            method: 'GET',
+            headers: { 'x-admin-pin': cleanPin },
+          });
           const reloadData = await reloadRes.json().catch(() => null);
           if (reloadRes.ok && reloadData?.ok && Array.isArray(reloadData.reports)) {
             reports = reloadData.reports;

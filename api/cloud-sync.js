@@ -16,6 +16,7 @@ import {
   buildSeatRedisKey,
   extractLicensePlanPrefix,
   getRedisCredentials,
+  assertRedisConfiguredForProduction,
   isLicenseExpired,
   isLicenseRevokedInRedis,
   isSchoolLicenseCodeServer,
@@ -36,6 +37,7 @@ import {
   localWorkspaceOwnedKeysStore,
   clearLocalRetentionStores,
   registerRetentionRuntimeDefaults,
+  fetchWithTimeout,
 } from './_lib/workspaceRetention.js';
 
 // Fallback memori lokal saat dijalankan pada environment dev lokal tanpa Redis
@@ -1133,7 +1135,7 @@ async function withWorkspaceLock(key, taskFn) {
 }
 
 async function redisGetJson(key) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     return {
       configured: false,
@@ -1144,7 +1146,7 @@ async function redisGetJson(key) {
   let res;
   try {
     const endpoint = `${url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`;
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1182,7 +1184,7 @@ async function redisGetJson(key) {
 }
 
 async function redisGetStoredJson(key, localStore) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     const raw = localStore.get(key) ?? null;
     if (!raw) return { configured: false, value: null };
@@ -1196,7 +1198,7 @@ async function redisGetStoredJson(key, localStore) {
   let res;
   try {
     const endpoint = `${url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`;
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1235,7 +1237,7 @@ async function redisGetStoredJson(key, localStore) {
 
 async function redisSetStoredJson(key, valueObj, ttlSeconds, localStore) {
   const serialized = JSON.stringify(valueObj);
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     localStore.set(key, serialized);
     return { configured: false };
@@ -1249,7 +1251,7 @@ async function redisSetStoredJson(key, valueObj, ttlSeconds, localStore) {
   let res;
   try {
     const endpoint = url.replace(/\/$/, '');
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1289,7 +1291,7 @@ async function redisSetStoredJson(key, valueObj, ttlSeconds, localStore) {
 
 async function redisDelStoredKeys(keys, localStore) {
   if (!Array.isArray(keys) || keys.length === 0) return;
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     for (const k of keys) localStore.delete(k);
     return;
@@ -1297,7 +1299,7 @@ async function redisDelStoredKeys(keys, localStore) {
 
   try {
     const endpoint = url.replace(/\/$/, '');
-    await fetch(endpoint, {
+    await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1781,7 +1783,7 @@ async function atomicWorkspaceCas({
     );
   }
 
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     const existingRecord = localDevMemoryStore.get(key) || null;
     const outcome = evaluateLocalCas({
@@ -1831,7 +1833,7 @@ async function atomicWorkspaceCas({
   let res;
   try {
     const endpoint = url.replace(/\/$/, '');
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -2221,14 +2223,14 @@ export function getRateLimitKey(req, cleanCode) {
 }
 
 async function executeRedisRateLimitOp(rateKey, op) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     return null;
   }
 
   try {
     const endpoint = url.replace(/\/$/, '');
-    const res = await fetch(endpoint, {
+    const res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -2658,7 +2660,7 @@ function buildSecurityMetadataFields(nextPinHash, activePepper, existingRecord, 
 }
 
 async function persistSecurityMetadataUpdate(key, originalRecord, updatedRecord) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     localDevMemoryStore.set(key, updatedRecord);
     return;
@@ -2667,7 +2669,7 @@ async function persistSecurityMetadataUpdate(key, originalRecord, updatedRecord)
   const expectedRev = getEffectiveRecordRevision(originalRecord);
   try {
     const endpoint = url.replace(/\/$/, '');
-    await fetch(endpoint, {
+    await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -3146,6 +3148,19 @@ export default async function handler(req, res) {
     const explicitTeacherId = String(body.teacherId || '').trim();
     const deviceId = String(body.deviceId || '').trim();
     const rateKey = getRateLimitKey(req, rawCode);
+
+    // Tolak pelanggaran batas environment lisensi (STG1 / STG2 di Production, dst.) sebelum menyentuh rate limiter Redis
+    if (rawCode) {
+      const preBoundary = validateLicenseEnvironmentBoundary(rawCode, null);
+      if (!preBoundary.allowed) {
+        return res.status(preBoundary.status || 403).json({
+          ok: false,
+          forbiddenEnvironment: true,
+          reason: preBoundary.reason,
+          message: preBoundary.message,
+        });
+      }
+    }
 
     const rateCheck = await checkAuthRateLimit(rateKey);
     if (rateCheck.limited) {
@@ -3986,11 +4001,16 @@ export default async function handler(req, res) {
       });
     }
 
-    if (error instanceof RedisUnavailableError) {
-      return res.status(error.statusCode).json({
+    if (
+      error instanceof RedisUnavailableError ||
+      error?.name === 'RedisUnavailableError' ||
+      error?.statusCode === 503
+    ) {
+      return res.status(error.statusCode || 503).json({
         ok: false,
-        cloudConfigured: true,
+        cloudConfigured: error?.reason !== 'REDIS_NOT_CONFIGURED_IN_PRODUCTION',
         redisUnavailable: true,
+        reason: error?.reason || 'REDIS_UNAVAILABLE',
         message: error.message,
       });
     }
