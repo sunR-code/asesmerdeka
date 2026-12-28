@@ -45,6 +45,9 @@ const PROTECTED_LOGICAL_PREFIXES = [
   'asesmerdeka:ratelimit:',
   'asesmerdeka:feedback_reports:',
   'asesmerdeka:staging:diagnostics:',
+  'asesmerdeka:lynkid:',
+  'asesmerdeka:marketplace:',
+  'asesmerdeka:activation:',
 ];
 
 export class CleanupIsolationError extends Error {

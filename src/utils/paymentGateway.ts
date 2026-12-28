@@ -953,3 +953,135 @@ export function verifyGatewayReceiptCode(
   }
   return act;
 }
+
+/**
+ * Mengambil URL checkout resmi Lynk.id untuk paket AsesMerdeka Personal / Mitra.
+ * Hanya mengizinkan protokol HTTPS yang valid; mengembalikan string kosong jika belum dikonfigurasi atau tidak aman.
+ */
+export function getLynkCheckoutUrl(planId: ActivePlanId, overrideUrl?: string): string {
+  const env = (import.meta as any)?.env || {};
+  const raw =
+    overrideUrl !== undefined
+      ? overrideUrl
+      : planId === 'reseller_one_time'
+      ? env.VITE_LYNK_MITRA_CHECKOUT_URL
+      : env.VITE_LYNK_PERSONAL_CHECKOUT_URL;
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || /\s/.test(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || !parsed.hostname) return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+export async function requestLynkOrderClaimOtp(
+  refId: string,
+  email: string
+): Promise<{
+  ok: boolean;
+  otpSent?: boolean;
+  recipientMasked?: string;
+  expiresInSeconds?: number;
+  reason?: string;
+  message: string;
+}> {
+  const cleanRef = String(refId || '').trim();
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanRef || !cleanEmail) {
+    return {
+      ok: false,
+      reason: 'INVALID_CLAIM_INPUT',
+      message: 'Nomor pesanan (Ref ID) dan email pembelian wajib diisi.',
+    };
+  }
+  try {
+    const res = await fetch('/api/activate-license', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'request_lynk_claim_otp',
+        refId: cleanRef,
+        email: cleanEmail,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data.ok),
+      otpSent: Boolean(data.otpSent),
+      recipientMasked: typeof data.recipientMasked === 'string' ? data.recipientMasked : undefined,
+      expiresInSeconds: typeof data.expiresInSeconds === 'number' ? data.expiresInSeconds : undefined,
+      reason: typeof data.reason === 'string' ? data.reason : undefined,
+      message:
+        typeof data.message === 'string' && data.message.trim()
+          ? data.message
+          : res.ok
+          ? 'Kode OTP berhasil dikirim ke email pembelian Anda.'
+          : 'Gagal mengirim kode OTP klaim pesanan.',
+    };
+  } catch {
+    return {
+      ok: false,
+      reason: 'NETWORK_ERROR',
+      message: 'Koneksi ke server sedang terganggu. Silakan coba beberapa saat lagi.',
+    };
+  }
+}
+
+export async function verifyLynkOrderClaimOtp(
+  refId: string,
+  email: string,
+  otpCode: string
+): Promise<{
+  ok: boolean;
+  claimed?: boolean;
+  licenseCode?: string;
+  planId?: string;
+  reason?: string;
+  message: string;
+}> {
+  const cleanRef = String(refId || '').trim();
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanOtp = String(otpCode || '').replace(/\s+/g, '');
+  if (!cleanRef || !cleanEmail || !/^\d{6}$/.test(cleanOtp)) {
+    return {
+      ok: false,
+      reason: 'INVALID_OTP_INPUT',
+      message: 'Nomor pesanan, email pembelian, dan kode OTP 6 digit wajib diisi.',
+    };
+  }
+  try {
+    const res = await fetch('/api/activate-license', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'verify_lynk_claim_otp',
+        refId: cleanRef,
+        email: cleanEmail,
+        otpCode: cleanOtp,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data.ok && data.licenseCode),
+      claimed: Boolean(data.claimed),
+      licenseCode: typeof data.licenseCode === 'string' ? data.licenseCode : undefined,
+      planId: typeof data.planId === 'string' ? data.planId : undefined,
+      reason: typeof data.reason === 'string' ? data.reason : undefined,
+      message:
+        typeof data.message === 'string' && data.message.trim()
+          ? data.message
+          : res.ok
+          ? 'Verifikasi OTP berhasil. Kode lisensi Anda siap diaktifkan.'
+          : 'Verifikasi kode OTP gagal.',
+    };
+  } catch {
+    return {
+      ok: false,
+      reason: 'NETWORK_ERROR',
+      message: 'Koneksi ke server sedang terganggu. Silakan coba beberapa saat lagi.',
+    };
+  }
+}
