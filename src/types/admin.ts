@@ -37,7 +37,7 @@ export interface CustomerRenewalAuditEntry {
   renewalRef: string;
   licenseCode: string;
   customerRef: string;
-  resellerOwnerId: string;
+  resellerOwnerId?: string | null;
   resellerOwnerCode?: string | null;
   previousExpiresAt?: string | null;
   newExpiresAt: string;

@@ -1900,23 +1900,47 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                               )}
                             </>
                           ) : (
-                            <button
-                              type="button"
-                              data-testid={`btn-open-renew-direct-${item.code}`}
-                              disabled={renewingCode === item.code}
-                              onClick={() => handleOpenRenewDirectModal(item)}
-                              title="Perpanjang Masa Aktif (+365 Hari dari jam server UTC)"
-                              className="btn btn-outline btn-sm"
-                              style={{
-                                padding: '5px 8px',
-                                fontSize: 11,
-                                color: '#1d4ed8',
-                                borderColor: '#bfdbfe',
-                                background: '#eff6ff',
-                              }}
-                            >
-                              {renewingCode === item.code ? '...' : 'Perpanjang'}
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                data-testid={`btn-open-renew-direct-${item.code}`}
+                                disabled={renewingCode === item.code}
+                                onClick={() => handleOpenRenewDirectModal(item)}
+                                title="Perpanjang Masa Aktif (+365 Hari dari jam server UTC)"
+                                className="btn btn-outline btn-sm"
+                                style={{
+                                  padding: '5px 8px',
+                                  fontSize: 11,
+                                  color: '#1d4ed8',
+                                  borderColor: '#bfdbfe',
+                                  background: '#eff6ff',
+                                }}
+                              >
+                                {renewingCode === item.code ? '...' : 'Perpanjang'}
+                              </button>
+                              {item.renewalHistory && item.renewalHistory.length > 0 && (
+                                <button
+                                  type="button"
+                                  data-testid={`btn-open-audit-direct-${item.code}`}
+                                  onClick={() => setAuditModalLicense(item)}
+                                  title="Lihat Riwayat Perpanjangan Lisensi"
+                                  className="btn btn-outline btn-sm"
+                                  style={{
+                                    padding: '5px 8px',
+                                    fontSize: 11,
+                                    color: '#475569',
+                                    borderColor: '#cbd5e1',
+                                    background: '#f8fafc',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                  }}
+                                >
+                                  <History size={12} />
+                                  <span>Audit</span>
+                                </button>
+                              )}
+                            </>
                           )}
 
                           {/* Reset Kunci Perangkat */}
@@ -2549,8 +2573,17 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
         </div>
       )}
 
-      {/* Modal Jejak Audit Status Reseller */}
-      {auditModalLicense && (
+      {/* Modal Jejak Audit Status Reseller & Riwayat Perpanjangan Lisensi */}
+      {auditModalLicense && (() => {
+        const isAuditResellerCustomer =
+          auditModalLicense.entitlementType === 'reseller_customer' ||
+          auditModalLicense.planType === 'reseller_customer';
+        const isAuditResellerAccount = Boolean(
+          auditModalLicense.resellerRights ||
+            auditModalLicense.planType === 'reseller' ||
+            auditModalLicense.entitlementType === 'reseller_entitlement'
+        );
+        return (
         <div
           role="dialog"
           aria-modal="true"
@@ -2593,10 +2626,11 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                 </div>
                 <div>
                   <h3 style={{ fontSize: 15.5, fontWeight: 800, color: '#0f172a', margin: 0 }}>
-                    {auditModalLicense.entitlementType === 'reseller_customer' ||
-                    auditModalLicense.planType === 'reseller_customer'
+                    {isAuditResellerCustomer
                       ? `Riwayat Perpanjangan Pelanggan (${auditModalLicense.code})`
-                      : `Jejak Audit Reseller (${auditModalLicense.code})`}
+                      : isAuditResellerAccount
+                      ? `Jejak Audit Reseller (${auditModalLicense.code})`
+                      : `Riwayat Perpanjangan Lisensi (${auditModalLicense.code})`}
                   </h3>
                   <p style={{ fontSize: 11.5, color: 'var(--text-muted)', margin: '2px 0 0 0' }}>
                     {auditModalLicense.label}
@@ -2617,8 +2651,7 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
               </button>
             </div>
 
-            {auditModalLicense.entitlementType === 'reseller_customer' ||
-            auditModalLicense.planType === 'reseller_customer' ? (
+            {isAuditResellerCustomer ? (
               <>
                 <div
                   style={{
@@ -2707,7 +2740,7 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                   </div>
                 )}
               </>
-            ) : (
+            ) : isAuditResellerAccount ? (
               <>
                 <div
                   style={{
@@ -2784,10 +2817,92 @@ export const AdminLicenseTab: React.FC<AdminLicenseTabProps> = ({ adminPin }) =>
                   </div>
                 )}
               </>
+            ) : (
+              <div data-testid="audit-direct-renewal-modal" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div
+                  style={{
+                    background: '#eff6ff',
+                    border: '1px solid #bfdbfe',
+                    borderRadius: 8,
+                    padding: '10px 12px',
+                    fontSize: 11.5,
+                    color: '#1e3a8a',
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                    gap: 6,
+                  }}
+                >
+                  <div>
+                    <strong>Aktivasi Pertama:</strong>{' '}
+                    {auditModalLicense.activatedAt
+                      ? formatDate(auditModalLicense.activatedAt)
+                      : 'Belum diaktivasi'}
+                  </div>
+                  <div>
+                    <strong>Akhir Masa Aktif:</strong>{' '}
+                    {auditModalLicense.expiresAt
+                      ? formatDate(auditModalLicense.expiresAt)
+                      : 'Belum aktif (365 hari saat aktivasi)'}
+                  </div>
+                  <div>
+                    <strong>Total Perpanjangan:</strong>{' '}
+                    <strong>{auditModalLicense.renewalHistory?.length ?? 0}</strong>
+                  </div>
+                </div>
+
+                {auditModalLicense.renewalHistory && auditModalLicense.renewalHistory.length > 0 ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {[...auditModalLicense.renewalHistory].reverse().map((entry, idx) => (
+                      <div
+                        key={`${entry.renewalRef}-${idx}`}
+                        style={{
+                          border: '1px solid #e2e8f0',
+                          borderRadius: 8,
+                          padding: '10px 12px',
+                          background: '#ffffff',
+                          fontSize: 12,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                          <strong style={{ color: '#0f172a' }}>
+                            Ref: <span style={{ fontFamily: 'monospace' }}>{entry.renewalRef}</span>{' '}
+                            <span style={{ fontWeight: 600, color: '#1d4ed8' }}>
+                              ({entry.renewalMode === 'before_expiry' ? 'Sebelum Kedaluwarsa (+365d dari Waktu Server)' : 'Setelah Kedaluwarsa (+365d dari Waktu Server)'})
+                            </span>
+                          </strong>
+                          <span style={{ fontSize: 11, color: '#64748b' }}>
+                            {formatDate(entry.renewedAt)}
+                          </span>
+                        </div>
+                        <div style={{ color: '#334155', fontSize: 11.5 }}>
+                          <strong>Masa Aktif:</strong>{' '}
+                          {entry.previousExpiresAt ? formatDate(entry.previousExpiresAt) : 'Belum aktif'}{' '}
+                          → <strong>{formatDate(entry.newExpiresAt)}</strong>
+                        </div>
+                        <div style={{ color: '#334155' }}>
+                          <strong>Alasan:</strong> {entry.reason}
+                        </div>
+                        <div style={{ fontSize: 11, color: '#64748b', display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                          <span>Aktor: {entry.actor}</span>
+                          {entry.customerRef && <span>Customer Ref: {entry.customerRef}</span>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 12, color: '#64748b', padding: '12px 0' }}>
+                    Belum ada riwayat perpanjangan tercatat pada lisensi ini.
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Modal Perpanjangan Pelanggan Reseller (Admin-Assisted • Server Clock • Rp0 Biaya) */}
       {renewCustomerModalLicense && (() => {

@@ -442,6 +442,21 @@ describe('Fase 3 — Task 14.5J & 14.5H-Addendum: Copy, Legal Documents, 409/410
           newExpiresAt: '2027-12-25T00:00:00.000Z',
           expiresAt: '2027-12-25T00:00:00.000Z',
           renewedAt: '2026-12-25T00:00:00.000Z',
+          renewalHistory: [
+            {
+              renewalRef: 'RNW-DIR-FASE3-001',
+              licenseCode: 'ASM-RG26-DIR1-0001-AAAA',
+              customerRef: 'Ibu Uji',
+              resellerOwnerId: null,
+              previousExpiresAt: '2026-12-01T00:00:00.000Z',
+              newExpiresAt: '2027-12-25T00:00:00.000Z',
+              renewalMode: 'after_expiry',
+              renewedAt: '2026-12-25T00:00:00.000Z',
+              actor: 'admin',
+              reason: 'Konfirmasi transfer perpanjangan tahunan',
+              validityDaysAdded: 365,
+            },
+          ],
           message: 'Masa berlaku lisensi berhasil diperpanjang 365 hari.',
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -455,6 +470,8 @@ describe('Fase 3 — Task 14.5J & 14.5H-Addendum: Copy, Legal Documents, 409/410
 
     expect(res.ok).toBe(true);
     expect(res.renewalRef).toBe('RNW-DIR-FASE3-001');
+    expect(res.renewalHistory).toHaveLength(1);
+    expect(res.renewalHistory?.[0].renewalRef).toBe('RNW-DIR-FASE3-001');
     expect(capturedBodies).toHaveLength(1);
     expect(capturedBodies[0].action).toBe('renew_license');
     expect(capturedBodies[0].renewalRef).toBe('RNW-DIR-FASE3-001');
@@ -469,6 +486,9 @@ describe('Fase 3 — Task 14.5J & 14.5H-Addendum: Copy, Legal Documents, 409/410
     expect(adminTabSrc).toContain('data-testid="renew-direct-license-modal"');
     expect(adminTabSrc).toContain('data-testid="input-direct-renewal-ref"');
     expect(adminTabSrc).toContain('data-testid="input-direct-renewal-reason"');
+    expect(adminTabSrc).toContain('btn-open-audit-direct-');
+    expect(adminTabSrc).toContain('audit-direct-renewal-modal');
+    expect(adminTabSrc).toContain('Riwayat Perpanjangan Lisensi');
     expect(adminTabSrc).toContain('WIB (${utcTime} UTC)');
     expect(adminTabSrc).not.toContain('const nextYearIso =');
   });

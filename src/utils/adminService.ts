@@ -685,6 +685,7 @@ export async function renewAdminLicense(
   newExpiresAt?: string;
   renewalRef?: string;
   renewedAt?: string;
+  renewalHistory?: CustomerRenewalAuditEntry[];
   conflict?: boolean;
   errorKind?: AdminApiErrorKind;
   message: string;
@@ -732,6 +733,7 @@ export async function renewAdminLicense(
     newExpiresAt?: string;
     renewalRef?: string;
     renewedAt?: string;
+    renewalHistory?: CustomerRenewalAuditEntry[];
     conflict?: boolean;
     message?: string;
   }>(cleanPin, requestBody, options);
@@ -744,6 +746,9 @@ export async function renewAdminLicense(
       item.expiresAt = resolvedExpiresAt;
       item.renewedAt = res.data.renewedAt || new Date().toISOString();
       item.lifecycleState = item.usedSeats > 0 ? 'active' : 'paid';
+      if (Array.isArray(res.data.renewalHistory)) {
+        item.renewalHistory = res.data.renewalHistory;
+      }
       saveStoredAdminLicenses(list);
     }
     return {
@@ -754,6 +759,7 @@ export async function renewAdminLicense(
       newExpiresAt: res.data.newExpiresAt || resolvedExpiresAt,
       renewalRef: res.data.renewalRef,
       renewedAt: res.data.renewedAt,
+      renewalHistory: res.data.renewalHistory,
       message: res.data.message || 'Masa berlaku lisensi berhasil diperpanjang.',
     };
   }
