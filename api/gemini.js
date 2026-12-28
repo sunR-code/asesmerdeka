@@ -96,7 +96,7 @@ export default async function handler(req, res) {
 
       if (!cleanCode || tier === 'free') {
         return res.status(403).json({
-          error: 'Fitur Generator AI memerlukan lisensi PRO atau Kolektif Sekolah yang aktif.',
+          error: 'Fitur Generator AI memerlukan lisensi AsesMerdeka yang aktif.',
           code: 'LICENSE_REQUIRED',
           valid: false,
         });
@@ -131,11 +131,32 @@ export default async function handler(req, res) {
         });
       }
 
-      if (seatRecord && (seatRecord.lifecycleState === 'suspended' || seatRecord.suspended)) {
+      if (
+        seatRecord &&
+        (seatRecord.lifecycleState === 'suspended' ||
+          seatRecord.suspended ||
+          seatRecord.resellerStatus === 'suspended')
+      ) {
         return res.status(403).json({
           error: 'Lisensi sedang ditangguhkan sementara.',
           code: 'LICENSE_SUSPENDED',
           suspended: true,
+          valid: false,
+        });
+      }
+
+      const geminiPrefix = extractLicensePlanPrefix(cleanCode);
+      if (
+        (geminiPrefix === 'RS26' || geminiPrefix === 'RC26') &&
+        (!seatRecord ||
+          (geminiPrefix === 'RS26' &&
+            (seatRecord.resellerRights !== true || seatRecord.entitlementType !== 'reseller_entitlement')) ||
+          (geminiPrefix === 'RC26' &&
+            (seatRecord.entitlementType !== 'reseller_customer' || !seatRecord.resellerOwnerId)))
+      ) {
+        return res.status(403).json({
+          error: 'Kode akses belum terdaftar atau belum diaktifkan. Hubungi Admin atau mitra tempat Anda membeli.',
+          code: 'LICENSE_INVALID',
           valid: false,
         });
       }
@@ -200,7 +221,7 @@ export default async function handler(req, res) {
       const requestedProTier = tier === 'pro' || tier === 'sekolah_pro';
       if (requestedProTier && !entitlement.isProEntitled) {
         return res.status(403).json({
-          error: 'Lisensi Basic tidak memiliki hak akses (entitlement) ke model/fitur PRO.',
+          error: 'Paket lisensi saat ini tidak mencakup akses ke model tingkat lanjut yang diminta.',
           code: 'TIER_ENTITLEMENT_MISMATCH',
           valid: false,
         });
@@ -212,7 +233,7 @@ export default async function handler(req, res) {
 
     if (!apiKey) {
       return res.status(503).json({
-        error: 'GEMINI_API_KEY belum dikonfigurasi di Environment Variables Vercel.',
+        error: 'Layanan AI server sementara belum dikonfigurasi. Hubungi Administrator aplikasi.',
         code: 'MISSING_SERVER_API_KEY',
       });
     }

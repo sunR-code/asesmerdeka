@@ -247,7 +247,12 @@ class SimpleRedisKV {
         const list = curRaw ? (JSON.parse(curRaw) as any[]) : [];
         const idx = list.findIndex((item) => item && item.code === patch.code);
         if (idx >= 0) {
-          list[idx] = { ...list[idx], ...patch };
+          list[idx] =
+            patch.replaceEntry && typeof patch.replaceEntry === 'object'
+              ? patch.replaceEntry
+              : { ...list[idx], ...patch };
+        } else if (patch.replaceEntry && typeof patch.replaceEntry === 'object') {
+          list.unshift(patch.replaceEntry);
         } else if (patch.newEntry) {
           list.unshift(patch.newEntry);
         }
@@ -359,7 +364,7 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
     expect(getMayarSchoolProductId()).toBe('');
 
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Guru Uji',
       buyerEmail: 'guru@sdn.sch.id',
@@ -385,7 +390,7 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
         onClose: () => {},
         quota: makeQuota(),
         onUpdateQuota: () => {},
-        initialWhatsAppModalPlanId: 'pro_individu',
+        initialWhatsAppModalPlanId: 'regular_annual',
       })
     );
     const adminSettingsHtml = renderToStaticMarkup(React.createElement(AdminSettingsTab));
@@ -524,10 +529,10 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
   });
 
   it('4. Checkout manual WhatsApp Admin tetap tersedia dan berfungsi penuh di UI', () => {
-    const waIndiv = buildAdminWhatsAppPurchaseUrl('pro_individu');
-    const waSekolah = buildAdminWhatsAppPurchaseUrl('pro_sekolah');
-    expect(waIndiv).toMatch(/^https:\/\/wa\.me\/6282114625243\?text=/);
-    expect(waSekolah).toMatch(/^https:\/\/wa\.me\/6282114625243\?text=/);
+    const waRegular = buildAdminWhatsAppPurchaseUrl('regular_annual');
+    const waReseller = buildAdminWhatsAppPurchaseUrl('reseller_one_time');
+    expect(waRegular).toMatch(/^https:\/\/wa\.me\/6282114625243\?text=/);
+    expect(waReseller).toMatch(/^https:\/\/wa\.me\/6282114625243\?text=/);
 
     const listHtml = renderToStaticMarkup(
       React.createElement(LicenseModal, {
@@ -537,11 +542,11 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
         onUpdateQuota: () => {},
       })
     );
-    expect(listHtml).toContain('Lisensi Guru Mandiri');
-    expect(listHtml).toContain('Rp 99.000');
-    expect(listHtml).toContain('Lisensi Kolektif Sekolah');
-    expect(listHtml).toContain('Rp 749.000');
-    expect(listHtml).toContain('Info Pembelian &amp; WhatsApp Admin');
+    expect(listHtml).toContain('AsesMerdeka Personal');
+    expect(listHtml).toContain('Rp149.000');
+    expect(listHtml).toContain('AsesMerdeka Mitra');
+    expect(listHtml).toContain('Rp999.000');
+    expect(listHtml).toContain('WhatsApp Admin resmi');
 
     const waModalHtml = renderToStaticMarkup(
       React.createElement(LicenseModal, {
@@ -549,7 +554,7 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
         onClose: () => {},
         quota: makeQuota(),
         onUpdateQuota: () => {},
-        initialWhatsAppModalPlanId: 'pro_sekolah',
+        initialWhatsAppModalPlanId: 'reseller_one_time',
       })
     );
     expect(waModalHtml).toContain('Pembelian Online Sementara Belum Tersedia');
@@ -561,7 +566,7 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
     const genOrderRes = await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_individu',
+        planId: 'regular_annual',
         invoiceId: 'INV-GEN-TASK13',
         deviceId: 'DEV-GEN-13',
         buyerName: 'Ibu Sari',
@@ -572,8 +577,8 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
     expect(genOrderRes.body.ok).toBe(true);
     expect(genOrderRes.body.order.status).toBe('pending_payment');
 
-    // Individu & Sekolah activations in production mode
-    process.env.VERCEL_ENV = 'production';
+    // Individu & Sekolah activations in local offline mode (Production requires configured Redis — tested in Task 14.5I)
+    delete process.env.VERCEL_ENV;
     const indivCode = computeSerialLicenseCode('INDIVREG13');
     const actIndiv = await invokeHandler(activateLicenseHandler, {
       body: { licenseCode: indivCode, deviceId: 'DEV-GURU-A' },

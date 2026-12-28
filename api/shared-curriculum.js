@@ -6,12 +6,18 @@
  */
 
 import {
+  extractLicensePlanPrefix,
   getRedisCredentials,
+  assertRedisConfiguredForProduction,
+  RedisUnavailableError,
+  getSeatRecordFromRedis,
+  isLicenseExpired,
   isLicenseRevokedInRedis,
   verifyInternalSerialOrDeviceCode,
   validateLicenseEnvironmentBoundary,
   resolveLicenseRuntimeEnvironment,
 } from './activate-license.js';
+import { fetchWithTimeout } from './_lib/workspaceRetention.js';
 import { OFFICIAL_SEEDED_LICENSES } from './officialSeeds.js';
 
 // Fallback in-memory store untuk lingkungan pengujian dan dev lokal tanpa Redis
@@ -181,50 +187,86 @@ function isAuthorizedLicense(code, deviceId) {
  * Helper untuk membaca data dari Redis atau Memory Store
  */
 async function fetchCurriculumFromStorage(key) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     return localSharedCurriculumStore.get(key) || null;
   }
 
   const endpoint = `${url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`;
+  let res;
   try {
-    const res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!res.ok) return localSharedCurriculumStore.get(key) || null;
-    const body = await res.json().catch(() => null);
-    if (!body || !body.result) return localSharedCurriculumStore.get(key) || null;
+  } catch {
+    throw new RedisUnavailableError(
+      'Gagal membaca Bank Referensi dari Redis.',
+      'REDIS_SHARED_CURRICULUM_READ_FAILED'
+    );
+  }
+  if (!res || !res.ok) {
+    throw new RedisUnavailableError(
+      'Gagal membaca Bank Referensi dari Redis.',
+      'REDIS_SHARED_CURRICULUM_READ_FAILED'
+    );
+  }
+  const body = await res.json().catch(() => null);
+  if (!body || body.error) {
+    throw new RedisUnavailableError(
+      'Respons Bank Referensi dari Redis tidak valid.',
+      'REDIS_SHARED_CURRICULUM_READ_FAILED'
+    );
+  }
+  if (!body.result) return null;
+  try {
     return typeof body.result === 'string' ? JSON.parse(body.result) : body.result;
   } catch {
-    return localSharedCurriculumStore.get(key) || null;
+    return null;
   }
 }
 
 /**
- * Helper untuk menyimpan data ke Redis dan Memory Store
+ * Helper untuk menyimpan data ke Redis atau Memory Store lokal non-produksi
  */
 async function saveCurriculumToStorage(key, data) {
-  localSharedCurriculumStore.set(key, data);
-
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
+    localSharedCurriculumStore.set(key, data);
     return { configured: false, ok: true };
   }
 
   const endpoint = `${url.replace(/\/$/, '')}/set/${encodeURIComponent(key)}`;
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'text/plain;charset=utf-8',
-    },
-    body: JSON.stringify(data),
-  });
+  let res;
+  try {
+    res = await fetchWithTimeout(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      body: JSON.stringify(data),
+    });
+  } catch {
+    throw new RedisUnavailableError(
+      'Gagal menyimpan draf Bank Referensi ke Redis.',
+      'REDIS_SHARED_CURRICULUM_WRITE_FAILED'
+    );
+  }
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Upstash Redis SET gagal (${res.status}): ${errText}`);
+  if (!res || !res.ok) {
+    throw new RedisUnavailableError(
+      'Gagal menyimpan draf Bank Referensi ke Redis.',
+      'REDIS_SHARED_CURRICULUM_WRITE_FAILED'
+    );
+  }
+
+  const body = await res.json().catch(() => null);
+  if (body && body.error) {
+    throw new RedisUnavailableError(
+      'Respons penyimpanan Bank Referensi dari Redis tidak valid.',
+      'REDIS_SHARED_CURRICULUM_WRITE_FAILED'
+    );
   }
 
   return { configured: true, ok: true };
@@ -344,6 +386,46 @@ export default async function handler(req, res) {
         });
       }
 
+      const sharedPlanPrefix = extractLicensePlanPrefix(cleanCode);
+      if (sharedPlanPrefix === 'RS26' || sharedPlanPrefix === 'RC26') {
+        const seatRecord = await getSeatRecordFromRedis(cleanCode);
+        const validServerEntitlement =
+          seatRecord &&
+          (sharedPlanPrefix === 'RS26'
+            ? seatRecord.resellerRights === true &&
+              seatRecord.entitlementType === 'reseller_entitlement'
+            : seatRecord.entitlementType === 'reseller_customer' &&
+              Boolean(seatRecord.resellerOwnerId));
+        if (!validServerEntitlement) {
+          return res.status(403).json({
+            ok: false,
+            reason:
+              sharedPlanPrefix === 'RS26'
+                ? 'RESELLER_ENTITLEMENT_NOT_AUTHORIZED'
+                : 'CUSTOMER_LICENSE_NOT_PROVISIONED',
+            message: 'Akses ditolak. Hak reseller atau lisensi pelanggan belum terdaftar di server.',
+          });
+        }
+        if (isLicenseExpired(seatRecord.expiresAt)) {
+          return res.status(403).json({
+            ok: false,
+            expired: true,
+            message: 'Masa berlaku lisensi telah berakhir.',
+          });
+        }
+        if (
+          seatRecord.suspended ||
+          seatRecord.lifecycleState === 'suspended' ||
+          seatRecord.resellerStatus === 'suspended'
+        ) {
+          return res.status(403).json({
+            ok: false,
+            suspended: true,
+            message: 'Lisensi sedang ditangguhkan oleh Administrator.',
+          });
+        }
+      }
+
       const sanitizedData = sanitizeCurriculumForSharing(data);
       const key = buildSharedCurriculumKey({
         type,
@@ -370,9 +452,18 @@ export default async function handler(req, res) {
       message: 'Metode HTTP tidak diizinkan. Gunakan GET atau POST.',
     });
   } catch (err) {
+    if (err instanceof RedisUnavailableError || err?.name === 'RedisUnavailableError' || err?.statusCode === 503) {
+      return res.status(503).json({
+        ok: false,
+        redisUnavailable: true,
+        reason: err?.reason || 'REDIS_UNAVAILABLE',
+        message: err?.message || 'Layanan Bank Referensi sementara tidak tersedia.',
+      });
+    }
     return res.status(500).json({
       ok: false,
-      message: err?.message || 'Terjadi kesalahan server internal pada /api/shared-curriculum.',
+      reason: 'INTERNAL_SERVER_ERROR',
+      message: 'Terjadi kesalahan server internal pada /api/shared-curriculum.',
     });
   }
 }

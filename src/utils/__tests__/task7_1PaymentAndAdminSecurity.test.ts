@@ -61,6 +61,7 @@ import {
 // @ts-expect-error serverless JS handler tested directly
 import activateLicenseHandler, {
   SERVER_PLAN_CATALOG,
+  generateOrderLicenseCodeServer,
   localLicenseRegistryStore,
   localPaymentOrderStore,
   localRevokedLicensesSet,
@@ -144,14 +145,21 @@ async function seedAuthorizedPaymentAuthority(params: {
   invoiceId: string;
   transactionId: string;
   licenseCode: string;
-  planId: 'pro_individu' | 'pro_sekolah';
+  planId: 'regular_annual' | 'reseller_one_time' | 'pro_individu' | 'pro_sekolah';
   amount: number;
   deviceId: string;
   buyerName?: string;
   buyerEmail: string;
 }) {
-  const planType = params.planId === 'pro_sekolah' ? 'sekolah' : 'individu';
-  const tier = planType === 'sekolah' ? 'sekolah' : 'guru';
+  const isReseller = params.planId === 'reseller_one_time';
+  const planType = isReseller
+    ? 'reseller'
+    : params.planId === 'regular_annual'
+    ? 'regular_annual'
+    : params.planId === 'pro_sekolah'
+    ? 'sekolah'
+    : 'individu';
+  const tier = isReseller ? 'reseller' : planType === 'sekolah' ? 'sekolah' : 'guru';
   const maxSeats = planType === 'sekolah' ? 25 : 2;
   const now = new Date().toISOString();
   await savePaymentOrderRecord(params.invoiceId, {
@@ -225,9 +233,9 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
   // PART A — ZERO-TRUST BROWSER CALLBACK SECURITY (SCENARIOS 1–5)
   // =========================================================================
   it('1. Browser mengirim status paid palsu ditolak tanpa aktivasi lisensi', () => {
-    const code = makeSerial('GM26', 'FAKEPAID1');
+    const code = generateOrderLicenseCodeServer('regular_annual', 'FAKEPAID1');
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Guru A',
       buyerEmail: 'gurua@sekolah.sch.id',
@@ -236,7 +244,7 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
 
     const res = applyPaymentGatewayCallback(session, {
       status: 'paid',
-      paidAmount: 99000,
+      paidAmount: 149000,
       licenseCode: code,
     });
 
@@ -248,9 +256,9 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
   });
 
   it('2. Browser mengirim transactionId palsu yang belum tercatat di server ditolak', () => {
-    const code = makeSerial('GM26', 'FAKETX2');
+    const code = generateOrderLicenseCodeServer('regular_annual', 'FAKETX2');
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Guru B',
       buyerEmail: 'gurub@sekolah.sch.id',
@@ -260,7 +268,7 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
     const res = applyPaymentGatewayCallback(session, {
       status: 'settled',
       transactionId: 'TXN-BROWSER-SPOOF-999',
-      paidAmount: 99000,
+      paidAmount: 149000,
       licenseCode: code,
     });
 
@@ -271,9 +279,9 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
   });
 
   it('3. Browser memanipulasi nominal paidAmount lebih rendah/berbeda dari server ditolak', async () => {
-    const code = makeSerial('GM26', 'TAMPERAMT3');
+    const code = generateOrderLicenseCodeServer('regular_annual', 'TAMPERAMT3');
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Guru C',
       buyerEmail: 'guruc@sekolah.sch.id',
@@ -284,8 +292,8 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
       invoiceId: session.invoiceId,
       transactionId: 'TXN-REAL-7103',
       licenseCode: code,
-      planId: 'pro_individu',
-      amount: 99000,
+      planId: 'regular_annual',
+      amount: 149000,
       deviceId: session.deviceId,
       buyerEmail: session.buyerEmail,
     });
@@ -304,46 +312,46 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
     expect(getUserQuota().tier).toBe('free');
   });
 
-  it('4. Browser memanipulasi kode paket (Individu -> Sekolah) pada session/kode ditolak', async () => {
-    const indivCode = makeSerial('GM26', 'PKG4A');
-    const schoolCode = makeSerial('SK26', 'PKG4B');
+  it('4. Browser memanipulasi kode paket (Biasa -> Reseller) pada session/kode ditolak', async () => {
+    const regularCode = generateOrderLicenseCodeServer('regular_annual', 'PKG4A');
+    const resellerCode = generateOrderLicenseCodeServer('reseller_one_time', 'PKG4B');
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Guru D',
       buyerEmail: 'gurud@sekolah.sch.id',
       deviceId: 'DEV-71-04',
     });
 
-    // Server mencatat transaksi sah Rp 99.000 untuk pro_individu
+    // Server mencatat transaksi sah Rp 149.000 untuk regular_annual
     await seedAuthorizedPaymentAuthority({
       invoiceId: session.invoiceId,
       transactionId: 'TXN-PKG-7104',
-      licenseCode: indivCode,
-      planId: 'pro_individu',
-      amount: 99000,
+      licenseCode: regularCode,
+      planId: 'regular_annual',
+      amount: 149000,
       deviceId: session.deviceId,
       buyerEmail: session.buyerEmail,
     });
 
-    // Penyerang mencoba mengubah session.planId menjadi pro_sekolah di DOM/JS
-    const tamperedSession = { ...session, planId: 'pro_sekolah' as const };
+    // Penyerang mencoba mengubah session.planId menjadi reseller_one_time di DOM/JS
+    const tamperedSession = { ...session, planId: 'reseller_one_time' as const };
     const tamperedRes = applyPaymentGatewayCallback(tamperedSession, {
       status: 'paid',
       transactionId: 'TXN-PKG-7104',
-      paidAmount: 99000,
-      licenseCode: schoolCode,
+      paidAmount: 149000,
+      licenseCode: resellerCode,
     });
     expect(tamperedRes.ok).toBe(false);
     expect(tamperedRes.activated).toBe(false);
     expect(tamperedRes.reason).toBe('PLAN_TAMPERED');
 
-    // Atau mencoba menyuplai kode SK26 pada transaksi GM26
+    // Atau mencoba menyuplai kode RS26 pada transaksi RG26
     const mismatchedCodeRes = applyPaymentGatewayCallback(session, {
       status: 'paid',
       transactionId: 'TXN-PKG-7104',
-      paidAmount: 99000,
-      licenseCode: schoolCode,
+      paidAmount: 149000,
+      licenseCode: resellerCode,
     });
     expect(mismatchedCodeRes.ok).toBe(false);
     expect(mismatchedCodeRes.activated).toBe(false);
@@ -351,9 +359,9 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
   });
 
   it('5. Browser mencoba memakai transactionId milik pengguna / perangkat lain ditolak', async () => {
-    const ownerCode = makeSerial('GM26', 'OWNER5');
+    const ownerCode = generateOrderLicenseCodeServer('regular_annual', 'OWNER5');
     const attackerSession = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Penyerang',
       buyerEmail: 'attacker@other.sch.id',
@@ -364,7 +372,7 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
     const victimOrder = await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_individu',
+        planId: 'regular_annual',
         invoiceId: 'INV-VICTIM-7105',
         deviceId: 'DEV-VICTIM-05',
         buyerEmail: 'victim@sdn.sch.id',
@@ -376,8 +384,8 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
       invoiceId: 'INV-VICTIM-7105',
       transactionId: 'TXN-VICTIM-7105',
       licenseCode: ownerCode,
-      planId: 'pro_individu',
-      amount: 99000,
+      planId: 'regular_annual',
+      amount: 149000,
       deviceId: 'DEV-VICTIM-05',
       buyerEmail: 'victim@sdn.sch.id',
     });
@@ -385,7 +393,7 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
     const stealRes = applyPaymentGatewayCallback(attackerSession, {
       status: 'paid',
       transactionId: 'TXN-VICTIM-7105',
-      paidAmount: 99000,
+      paidAmount: 149000,
       licenseCode: ownerCode,
     });
     expect(stealRes.ok).toBe(false);
@@ -516,7 +524,7 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
   // PART C — E2E SERVER-AUTHORITATIVE FLOW, POLLING & CONCURRENCY (14–17)
   // =========================================================================
   it('14. Alur Payment Authority generik: create_payment_order -> otorisasi server -> verifyPaymentOrderStatusOnline', async () => {
-    const code = makeSerial('GM26', 'FLOW14');
+    const code = generateOrderLicenseCodeServer('regular_annual', 'FLOW14');
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const body = init?.body ? JSON.parse(String(init.body)) : {};
       const mock = await invokeHandler(activateLicenseHandler, { body });
@@ -528,19 +536,19 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
     });
 
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Ibu Dewi',
       buyerEmail: 'dewi@smp1.sch.id',
       deviceId: 'DEV-FLOW-14',
     });
-    expect(session.baseAmount).toBe(SERVER_PLAN_CATALOG.pro_individu.price);
+    expect(session.baseAmount).toBe(SERVER_PLAN_CATALOG.regular_annual.price);
 
     // 1. Server creates authoritative order
     const orderRes = await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_individu',
+        planId: 'regular_annual',
         invoiceId: session.invoiceId,
         deviceId: session.deviceId,
         buyerName: session.buyerName,
@@ -555,8 +563,8 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
       invoiceId: session.invoiceId,
       transactionId: 'TXN-AUTH-14',
       licenseCode: code,
-      planId: 'pro_individu',
-      amount: ONE_TIME_PLANS.pro_individu.price,
+      planId: 'regular_annual',
+      amount: ONE_TIME_PLANS.regular_annual.price,
       deviceId: session.deviceId,
       buyerName: session.buyerName,
       buyerEmail: session.buyerEmail,
@@ -582,17 +590,17 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
     });
 
     const session = createPaymentInvoiceSession({
-      planId: 'pro_sekolah',
+      planId: 'reseller_one_time',
       methodId: 'va_bri',
-      buyerName: 'SMAN 2',
-      buyerEmail: 'tu@sman2.sch.id',
+      buyerName: 'Ibu Rina Reseller',
+      buyerEmail: 'rina@reseller.sch.id',
       deviceId: 'DEV-EARLY-15',
     });
 
     await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_sekolah',
+        planId: 'reseller_one_time',
         invoiceId: session.invoiceId,
         deviceId: session.deviceId,
         buyerEmail: session.buyerEmail,
@@ -607,7 +615,7 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
   });
 
   it('16. Status pembayaran di-refresh berulang kali tetap aman & idempoten sebelum dan sesudah konfirmasi server', async () => {
-    const code = makeSerial('GM26', 'POLL16');
+    const code = generateOrderLicenseCodeServer('regular_annual', 'POLL16');
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const body = init?.body ? JSON.parse(String(init.body)) : {};
       const mock = await invokeHandler(activateLicenseHandler, { body });
@@ -619,7 +627,7 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
     });
 
     const session = createPaymentInvoiceSession({
-      planId: 'pro_individu',
+      planId: 'regular_annual',
       methodId: 'qris',
       buyerName: 'Pak Hendra',
       buyerEmail: 'hendra@sdn.sch.id',
@@ -628,7 +636,7 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
     await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_individu',
+        planId: 'regular_annual',
         invoiceId: session.invoiceId,
         deviceId: session.deviceId,
         buyerEmail: session.buyerEmail,
@@ -647,8 +655,8 @@ describe('Task 7.1 — Payment Authorization & Admin Security (18 Scenarios)', (
       invoiceId: session.invoiceId,
       transactionId: 'TXN-POLL-16',
       licenseCode: code,
-      planId: 'pro_individu',
-      amount: 99000,
+      planId: 'regular_annual',
+      amount: 149000,
       deviceId: session.deviceId,
       buyerName: session.buyerName,
       buyerEmail: session.buyerEmail,

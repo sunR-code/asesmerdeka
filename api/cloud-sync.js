@@ -16,6 +16,7 @@ import {
   buildSeatRedisKey,
   extractLicensePlanPrefix,
   getRedisCredentials,
+  assertRedisConfiguredForProduction,
   isLicenseExpired,
   isLicenseRevokedInRedis,
   isSchoolLicenseCodeServer,
@@ -27,11 +28,29 @@ import {
   validateLicenseEnvironmentBoundary,
   verifyInternalSerialOrDeviceCode,
 } from './activate-license.js';
+import {
+  buildWorkspaceOwnedKeysRedisKey,
+  deriveCustomerIdFromLicenseCode,
+  normalizeWorkspaceGeneration,
+  registerPendingChunksBeforeWrite,
+  applyOwnershipCommitInJs,
+  localWorkspaceOwnedKeysStore,
+  clearLocalRetentionStores,
+  registerRetentionRuntimeDefaults,
+  fetchWithTimeout,
+} from './_lib/workspaceRetention.js';
 
 // Fallback memori lokal saat dijalankan pada environment dev lokal tanpa Redis
 export const localDevMemoryStore = new Map();
 export const localDevChunkStore = new Map();
 export const localDevStageStore = new Map();
+
+export { localWorkspaceOwnedKeysStore, clearLocalRetentionStores };
+
+registerRetentionRuntimeDefaults({
+  localSyncStore: localDevMemoryStore,
+  localChunkStore: localDevChunkStore,
+});
 
 // Sliding-window rate limiter untuk proteksi brute-force PIN Guru & lisensi
 export const authRateLimitStore = new Map();
@@ -136,6 +155,7 @@ export function clearLocalDevCloudSyncStore() {
   localDevMemoryStore.clear();
   localDevChunkStore.clear();
   localDevStageStore.clear();
+  clearLocalRetentionStores();
 }
 
 export function clearCloudSyncRateLimitStore() {
@@ -1048,13 +1068,22 @@ export function decodeEntriesFromCloudSyncServer(entries, workspaceContext) {
   return decoded;
 }
 
-function buildRedisWorkspaceKey(licenseCode, namespaceSegment, allowIndividualLegacyKey = false, legacyRawPin = '') {
+function buildRedisWorkspaceKey(
+  licenseCode,
+  namespaceSegment,
+  allowIndividualLegacyKey = false,
+  legacyRawPin = '',
+  workspaceGeneration = 1
+) {
   const cleanCode = sanitizeKeySegment(licenseCode);
   const cleanNamespace = sanitizeKeySegment(namespaceSegment || 'DEFAULT');
+  const gen = normalizeWorkspaceGeneration(workspaceGeneration);
+  const genPrefix = gen >= 2 ? `:gen_${gen}` : '';
+
   if (isSchoolSharedCode(cleanCode)) {
-    return `asesmerdeka:sync:v1:${cleanCode}:guru_${cleanNamespace}`;
+    return `asesmerdeka:sync:v1:${cleanCode}${genPrefix}:guru_${cleanNamespace}`;
   }
-  if (allowIndividualLegacyKey) {
+  if (gen === 1 && allowIndividualLegacyKey) {
     const cleanLegacyPin = sanitizeKeySegment(legacyRawPin || '');
     if (cleanLegacyPin && cleanLegacyPin !== 'DEFAULT') {
       return `asesmerdeka:sync:v1:${cleanCode}:pin_${cleanLegacyPin}`;
@@ -1062,8 +1091,8 @@ function buildRedisWorkspaceKey(licenseCode, namespaceSegment, allowIndividualLe
   }
   // Untuk Lisensi Guru Mandiri (Individu), ruang utama tetap :MAIN agar PIN benar-benar mengunci akses
   return cleanNamespace && cleanNamespace !== 'DEFAULT' && legacyRawPin === '__TEACHER_ID__'
-    ? `asesmerdeka:sync:v1:${cleanCode}:guru_${cleanNamespace}`
-    : `asesmerdeka:sync:v1:${cleanCode}:MAIN`;
+    ? `asesmerdeka:sync:v1:${cleanCode}${genPrefix}:guru_${cleanNamespace}`
+    : `asesmerdeka:sync:v1:${cleanCode}${genPrefix}:MAIN`;
 }
 
 // Skrip Lua atomik untuk migrasi teacherPinHash / ownerDevices pada saat pull tanpa mengubah revisi
@@ -1106,7 +1135,7 @@ async function withWorkspaceLock(key, taskFn) {
 }
 
 async function redisGetJson(key) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     return {
       configured: false,
@@ -1117,7 +1146,7 @@ async function redisGetJson(key) {
   let res;
   try {
     const endpoint = `${url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`;
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1155,7 +1184,7 @@ async function redisGetJson(key) {
 }
 
 async function redisGetStoredJson(key, localStore) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     const raw = localStore.get(key) ?? null;
     if (!raw) return { configured: false, value: null };
@@ -1169,7 +1198,7 @@ async function redisGetStoredJson(key, localStore) {
   let res;
   try {
     const endpoint = `${url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`;
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1208,7 +1237,7 @@ async function redisGetStoredJson(key, localStore) {
 
 async function redisSetStoredJson(key, valueObj, ttlSeconds, localStore) {
   const serialized = JSON.stringify(valueObj);
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     localStore.set(key, serialized);
     return { configured: false };
@@ -1222,7 +1251,7 @@ async function redisSetStoredJson(key, valueObj, ttlSeconds, localStore) {
   let res;
   try {
     const endpoint = url.replace(/\/$/, '');
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1262,7 +1291,7 @@ async function redisSetStoredJson(key, valueObj, ttlSeconds, localStore) {
 
 async function redisDelStoredKeys(keys, localStore) {
   if (!Array.isArray(keys) || keys.length === 0) return;
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     for (const k of keys) localStore.delete(k);
     return;
@@ -1270,7 +1299,7 @@ async function redisDelStoredKeys(keys, localStore) {
 
   try {
     const endpoint = url.replace(/\/$/, '');
-    await fetch(endpoint, {
+    await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1370,7 +1399,7 @@ async function hydrateWorkspaceRecord(baseKey, record) {
   };
 }
 
-async function prepareWorkspaceRecordForCas(baseKey, fullRecord) {
+async function prepareWorkspaceRecordForCas(baseKey, fullRecord, ownershipContext = null) {
   const entries = isPlainRecordServer(fullRecord.entries) ? fullRecord.entries : {};
   const rawSerialized = JSON.stringify(fullRecord);
   const rawBytes = Buffer.byteLength(rawSerialized, 'utf8');
@@ -1393,11 +1422,13 @@ async function prepareWorkspaceRecordForCas(baseKey, fullRecord) {
       storageFormat: 'inline',
       chunkCount: 0,
       totalUncompressedBytes: rawBytes,
+      activeChunks: [],
     };
   }
 
   const buckets = partitionEntriesForStorage(entries, TARGET_STORAGE_CHUNK_BYTES);
   const chunkRefs = [];
+  const preparedChunks = [];
 
   for (let idx = 0; idx < buckets.length; idx += 1) {
     const bucket = buckets[idx];
@@ -1424,12 +1455,14 @@ async function prepareWorkspaceRecordForCas(baseKey, fullRecord) {
       );
     }
 
-    await redisSetStoredJson(
-      buildWorkspaceChunkKey(baseKey, hash),
+    const chunkKey = buildWorkspaceChunkKey(baseKey, hash);
+    preparedChunks.push({
+      key: chunkKey,
+      hash,
       envelope,
-      0,
-      localDevChunkStore
-    );
+      uncompressedBytes: bucketBuf.length,
+      envelopeBytes,
+    });
 
     chunkRefs.push({
       index: idx,
@@ -1437,6 +1470,41 @@ async function prepareWorkspaceRecordForCas(baseKey, fullRecord) {
       keyCount: Object.keys(bucket).length,
       bytes: bucketBuf.length,
     });
+  }
+
+  if (ownershipContext && ownershipContext.ownedKeysKey) {
+    try {
+      await registerPendingChunksBeforeWrite({
+        creds: getRedisCredentials(),
+        ownedKeysKey: ownershipContext.ownedKeysKey,
+        payload: {
+          cleanLicenseCode: ownershipContext.cleanCode,
+          customerId: ownershipContext.customerId,
+          workspaceGeneration: ownershipContext.workspaceGeneration,
+          baseKey,
+          pendingRequestId: fullRecord.lastRequestId || '',
+          updatedAt: fullRecord.updatedAt,
+          candidateChunks: preparedChunks.map((ch) => ({
+            key: ch.key,
+            hash: ch.hash,
+            uncompressedBytes: ch.uncompressedBytes,
+            envelopeBytes: ch.envelopeBytes,
+          })),
+        },
+        localOwnedStore: localWorkspaceOwnedKeysStore,
+      });
+    } catch (err) {
+      throw new RedisUnavailableError(err?.statusCode || 503);
+    }
+  }
+
+  for (const item of preparedChunks) {
+    await redisSetStoredJson(
+      item.key,
+      item.envelope,
+      0,
+      localDevChunkStore
+    );
   }
 
   const { entries: _omitted, ...meta } = fullRecord;
@@ -1454,28 +1522,147 @@ async function prepareWorkspaceRecordForCas(baseKey, fullRecord) {
     storageFormat: 'chunked_v1',
     chunkCount: chunkRefs.length,
     totalUncompressedBytes: rawBytes,
+    activeChunks: preparedChunks.map((ch) => ({
+      key: ch.key,
+      hash: ch.hash,
+      uncompressedBytes: ch.uncompressedBytes,
+      envelopeBytes: ch.envelopeBytes,
+    })),
   };
 }
 
 // Atomic Compare-And-Set via Redis Lua EVAL:
 // KEYS[1] = workspaceKey
+// KEYS[2] = optional ownedKeysKey (untuk ownership tracking atomik)
 // ARGV[1] = expectedRevision ('-1' bila tidak dikirim klien)
 // ARGV[2] = nextRecordJson (revision sudah dihitung di JS sesuai expectedRevision + 1)
 // ARGV[3] = requestId (atau '')
 // ARGV[4] = contentHash
 // ARGV[5] = deviceId
+// ARGV[6] = optional ownershipCommitJson
 const LUA_ATOMIC_CAS_SCRIPT = `
+local function updateOwnedKeys(ownedKey, baseKey, commitRaw, oldRecord)
+  if not ownedKey or ownedKey == '' or not commitRaw or commitRaw == '' then
+    return
+  end
+  local okMeta, meta = pcall(cjson.decode, commitRaw)
+  if not okMeta or type(meta) ~= 'table' then
+    return
+  end
+  local doc = {
+    schemaVersion = 1,
+    cleanLicenseCode = meta.cleanLicenseCode or '',
+    customerId = meta.customerId or '',
+    workspaceGeneration = tonumber(meta.workspaceGeneration) or 1,
+    baseKeys = {},
+    chunkCatalog = {},
+    updatedAt = meta.updatedAt or ''
+  }
+  local ownedRaw = redis.call('GET', ownedKey)
+  if ownedRaw and ownedRaw ~= '' then
+    local okOwned, parsedOwned = pcall(cjson.decode, ownedRaw)
+    if okOwned and type(parsedOwned) == 'table' then
+      doc = parsedOwned
+      if type(doc.baseKeys) ~= 'table' then doc.baseKeys = {} end
+      if type(doc.chunkCatalog) ~= 'table' then doc.chunkCatalog = {} end
+    end
+  end
+  doc.cleanLicenseCode = meta.cleanLicenseCode or doc.cleanLicenseCode or ''
+  if meta.customerId and meta.customerId ~= '' then doc.customerId = meta.customerId end
+  doc.workspaceGeneration = tonumber(meta.workspaceGeneration) or tonumber(doc.workspaceGeneration) or 1
+  doc.updatedAt = meta.updatedAt or doc.updatedAt or ''
+
+  local activeSet = {}
+  local activeList = {}
+  if type(meta.activeChunks) == 'table' then
+    for _, ch in ipairs(meta.activeChunks) do
+      if type(ch) == 'table' and ch.key and ch.key ~= '' then
+        activeSet[ch.key] = true
+        table.insert(activeList, ch.key)
+      end
+    end
+  end
+
+  local prevBase = doc.baseKeys[baseKey]
+  if type(prevBase) == 'table' and type(prevBase.activeChunkKeys) == 'table' then
+    for _, oldK in ipairs(prevBase.activeChunkKeys) do
+      if type(oldK) == 'string' and oldK ~= '' and not activeSet[oldK] then
+        local cat = doc.chunkCatalog[oldK]
+        if type(cat) ~= 'table' then cat = {} end
+        cat.baseKey = baseKey
+        cat.state = 'previous_revision'
+        cat.supersededByRevision = tonumber(meta.revision) or 1
+        cat.updatedAt = meta.updatedAt or cat.updatedAt or ''
+        doc.chunkCatalog[oldK] = cat
+      end
+    end
+  end
+
+  if type(oldRecord) == 'table' and type(oldRecord.chunkRefs) == 'table' then
+    for _, ref in ipairs(oldRecord.chunkRefs) do
+      if type(ref) == 'table' and type(ref.hash) == 'string' and ref.hash ~= '' then
+        local refK = baseKey .. ':chk:' .. string.sub(ref.hash, 1, 16)
+        if not activeSet[refK] then
+          local cat = doc.chunkCatalog[refK]
+          if type(cat) ~= 'table' then cat = {} end
+          cat.baseKey = baseKey
+          cat.hash = ref.hash
+          if tonumber(ref.bytes) and not tonumber(cat.uncompressedBytes) then
+            cat.uncompressedBytes = tonumber(ref.bytes)
+          end
+          cat.state = 'previous_revision'
+          cat.supersededByRevision = tonumber(meta.revision) or 1
+          cat.updatedAt = meta.updatedAt or cat.updatedAt or ''
+          doc.chunkCatalog[refK] = cat
+        end
+      end
+    end
+  end
+
+  if type(meta.activeChunks) == 'table' then
+    for _, ch in ipairs(meta.activeChunks) do
+      if type(ch) == 'table' and ch.key and ch.key ~= '' then
+        local cat = doc.chunkCatalog[ch.key]
+        if type(cat) ~= 'table' then cat = {} end
+        cat.baseKey = baseKey
+        cat.hash = ch.hash or cat.hash or ''
+        cat.uncompressedBytes = tonumber(ch.uncompressedBytes) or tonumber(cat.uncompressedBytes) or 0
+        cat.envelopeBytes = tonumber(ch.envelopeBytes) or tonumber(cat.envelopeBytes) or 0
+        cat.state = 'active'
+        if not tonumber(cat.firstSeenRevision) then
+          cat.firstSeenRevision = tonumber(meta.revision) or 1
+        end
+        cat.lastReferencedRevision = tonumber(meta.revision) or 1
+        cat.pendingRequestId = ''
+        cat.updatedAt = meta.updatedAt or ''
+        doc.chunkCatalog[ch.key] = cat
+      end
+    end
+  end
+
+  doc.baseKeys[baseKey] = {
+    storageFormat = meta.storageFormat or 'inline',
+    lastRevision = tonumber(meta.revision) or 1,
+    updatedAt = meta.updatedAt or '',
+    activeChunkKeys = activeList
+  }
+  redis.call('SET', ownedKey, cjson.encode(doc))
+end
+
 local currentRaw = redis.call('GET', KEYS[1])
 local expectedRev = tonumber(ARGV[1])
 local reqId = ARGV[3] or ''
 local reqHash = ARGV[4] or ''
 local reqDevice = ARGV[5] or ''
+local ownedKey = KEYS[2] or ''
+local ownershipCommitRaw = ARGV[6] or ''
 
 if not currentRaw then
   if expectedRev ~= nil and expectedRev > 0 then
     return {'CONFLICT', '0', ''}
   end
   redis.call('SET', KEYS[1], ARGV[2])
+  updateOwnedKeys(ownedKey, KEYS[1], ownershipCommitRaw, nil)
   return {'OK', ARGV[2]}
 end
 
@@ -1485,16 +1672,23 @@ if not ok or type(current) ~= 'table' then
     return {'CONFLICT', '1', currentRaw}
   end
   redis.call('SET', KEYS[1], ARGV[2])
+  updateOwnedKeys(ownedKey, KEYS[1], ownershipCommitRaw, nil)
   return {'OK', ARGV[2]}
 end
 
 local currentRev = tonumber(current.revision) or 1
 
 if reqId ~= '' and current.lastRequestId == reqId then
+  if ownedKey ~= '' and ownershipCommitRaw ~= '' and not redis.call('GET', ownedKey) then
+    updateOwnedKeys(ownedKey, KEYS[1], ownershipCommitRaw, current)
+  end
   return {'IDEMPOTENT', tostring(currentRev), currentRaw}
 end
 
 if reqHash ~= '' and current.lastContentHash == reqHash and current.deviceId == reqDevice and (expectedRev == -1 or currentRev == expectedRev + 1) then
+  if ownedKey ~= '' and ownershipCommitRaw ~= '' and not redis.call('GET', ownedKey) then
+    updateOwnedKeys(ownedKey, KEYS[1], ownershipCommitRaw, current)
+  end
   return {'IDEMPOTENT', tostring(currentRev), currentRaw}
 end
 
@@ -1507,6 +1701,7 @@ elseif currentRev ~= expectedRev then
 end
 
 redis.call('SET', KEYS[1], ARGV[2])
+updateOwnedKeys(ownedKey, KEYS[1], ownershipCommitRaw, current)
 return {'OK', ARGV[2]}
 `.trim();
 
@@ -1570,6 +1765,8 @@ async function atomicWorkspaceCas({
   reqId,
   contentHash,
   deviceId,
+  ownedKeysKey = '',
+  ownershipCommitMeta = null,
 }) {
   const serialized = JSON.stringify(nextRecord);
   const serializedBytes = Buffer.byteLength(serialized, 'utf8');
@@ -1586,7 +1783,7 @@ async function atomicWorkspaceCas({
     );
   }
 
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     const existingRecord = localDevMemoryStore.get(key) || null;
     const outcome = evaluateLocalCas({
@@ -1599,14 +1796,44 @@ async function atomicWorkspaceCas({
     });
     if (outcome.status === 'OK') {
       localDevMemoryStore.set(key, nextRecord);
+      if (ownedKeysKey && ownershipCommitMeta) {
+        const nextOwnedDoc = applyOwnershipCommitInJs(
+          localWorkspaceOwnedKeysStore.get(ownedKeysKey) || null,
+          ownershipCommitMeta,
+          existingRecord
+        );
+        localWorkspaceOwnedKeysStore.set(ownedKeysKey, JSON.stringify(nextOwnedDoc));
+      }
+    } else if (
+      outcome.status === 'IDEMPOTENT' &&
+      ownedKeysKey &&
+      ownershipCommitMeta &&
+      !localWorkspaceOwnedKeysStore.has(ownedKeysKey)
+    ) {
+      const nextOwnedDoc = applyOwnershipCommitInJs(
+        null,
+        ownershipCommitMeta,
+        existingRecord
+      );
+      localWorkspaceOwnedKeysStore.set(ownedKeysKey, JSON.stringify(nextOwnedDoc));
     }
     return { configured: false, ...outcome };
   }
 
+  const luaKeys = ownedKeysKey && ownershipCommitMeta ? [key, ownedKeysKey] : [key];
+  const luaArgs = [
+    expectedRev === null ? '-1' : String(expectedRev),
+    serialized,
+    reqId || '',
+    contentHash || '',
+    deviceId || '',
+    ...(ownedKeysKey && ownershipCommitMeta ? [JSON.stringify(ownershipCommitMeta)] : []),
+  ];
+
   let res;
   try {
     const endpoint = url.replace(/\/$/, '');
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1615,13 +1842,9 @@ async function atomicWorkspaceCas({
       body: JSON.stringify([
         'EVAL',
         LUA_ATOMIC_CAS_SCRIPT,
-        '1',
-        key,
-        expectedRev === null ? '-1' : String(expectedRev),
-        serialized,
-        reqId || '',
-        contentHash || '',
-        deviceId || '',
+        String(luaKeys.length),
+        ...luaKeys,
+        ...luaArgs,
       ]),
     });
   } catch {
@@ -1798,7 +2021,34 @@ async function authorizeCloudSyncRequest(
     };
   }
 
-  if (seatRecord && isLicenseExpired(seatRecord.expiresAt)) {
+  const syncPlanPrefix = extractLicensePlanPrefix(cleanCode);
+  if (
+    (syncPlanPrefix === 'RS26' || syncPlanPrefix === 'RC26') &&
+    (!seatRecord ||
+      (syncPlanPrefix === 'RS26' &&
+        (seatRecord.resellerRights !== true || seatRecord.entitlementType !== 'reseller_entitlement')) ||
+      (syncPlanPrefix === 'RC26' &&
+        (seatRecord.entitlementType !== 'reseller_customer' || !seatRecord.resellerOwnerId)))
+  ) {
+    return {
+      authorized: false,
+      status: 403,
+      body: {
+        ok: false,
+        unauthorized: true,
+        reason:
+          syncPlanPrefix === 'RS26'
+            ? 'RESELLER_ENTITLEMENT_NOT_AUTHORIZED'
+            : 'CUSTOMER_LICENSE_NOT_PROVISIONED',
+        message:
+          syncPlanPrefix === 'RS26'
+            ? 'Hak reseller belum diaktifkan melalui otorisasi resmi server.'
+            : 'Lisensi pelanggan reseller belum terdaftar melalui provisioning resmi server.',
+      },
+    };
+  }
+
+  if (seatRecord && seatRecord.workspaceCleanupState !== 'cleaned' && isLicenseExpired(seatRecord.expiresAt)) {
     return {
       authorized: false,
       status: 403,
@@ -1808,12 +2058,17 @@ async function authorizeCloudSyncRequest(
         unauthorized: true,
         expiresAt: seatRecord.expiresAt,
         message:
-          'Masa berlaku lisensi telah berakhir. Sinkronisasi Awan dinonaktifkan sementara, namun data lokal Anda tetap aman.',
+          'Masa berlaku lisensi telah berakhir. Sinkronisasi Cloud dinonaktifkan sementara, namun data lokal Anda tetap aman.',
       },
     };
   }
 
-  if (seatRecord && (seatRecord.lifecycleState === 'suspended' || seatRecord.suspended)) {
+  if (
+    seatRecord &&
+    (seatRecord.lifecycleState === 'suspended' ||
+      seatRecord.suspended ||
+      seatRecord.resellerStatus === 'suspended')
+  ) {
     return {
       authorized: false,
       status: 403,
@@ -1907,7 +2162,13 @@ async function authorizeCloudSyncRequest(
     }
   }
 
-  return { authorized: true, cleanDev };
+  return {
+    authorized: true,
+    cleanDev,
+    workspaceGeneration: normalizeWorkspaceGeneration(seatRecord?.workspaceGeneration),
+    workspaceCleanupState: seatRecord?.workspaceCleanupState || 'active_or_retained',
+    customerId: seatRecord?.customerId || deriveCustomerIdFromLicenseCode(cleanCode),
+  };
 }
 
 function extractClientIp(req) {
@@ -1962,14 +2223,14 @@ export function getRateLimitKey(req, cleanCode) {
 }
 
 async function executeRedisRateLimitOp(rateKey, op) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     return null;
   }
 
   try {
     const endpoint = url.replace(/\/$/, '');
-    const res = await fetch(endpoint, {
+    const res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -2258,15 +2519,16 @@ async function resolveRecoveryDestinationKey({
   sunsetGate,
   explicitTeacherId,
   isSchool,
+  workspaceGeneration = 1,
 }) {
   if (!sunsetGate?.recoveryUsed) {
     return { ok: true, destinationKey: currentKey };
   }
   let candidateKey = currentKey;
   if (!isSchool && !explicitTeacherId && legacyIndividualKey && currentKey === legacyIndividualKey) {
-    candidateKey = buildRedisWorkspaceKey(rawCode, '', false, '');
+    candidateKey = buildRedisWorkspaceKey(rawCode, '', false, '', workspaceGeneration);
   } else if (isSchool && !explicitTeacherId && sunsetGate.hasNewPin && sunsetGate.nextNamespaceSegment) {
-    candidateKey = buildRedisWorkspaceKey(rawCode, sunsetGate.nextNamespaceSegment, false, '');
+    candidateKey = buildRedisWorkspaceKey(rawCode, sunsetGate.nextNamespaceSegment, false, '', workspaceGeneration);
   }
 
   if (!candidateKey || candidateKey === currentKey) {
@@ -2289,23 +2551,71 @@ async function resolveRecoveryDestinationKey({
   return { ok: true, destinationKey: candidateKey };
 }
 
-async function copyMigratedRecordToDestination(destinationKey, currentKey, record) {
+async function copyMigratedRecordToDestination(destinationKey, currentKey, record, ownershipContext = null) {
   if (!destinationKey || destinationKey === currentKey) return;
+  const copiedChunkPayloads = [];
   if (record?.storageFormat === 'chunked_v1' && Array.isArray(record.chunkRefs)) {
     for (const ref of record.chunkRefs) {
       if (!ref || typeof ref.hash !== 'string' || !ref.hash) continue;
       const suffix = ref.hash.slice(0, 16);
       const srcRes = await redisGetStoredJson(`${currentKey}:chk:${suffix}`, localDevChunkStore);
       if (srcRes.value) {
-        await redisSetStoredJson(
-          `${destinationKey}:chk:${suffix}`,
-          srcRes.value,
-          0,
-          localDevChunkStore
-        );
+        const destChunkKey = `${destinationKey}:chk:${suffix}`;
+        const envelopeBytes = Buffer.byteLength(JSON.stringify(srcRes.value), 'utf8');
+        copiedChunkPayloads.push({
+          destChunkKey,
+          envelope: srcRes.value,
+          meta: {
+            key: destChunkKey,
+            hash: ref.hash,
+            uncompressedBytes: Number(ref.bytes) || 0,
+            envelopeBytes,
+          },
+        });
       }
     }
   }
+
+  const activeChunks = copiedChunkPayloads.map((item) => item.meta);
+  if (ownershipContext?.ownedKeysKey && activeChunks.length > 0) {
+    await registerPendingChunksBeforeWrite({
+      creds: getRedisCredentials(),
+      ownedKeysKey: ownershipContext.ownedKeysKey,
+      payload: {
+        cleanLicenseCode: ownershipContext.cleanCode,
+        customerId: ownershipContext.customerId,
+        workspaceGeneration: ownershipContext.workspaceGeneration,
+        baseKey: destinationKey,
+        pendingRequestId: record?.lastRequestId || '',
+        updatedAt: record?.updatedAt || new Date().toISOString(),
+        candidateChunks: activeChunks,
+      },
+      localOwnedStore: localWorkspaceOwnedKeysStore,
+    });
+  }
+
+  for (const item of copiedChunkPayloads) {
+    await redisSetStoredJson(
+      item.destChunkKey,
+      item.envelope,
+      0,
+      localDevChunkStore
+    );
+  }
+
+  const ownershipCommitMeta = ownershipContext?.ownedKeysKey
+    ? {
+        cleanLicenseCode: ownershipContext.cleanCode,
+        customerId: ownershipContext.customerId,
+        workspaceGeneration: ownershipContext.workspaceGeneration,
+        baseKey: destinationKey,
+        storageFormat: record?.storageFormat || 'inline',
+        revision: Number(record?.revision) || 1,
+        updatedAt: record?.updatedAt || new Date().toISOString(),
+        activeChunks,
+      }
+    : null;
+
   await atomicWorkspaceCas({
     key: destinationKey,
     expectedRev: null,
@@ -2316,6 +2626,8 @@ async function copyMigratedRecordToDestination(destinationKey, currentKey, recor
     reqId: '',
     contentHash: record.lastContentHash || computeStableContentHash(record.entries || {}),
     deviceId: record.deviceId || '',
+    ownedKeysKey: ownershipContext?.ownedKeysKey || '',
+    ownershipCommitMeta,
   });
 }
 
@@ -2348,7 +2660,7 @@ function buildSecurityMetadataFields(nextPinHash, activePepper, existingRecord, 
 }
 
 async function persistSecurityMetadataUpdate(key, originalRecord, updatedRecord) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     localDevMemoryStore.set(key, updatedRecord);
     return;
@@ -2357,7 +2669,7 @@ async function persistSecurityMetadataUpdate(key, originalRecord, updatedRecord)
   const expectedRev = getEffectiveRecordRevision(originalRecord);
   try {
     const endpoint = url.replace(/\/$/, '');
-    await fetch(endpoint, {
+    await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -2544,6 +2856,7 @@ async function executeWorkspaceWriteCas({
   expectedRev,
   requestId,
   activePepper,
+  ownershipContext = null,
   prepareEntriesFn,
 }) {
   return withWorkspaceLock(primaryWorkspaceKey, async () => {
@@ -2585,6 +2898,9 @@ async function executeWorkspaceWriteCas({
       };
     }
 
+    const activeWorkspaceGen = normalizeWorkspaceGeneration(
+      ownershipContext?.workspaceGeneration
+    );
     const pushDest = await resolveRecoveryDestinationKey({
       rawCode,
       currentKey: targetKey,
@@ -2592,6 +2908,7 @@ async function executeWorkspaceWriteCas({
       sunsetGate: pushSunsetGate,
       explicitTeacherId,
       isSchool,
+      workspaceGeneration: activeWorkspaceGen,
     });
     if (!pushDest.ok) {
       return {
@@ -2642,20 +2959,39 @@ async function executeWorkspaceWriteCas({
 
     const nextRevision = (expectedRev === null ? 0 : expectedRev) + 1;
     const contentHash = computeStableContentHash(finalEntries);
+    const nowIso = new Date().toISOString();
     const fullRecord = {
       licenseCode: rawCode,
+      workspaceGeneration: activeWorkspaceGen,
       teacherPinHash: nextPinHash,
       ...securityMeta,
       ownerDevices: guard.nextOwnerDevices,
       deviceId: cleanDev || deviceId,
       revision: nextRevision,
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
       lastRequestId: requestId || undefined,
       lastContentHash: contentHash,
       entries: finalEntries,
     };
 
-    const storagePrep = await prepareWorkspaceRecordForCas(targetKey, fullRecord);
+    const storagePrep = await prepareWorkspaceRecordForCas(
+      targetKey,
+      fullRecord,
+      ownershipContext
+    );
+    const ownershipCommitMeta = ownershipContext
+      ? {
+          cleanLicenseCode: ownershipContext.cleanCode,
+          customerId: ownershipContext.customerId,
+          workspaceGeneration: activeWorkspaceGen,
+          baseKey: targetKey,
+          storageFormat: storagePrep.storageFormat,
+          revision: nextRevision,
+          updatedAt: nowIso,
+          activeChunks: storagePrep.activeChunks || [],
+        }
+      : null;
+
     const outcome = await atomicWorkspaceCas({
       key: targetKey,
       expectedRev,
@@ -2663,13 +2999,16 @@ async function executeWorkspaceWriteCas({
       reqId: requestId,
       contentHash,
       deviceId: fullRecord.deviceId,
+      ownedKeysKey: ownershipContext?.ownedKeysKey || '',
+      ownershipCommitMeta,
     });
 
     if (outcome.status === 'OK') {
       await copyMigratedRecordToDestination(
         pushDest.destinationKey,
         targetKey,
-        storagePrep.casRecord
+        storagePrep.casRecord,
+        ownershipContext
       );
       if (shouldForceMigration && nextPinHash) {
         incrementMetricCounter(
@@ -2758,6 +3097,7 @@ async function respondFromCasWriteResult({
       ok: true,
       idempotent: true,
       cloudConfigured: casResult.configured,
+      workspaceGeneration: normalizeWorkspaceGeneration(casResult.record?.workspaceGeneration),
       revision: currentRev,
       updatedAt: casResult.record?.updatedAt || new Date().toISOString(),
       lastDeviceId: casResult.record?.deviceId || '',
@@ -2809,6 +3149,19 @@ export default async function handler(req, res) {
     const deviceId = String(body.deviceId || '').trim();
     const rateKey = getRateLimitKey(req, rawCode);
 
+    // Tolak pelanggaran batas environment lisensi (STG1 / STG2 di Production, dst.) sebelum menyentuh rate limiter Redis
+    if (rawCode) {
+      const preBoundary = validateLicenseEnvironmentBoundary(rawCode, null);
+      if (!preBoundary.allowed) {
+        return res.status(preBoundary.status || 403).json({
+          ok: false,
+          forbiddenEnvironment: true,
+          reason: preBoundary.reason,
+          message: preBoundary.message,
+        });
+      }
+    }
+
     const rateCheck = await checkAuthRateLimit(rateKey);
     if (rateCheck.limited) {
       res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
@@ -2826,6 +3179,47 @@ export default async function handler(req, res) {
         await recordFailedAuthAttempt(rateKey);
       }
       return res.status(auth.status).json(auth.body);
+    }
+
+    if (auth.workspaceCleanupState === 'cleaned') {
+      return res.status(410).json({
+        ok: false,
+        workspaceCleaned: true,
+        code: 'WORKSPACE_CLEANED_RETENTION_EXPIRED',
+        serverWorkspaceGeneration: auth.workspaceGeneration,
+        message:
+          'Data sinkronisasi cloud sebelumnya telah dihapus karena melewati batas penyimpanan 90 hari setelah masa aktif berakhir. Perpanjang lisensi Anda untuk mulai menggunakan ruang kerja cloud baru.',
+      });
+    }
+
+    let clientWorkspaceGeneration = 1;
+    if (
+      body.workspaceGeneration !== undefined &&
+      body.workspaceGeneration !== null &&
+      body.workspaceGeneration !== ''
+    ) {
+      const parsedGen = Number(body.workspaceGeneration);
+      if (!Number.isInteger(parsedGen) || parsedGen < 1) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_WORKSPACE_GENERATION',
+          message: 'Parameter workspaceGeneration tidak valid (harus bilangan bulat >= 1).',
+        });
+      }
+      clientWorkspaceGeneration = parsedGen;
+    }
+
+    if (clientWorkspaceGeneration !== auth.workspaceGeneration) {
+      return res.status(409).json({
+        ok: false,
+        conflict: false,
+        generationMismatch: true,
+        code: 'WORKSPACE_GENERATION_MISMATCH',
+        serverWorkspaceGeneration: auth.workspaceGeneration,
+        clientWorkspaceGeneration,
+        backupRecommended: true,
+        message: `Ruang kerja cloud pada server telah diperbarui sehingga tidak lagi cocok dengan data sinkronisasi perangkat ini. Unduh Backup Data (.json) terlebih dahulu sebelum mengaktifkan ruang kerja cloud baru.`,
+      });
     }
 
     const isSchool = isSchoolSharedCode(rawCode);
@@ -2855,12 +3249,19 @@ export default async function handler(req, res) {
       rawCode,
       namespaceSegment,
       false,
-      explicitTeacherId ? '__TEACHER_ID__' : ''
+      explicitTeacherId ? '__TEACHER_ID__' : '',
+      auth.workspaceGeneration
     );
     const legacyIndividualKey =
-      !isSchool && !explicitTeacherId && rawPin
-        ? buildRedisWorkspaceKey(rawCode, namespaceSegment, true, rawPin)
+      auth.workspaceGeneration === 1 && !isSchool && !explicitTeacherId && rawPin
+        ? buildRedisWorkspaceKey(rawCode, namespaceSegment, true, rawPin, 1)
         : null;
+    const ownershipContext = {
+      cleanCode: rawCode,
+      customerId: auth.customerId || deriveCustomerIdFromLicenseCode(rawCode),
+      workspaceGeneration: auth.workspaceGeneration,
+      ownedKeysKey: buildWorkspaceOwnedKeysRedisKey(rawCode, auth.workspaceGeneration),
+    };
 
     const supportsChunkedPull = Boolean(body.supportsChunkedPull);
 
@@ -2875,6 +3276,7 @@ export default async function handler(req, res) {
           ok: true,
           found: false,
           revision: 0,
+          workspaceGeneration: auth.workspaceGeneration,
           cloudConfigured: result.configured,
           message: result.configured
             ? 'Belum ada riwayat tersimpan di Cloud untuk kode lisensi ini.'
@@ -2920,6 +3322,7 @@ export default async function handler(req, res) {
         sunsetGate: pullSunsetGate,
         explicitTeacherId,
         isSchool,
+        workspaceGeneration: auth.workspaceGeneration,
       });
       if (!pullDest.ok) {
         return res.status(pullDest.status).json(pullDest.body);
@@ -2952,7 +3355,12 @@ export default async function handler(req, res) {
         }
         delete upgradedRecord.teacherPin;
         await persistSecurityMetadataUpdate(resolvedKey, result.value, upgradedRecord);
-        await copyMigratedRecordToDestination(pullDest.destinationKey, resolvedKey, upgradedRecord);
+        await copyMigratedRecordToDestination(
+          pullDest.destinationKey,
+          resolvedKey,
+          upgradedRecord,
+          ownershipContext
+        );
       }
 
       const revision = getEffectiveRecordRevision(result.value);
@@ -2968,6 +3376,7 @@ export default async function handler(req, res) {
           found: true,
           chunked: true,
           revision,
+          workspaceGeneration: auth.workspaceGeneration,
           cloudConfigured: result.configured,
           updatedAt: result.value.updatedAt,
           lastDeviceId: result.value.deviceId || '',
@@ -2986,6 +3395,7 @@ export default async function handler(req, res) {
         ok: true,
         found: true,
         revision,
+        workspaceGeneration: auth.workspaceGeneration,
         cloudConfigured: result.configured,
         updatedAt: result.value.updatedAt,
         lastDeviceId: result.value.deviceId || '',
@@ -3130,6 +3540,7 @@ export default async function handler(req, res) {
         expectedRev: revCheck.expectedRev,
         requestId,
         activePepper,
+        ownershipContext,
         prepareEntriesFn: async () => ({
           entries: decodeEntriesFromCloudSyncServer(rawEntries),
         }),
@@ -3143,6 +3554,7 @@ export default async function handler(req, res) {
         buildOkPayload: (outcome) => ({
           ok: true,
           cloudConfigured: outcome.configured,
+          workspaceGeneration: auth.workspaceGeneration,
           revision: outcome.record.revision,
           updatedAt: outcome.record.updatedAt,
           lastDeviceId: outcome.record.deviceId,
@@ -3216,6 +3628,7 @@ export default async function handler(req, res) {
         expectedRev: revCheck.expectedRev,
         requestId,
         activePepper,
+        ownershipContext,
         prepareEntriesFn: async ({ preCheck, targetKey }) => {
           if (
             !preCheck.value ||
@@ -3280,6 +3693,7 @@ export default async function handler(req, res) {
           ok: true,
           deltaApplied: true,
           cloudConfigured: outcome.configured,
+          workspaceGeneration: auth.workspaceGeneration,
           revision: outcome.record.revision,
           updatedAt: outcome.record.updatedAt,
           lastDeviceId: outcome.record.deviceId,
@@ -3453,6 +3867,7 @@ export default async function handler(req, res) {
         expectedRev: revCheck.expectedRev,
         requestId,
         activePepper,
+        ownershipContext,
         prepareEntriesFn: async ({ preCheck, targetKey }) => {
           const existingRev = preCheck.value ? getEffectiveRecordRevision(preCheck.value) : 0;
           const isMissingOrStale =
@@ -3549,6 +3964,7 @@ export default async function handler(req, res) {
           chunkedCommitted: true,
           chunksCommitted: totalChunks,
           cloudConfigured: outcome.configured,
+          workspaceGeneration: auth.workspaceGeneration,
           revision: outcome.record.revision,
           updatedAt: outcome.record.updatedAt,
           lastDeviceId: outcome.record.deviceId,
@@ -3585,11 +4001,16 @@ export default async function handler(req, res) {
       });
     }
 
-    if (error instanceof RedisUnavailableError) {
-      return res.status(error.statusCode).json({
+    if (
+      error instanceof RedisUnavailableError ||
+      error?.name === 'RedisUnavailableError' ||
+      error?.statusCode === 503
+    ) {
+      return res.status(error.statusCode || 503).json({
         ok: false,
-        cloudConfigured: true,
+        cloudConfigured: error?.reason !== 'REDIS_NOT_CONFIGURED_IN_PRODUCTION',
         redisUnavailable: true,
+        reason: error?.reason || 'REDIS_UNAVAILABLE',
         message: error.message,
       });
     }

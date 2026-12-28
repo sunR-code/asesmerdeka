@@ -503,7 +503,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onBack }) => {
 
         {/* Footer info */}
         <div style={{ textAlign: 'center', fontSize: 11.5, color: '#475569' }}>
-          Asesmen Merdeka Studio • Platform Asesmen Kurikulum Merdeka
+          AsesMerdeka • Portal Administrator
         </div>
       </div>
     );

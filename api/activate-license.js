@@ -1,4 +1,25 @@
 import crypto from 'node:crypto';
+import {
+  RETENTION_CLEANUP_DUE_REDIS_KEY,
+  localRetentionCleanupDueZset,
+  localWorkspaceOwnedKeysStore,
+  clearLocalRetentionStores,
+  deriveCustomerIdFromLicenseCode,
+  normalizeWorkspaceGeneration,
+  computeRetentionDeadlineIso,
+  computeCleanupIndexDirective,
+  applyCleanupIndexDirectiveLocal,
+  syncCleanupIndexInRedis,
+  registerRetentionRuntimeDefaults,
+  fetchWithTimeout,
+} from './_lib/workspaceRetention.js';
+
+export {
+  RETENTION_CLEANUP_DUE_REDIS_KEY,
+  localRetentionCleanupDueZset,
+  localWorkspaceOwnedKeysStore,
+  clearLocalRetentionStores,
+};
 
 /**
  * Vercel Serverless Function: /api/activate-license
@@ -34,15 +55,50 @@ export const localPaymentOrderStore = new Map();
 export const localMayarInvoiceIndexStore = new Map();
 export const localReconcileQueueStore = new Map();
 export const localWebhookAuditLog = [];
+export const localResellerPaymentRefStore = new Map();
+export const localCustomerRenewalRefStore = new Map();
 
 const inProcessMutexLocks = new Map();
 let localMonotonicFenceCounter = 0;
 
 export const SERVER_PLAN_CATALOG = {
-  pro_individu: { planId: 'pro_individu', planType: 'individu', tier: 'guru', price: 99000, maxSeats: 2 },
-  pro_sekolah: { planId: 'pro_sekolah', planType: 'sekolah', tier: 'sekolah', price: 749000, maxSeats: 25 },
-  pro_ai: { planId: 'pro_ai', planType: 'pro', tier: 'pro', price: 199000, maxSeats: 2 },
-  sekolah_pro: { planId: 'sekolah_pro', planType: 'sekolah_pro', tier: 'sekolah_pro', price: 1499000, maxSeats: 25 },
+  regular_annual: {
+    planId: 'regular_annual',
+    planType: 'regular_annual',
+    tier: 'guru',
+    entitlementType: 'regular_annual',
+    price: 149000,
+    validityDays: 365,
+    renewalRequired: true,
+    resellerRights: false,
+    maxSeats: 2,
+    pricingAuthority: 'PLATFORM',
+  },
+  reseller_one_time: {
+    planId: 'reseller_one_time',
+    planType: 'reseller',
+    tier: 'reseller',
+    entitlementType: 'reseller_entitlement',
+    price: 999000,
+    validityDays: null,
+    renewalRequired: false,
+    resellerRights: true,
+    monthlyFee: 0,
+    perCustomerFee: 0,
+    wholesalePrice: 0,
+    platformCommissionRate: 0,
+    revenueDeductionRate: 0,
+    customerLimit: null,
+    pricingAuthority: 'RESELLER',
+    maxSeats: 2,
+  },
+};
+
+export const LEGACY_SERVER_PLAN_CATALOG = {
+  pro_individu: { planId: 'pro_individu', planType: 'individu', tier: 'guru', price: 99000, maxSeats: 2, retired: true },
+  pro_sekolah: { planId: 'pro_sekolah', planType: 'sekolah', tier: 'sekolah', price: 749000, maxSeats: 25, retired: true },
+  pro_ai: { planId: 'pro_ai', planType: 'pro', tier: 'pro', price: 199000, maxSeats: 2, retired: true },
+  sekolah_pro: { planId: 'sekolah_pro', planType: 'sekolah_pro', tier: 'sekolah_pro', price: 1499000, maxSeats: 25, retired: true },
 };
 
 export function parseValidPaymentAmount(rawAmount) {
@@ -68,13 +124,64 @@ export const STAGING_SIGNATURE_HEX_LENGTH = 32;
 export const REQUIRED_STAGING_GIT_BRANCH = 'staging';
 export const MIN_STAGING_SIGNING_SECRET_LENGTH = 32;
 
-const LEGACY_PLAN_PREFIXES = ['GM26', 'SK26', 'GP26', 'SP26', 'SL26'];
+const LEGACY_PLAN_PREFIXES = ['RG26', 'RS26', 'RC26', 'GM26', 'SK26', 'GP26', 'SP26', 'SL26'];
 const STAGING_PLAN_SPECS = {
-  GM26: { planType: 'individu', tier: 'guru', maxSeats: 2 },
-  SK26: { planType: 'sekolah', tier: 'sekolah', maxSeats: 25 },
-  GP26: { planType: 'individu', tier: 'pro', maxSeats: 2 },
-  SP26: { planType: 'sekolah_pro', tier: 'sekolah_pro', maxSeats: 25 },
-  SL26: { planType: 'individu', tier: 'guru', maxSeats: 1 },
+  RG26: {
+    planType: 'regular_annual',
+    tier: 'guru',
+    entitlementType: 'regular_annual',
+    resellerRights: false,
+    maxSeats: 2,
+  },
+  RS26: {
+    planType: 'reseller',
+    tier: 'reseller',
+    entitlementType: 'reseller_entitlement',
+    resellerRights: true,
+    maxSeats: 2,
+  },
+  RC26: {
+    planType: 'reseller_customer',
+    tier: 'guru',
+    entitlementType: 'reseller_customer',
+    resellerRights: false,
+    maxSeats: 2,
+  },
+  GM26: {
+    planType: 'individu',
+    tier: 'guru',
+    entitlementType: 'legacy',
+    resellerRights: false,
+    maxSeats: 2,
+  },
+  SK26: {
+    planType: 'sekolah',
+    tier: 'sekolah',
+    entitlementType: 'legacy',
+    resellerRights: false,
+    maxSeats: 25,
+  },
+  GP26: {
+    planType: 'individu',
+    tier: 'pro',
+    entitlementType: 'legacy',
+    resellerRights: false,
+    maxSeats: 2,
+  },
+  SP26: {
+    planType: 'sekolah_pro',
+    tier: 'sekolah_pro',
+    entitlementType: 'legacy',
+    resellerRights: false,
+    maxSeats: 25,
+  },
+  SL26: {
+    planType: 'individu',
+    tier: 'guru',
+    entitlementType: 'legacy',
+    resellerRights: false,
+    maxSeats: 1,
+  },
 };
 
 const KNOWN_WEAK_SECRET_VALUES = new Set([
@@ -165,7 +272,7 @@ export function validateStagingBranchContext(options = {}) {
         runtimeEnv,
         gitBranch,
         reason: 'STAGING_BRANCH_MISMATCH',
-        message: `Operasi lisensi staging pada Preview hanya diizinkan pada branch '${REQUIRED_STAGING_GIT_BRANCH}' (terdeteksi '${gitBranch}'). Pastikan Anda membuka deployment Preview dari branch 'staging' (asesmerdeka-git-staging-sun-r.vercel.app), bukan Preview hasil redeploy dari branch '${gitBranch}'.`,
+        message: `Operasi lisensi staging pada Preview hanya diizinkan pada branch '${REQUIRED_STAGING_GIT_BRANCH}' (terdeteksi '${gitBranch}'). Pastikan Anda membuka deployment Preview resmi dari branch 'staging'.`,
       };
     }
     return { allowed: true, runtimeEnv, gitBranch, isLocalMode: false };
@@ -368,6 +475,8 @@ export function verifyStagingLicenseCode(rawCode, options = {}) {
     valid: true,
     planType: planSpec.planType,
     tier: planSpec.tier,
+    entitlementType: planSpec.entitlementType || 'legacy',
+    resellerRights: Boolean(planSpec.resellerRights),
     maxSeats: planSpec.maxSeats,
     prefix: planPrefix,
     environment: 'staging',
@@ -545,6 +654,14 @@ export function normalizeTeacherKeyServer(teacherPinOrId, deviceId) {
   return cleanDev ? `LEGACY_DEV_${cleanDev}` : 'DEFAULT_TEACHER';
 }
 
+registerRetentionRuntimeDefaults({
+  localSeatStore: localSeatMemoryStore,
+  getLocalRegistryList: () => localLicenseRegistryStore,
+  resolveRuntimeEnvironment: resolveLicenseRuntimeEnvironment,
+  isSchoolCode: isSchoolLicenseCodeServer,
+  extractPlanPrefix: extractLicensePlanPrefix,
+});
+
 export function getActiveTeacherDevicesUnionServer(teacherSeats) {
   const seen = new Set();
   if (!teacherSeats || typeof teacherSeats !== 'object') return [];
@@ -662,8 +779,15 @@ export function validateSeatRecordLifecycle(existing, options = {}) {
     };
   }
 
+  const isUnactivatedRegularAnnual =
+    !existing.activatedAt &&
+    rawLifecycle === 'paid' &&
+    usedSeats === 0 &&
+    existing.explicitExpiresAt === false &&
+    (existing.entitlementType === 'regular_annual' || existing.planType === 'regular_annual');
   const invalidExpiration = hasInvalidExpirationContract(existing.expiresAt);
-  const expiredByDate = !invalidExpiration && isLicenseExpired(existing.expiresAt, nowMs);
+  const expiredByDate =
+    !isUnactivatedRegularAnnual && !invalidExpiration && isLicenseExpired(existing.expiresAt, nowMs);
   if (rawLifecycle === 'expired' || invalidExpiration || expiredByDate) {
     return {
       allowed: false,
@@ -769,6 +893,191 @@ export function getRedisCredentials() {
   return { url: '', token: '', configured: false, source: null };
 }
 
+export function assertRedisConfiguredForProduction(creds = getRedisCredentials()) {
+  if (!creds || !creds.configured) {
+    if (resolveLicenseRuntimeEnvironment() === 'production') {
+      throw new RedisUnavailableError(
+        'Konfigurasi Redis Production belum tersedia. Operasi ditolak (fail-closed) demi melindungi integritas data.',
+        'REDIS_NOT_CONFIGURED_IN_PRODUCTION'
+      );
+    }
+  }
+  return creds;
+}
+
+const STRICT_LOCAL_FALLBACK_HASH_36 = '2ID3PNQBIO';
+const STRICT_LOCAL_FALLBACK_SHA256 = '1b088972675a71586edd3702980f4228826fbb266e8b0efd2e06ab57faf18a8c';
+export const localResetSeatsRateLimitStore = new Map();
+const MAX_RESET_PIN_ATTEMPTS = 5;
+const RESET_PIN_LOCKOUT_MS = 15 * 60 * 1000;
+
+export function clearResetSeatsRateLimitStore() {
+  localResetSeatsRateLimitStore.clear();
+}
+
+export function isStrictAdminPinRuntime() {
+  const runtimeEnv = resolveLicenseRuntimeEnvironment();
+  const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+  return runtimeEnv !== 'local' || nodeEnv === 'production' || Boolean(process.env.VERCEL);
+}
+
+function timingSafeSha256Equals(aStr, bStr) {
+  const digestA = crypto.createHash('sha256').update(String(aStr), 'utf8').digest();
+  const digestB = crypto.createHash('sha256').update(String(bStr), 'utf8').digest();
+  return digestA.length === digestB.length && crypto.timingSafeEqual(digestA, digestB);
+}
+
+export function evaluateAdminPinCheck(pin) {
+  const strict = isStrictAdminPinRuntime();
+  const envPin = String(
+    strict ? process.env.ADMIN_PIN || '' : process.env.ADMIN_PIN || process.env.VITE_ADMIN_PIN || ''
+  ).trim();
+
+  if (strict && !envPin) {
+    return { configured: false, valid: false, reason: 'ADMIN_PIN_NOT_CONFIGURED' };
+  }
+
+  if (!pin || typeof pin !== 'string') {
+    return { configured: true, valid: false, reason: 'INVALID_ADMIN_PIN' };
+  }
+  const cleanPin = pin.trim();
+  if (cleanPin.length < 4) {
+    return { configured: true, valid: false, reason: 'INVALID_ADMIN_PIN' };
+  }
+
+  if (envPin) {
+    const valid = timingSafeSha256Equals(cleanPin, envPin);
+    return { configured: true, valid, reason: valid ? 'OK' : 'INVALID_ADMIN_PIN' };
+  }
+
+  // Fallback lokal non-Vercel dev/test ONLY (dilarang di production/preview/unknown/VERCEL)
+  const hash36 = computeHash36(`ADMIN_KEYGEN_V1:${cleanPin}:MERDEKA_SALT_2026`);
+  if (hash36 === STRICT_LOCAL_FALLBACK_HASH_36) {
+    return { configured: true, valid: true, reason: 'OK_LOCAL_DEV' };
+  }
+  try {
+    const inputSha = crypto.createHash('sha256').update(cleanPin).digest('hex');
+    const a = Buffer.from(inputSha, 'hex');
+    const b = Buffer.from(STRICT_LOCAL_FALLBACK_SHA256, 'hex');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return { configured: true, valid: true, reason: 'OK_LOCAL_DEV' };
+    }
+  } catch {
+    // ignore
+  }
+  return { configured: true, valid: false, reason: 'INVALID_ADMIN_PIN' };
+}
+
+function hasAdminPinInQueryString(req) {
+  if (req?.query && Object.prototype.hasOwnProperty.call(req.query, 'adminPin')) {
+    return true;
+  }
+  if (typeof req?.url === 'string' && req.url.includes('?')) {
+    try {
+      const parsedUrl = new URL(req.url, 'http://localhost');
+      return parsedUrl.searchParams.has('adminPin');
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function resolveResetSeatsRlKey(req) {
+  const fwd = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+  const remote = String(req?.socket?.remoteAddress || req?.ip || 'local').trim();
+  const clientIp = fwd || remote || 'local';
+  return `asesmerdeka:admin:rl:reset_seats:v1:${clientIp}`;
+}
+
+async function checkResetSeatsRateLimit(req) {
+  const key = resolveResetSeatsRlKey(req);
+  const now = Date.now();
+  const creds = assertRedisConfiguredForProduction(getRedisCredentials());
+  let entry = null;
+
+  if (!creds.configured) {
+    entry = localResetSeatsRateLimitStore.get(key) || null;
+  } else {
+    let res;
+    try {
+      res = await fetchWithTimeout(`${creds.url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${creds.token}` },
+      });
+    } catch {
+      throw new RedisUnavailableError(
+        'Layanan pembatasan percobaan reset kursi tidak tersedia.',
+        'REDIS_RATE_LIMIT_UNAVAILABLE'
+      );
+    }
+    if (!res || !res.ok) {
+      throw new RedisUnavailableError(
+        'Layanan pembatasan percobaan reset kursi tidak tersedia.',
+        'REDIS_RATE_LIMIT_UNAVAILABLE'
+      );
+    }
+    const data = await res.json().catch(() => null);
+    if (!data || data.error) {
+      throw new RedisUnavailableError(
+        'Layanan pembatasan percobaan reset kursi tidak tersedia.',
+        'REDIS_RATE_LIMIT_UNAVAILABLE'
+      );
+    }
+    if (data.result) {
+      try {
+        entry = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
+      } catch {
+        entry = null;
+      }
+    }
+  }
+
+  if (entry && entry.attempts >= MAX_RESET_PIN_ATTEMPTS && now < Number(entry.resetAt || 0)) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((Number(entry.resetAt) - now) / 1000));
+    return { allowed: false, retryAfterSeconds };
+  }
+  return { allowed: true };
+}
+
+async function recordResetSeatsFailure(req) {
+  const key = resolveResetSeatsRlKey(req);
+  const now = Date.now();
+  const prev = localResetSeatsRateLimitStore.get(key);
+  const attempts = prev && now < prev.resetAt ? prev.attempts + 1 : 1;
+  const resetAt = prev && now < prev.resetAt ? prev.resetAt : now + RESET_PIN_LOCKOUT_MS;
+  const record = { attempts, resetAt };
+  localResetSeatsRateLimitStore.set(key, record);
+
+  const creds = getRedisCredentials();
+  if (creds.configured) {
+    const ttlSec = Math.max(60, Math.ceil((resetAt - now) / 1000));
+    await fetchWithTimeout(
+      `${creds.url.replace(/\/$/, '')}/set/${encodeURIComponent(key)}?EX=${ttlSec}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${creds.token}`,
+          'Content-Type': 'text/plain;charset=utf-8',
+        },
+        body: JSON.stringify(record),
+      }
+    ).catch(() => null);
+  }
+}
+
+async function clearResetSeatsFailure(req) {
+  const key = resolveResetSeatsRlKey(req);
+  localResetSeatsRateLimitStore.delete(key);
+  const creds = getRedisCredentials();
+  if (creds.configured) {
+    await fetchWithTimeout(`${creds.url.replace(/\/$/, '')}/del/${encodeURIComponent(key)}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${creds.token}` },
+    }).catch(() => null);
+  }
+}
+
 export class FencedWriteConflictError extends Error {
   constructor(message = 'Lock transaksi telah kedaluwarsa atau didahului oleh proses yang lebih baru.', reason = 'STALE_LOCK_FENCE') {
     super(message);
@@ -817,6 +1126,9 @@ local expectedFence = tonumber(ARGV[2]) or 0
 local expectedRev = tonumber(ARGV[3]) or 0
 local nextJson = ARGV[4]
 local maxSeatsLimit = tonumber(ARGV[5]) or 0
+local retentionOp = ARGV[6] or ''
+local retentionMember = ARGV[7] or ''
+local retentionScore = tonumber(ARGV[8])
 if owner ~= '' and KEYS[2] ~= '' and KEYS[2] ~= 'asesmerdeka:noop:lock' then
   local curLockOwner = redis.call('GET', KEYS[2])
   if curLockOwner ~= owner then
@@ -849,6 +1161,13 @@ if maxSeatsLimit > 0 then
   end
 end
 redis.call('SET', KEYS[1], nextJson)
+if KEYS[3] and KEYS[3] ~= '' then
+  if retentionOp == 'ZADD' and retentionMember ~= '' and retentionScore ~= nil then
+    redis.call('ZADD', KEYS[3], retentionScore, retentionMember)
+  elseif retentionOp == 'ZREM' and retentionMember ~= '' then
+    redis.call('ZREM', KEYS[3], retentionMember)
+  end
+end
 return {'OK', ''}
 `.trim();
 
@@ -857,6 +1176,9 @@ export const LUA_FENCED_RECORD_WRITE_SCRIPT = `
 local owner = ARGV[1] or ''
 local expectedFence = tonumber(ARGV[2]) or 0
 local nextJson = ARGV[3]
+local retentionOp = ARGV[4] or ''
+local retentionMember = ARGV[5] or ''
+local retentionScore = tonumber(ARGV[6])
 if owner ~= '' and KEYS[2] ~= '' and KEYS[2] ~= 'asesmerdeka:noop:lock' then
   if redis.call('GET', KEYS[2]) ~= owner then
     return {'LOCK_LOST', ''}
@@ -873,6 +1195,13 @@ if currentRaw then
   end
 end
 redis.call('SET', KEYS[1], nextJson)
+if KEYS[3] and KEYS[3] ~= '' then
+  if retentionOp == 'ZADD' and retentionMember ~= '' and retentionScore ~= nil then
+    redis.call('ZADD', KEYS[3], retentionScore, retentionMember)
+  elseif retentionOp == 'ZREM' and retentionMember ~= '' then
+    redis.call('ZREM', KEYS[3], retentionMember)
+  end
+end
 return {'OK', ''}
 `.trim();
 
@@ -899,39 +1228,48 @@ for i = 1, #list do
   end
 end
 if foundIdx > 0 then
-  local target = list[foundIdx]
-  target.updatedAt = patch.updatedAt
-  if patch.label and patch.label ~= '' then target.label = patch.label end
-  if patch.planType and patch.planType ~= '' then target.planType = patch.planType end
-  if patch.tier and patch.tier ~= '' then target.tier = patch.tier end
-  if patch.hasExpiresAt then target.expiresAt = patch.expiresAt end
-  if patch.transactionId and patch.transactionId ~= '' then target.transactionId = patch.transactionId end
-  if patch.teacherSeats then target.teacherSeats = patch.teacherSeats end
-  if patch.devices and type(patch.devices) == 'table' then
-    if type(target.devices) ~= 'table' then target.devices = {} end
-    for _, dev in ipairs(patch.devices) do
-      local exists = false
-      for _, exDev in ipairs(target.devices) do
-        if exDev == dev then exists = true break end
-      end
-      if not exists then
-        table.insert(target.devices, dev)
+  if patch.replaceEntry and type(patch.replaceEntry) == 'table' then
+    list[foundIdx] = patch.replaceEntry
+  else
+    local target = list[foundIdx]
+    target.updatedAt = patch.updatedAt
+    if patch.label and patch.label ~= '' then target.label = patch.label end
+    if patch.planType and patch.planType ~= '' then target.planType = patch.planType end
+    if patch.tier and patch.tier ~= '' then target.tier = patch.tier end
+    if patch.activatedAt and patch.activatedAt ~= '' and (not target.activatedAt or target.activatedAt == cjson.null or target.activatedAt == '') then target.activatedAt = patch.activatedAt end
+    if patch.hasExpiresAt then target.expiresAt = patch.expiresAt end
+    if patch.transactionId and patch.transactionId ~= '' then target.transactionId = patch.transactionId end
+    if patch.teacherSeats then target.teacherSeats = patch.teacherSeats end
+    if patch.devices and type(patch.devices) == 'table' then
+      if type(target.devices) ~= 'table' then target.devices = {} end
+      for _, dev in ipairs(patch.devices) do
+        local exists = false
+        for _, exDev in ipairs(target.devices) do
+          if exDev == dev then exists = true break end
+        end
+        if not exists then
+          table.insert(target.devices, dev)
+        end
       end
     end
+    target.usedSeats = patch.usedSeats
+    target.status = patch.status
+    target.lifecycleState = patch.lifecycleState
+    list[foundIdx] = target
   end
-  target.usedSeats = patch.usedSeats
-  target.status = patch.status
-  target.lifecycleState = patch.lifecycleState
-  list[foundIdx] = target
 else
-  table.insert(list, 1, patch.newEntry)
+  if patch.replaceEntry and type(patch.replaceEntry) == 'table' then
+    table.insert(list, 1, patch.replaceEntry)
+  else
+    table.insert(list, 1, patch.newEntry)
+  end
 end
 redis.call('SET', KEYS[1], cjson.encode(list))
 return {'OK'}
 `.trim();
 
 export async function evalRedisScript(script, keys = [], args = []) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     return { configured: false, result: null };
   }
@@ -939,7 +1277,7 @@ export async function evalRedisScript(script, keys = [], args = []) {
   let res;
   try {
     const endpoint = url.replace(/\/$/, '');
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -980,6 +1318,12 @@ function buildRedisLockKey(name) {
 }
 
 function buildRedisFenceKey(names) {
+  const seatName = (Array.isArray(names) ? names : []).find((n) =>
+    String(n || '').trim().toUpperCase().startsWith('SEAT:')
+  );
+  if (seatName) {
+    return `asesmerdeka:fence:v1:${String(seatName).trim().toUpperCase()}`;
+  }
   const joined = names.join('|');
   return `asesmerdeka:fence:v1:${computeHash36(joined)}`;
 }
@@ -1025,7 +1369,7 @@ export async function withDistributedLock(lockNames, task, options = {}) {
     )
   ).sort();
 
-  const { configured } = getRedisCredentials();
+  const { configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     // Fallback dev/test lokal tanpa Redis: serialisasi dalam proses + fencing token lokal
     return withLocalMutexChain(normalizedNames, task);
@@ -1106,8 +1450,9 @@ export async function getSeatRecordFromRedis(cleanCode) {
 
 export async function saveSeatRecordToRedis(cleanCode, record, options = {}) {
   const key = buildSeatRedisKey(cleanCode);
-  const { configured } = getRedisCredentials();
-  if (!configured) {
+  const creds = assertRedisConfiguredForProduction(getRedisCredentials());
+  const directive = computeCleanupIndexDirective(cleanCode, record);
+  if (!creds.configured) {
     if (options.expectedFenceToken) {
       const existing = localSeatMemoryStore.get(key);
       if (existing?.fenceToken && existing.fenceToken > options.expectedFenceToken) {
@@ -1115,15 +1460,22 @@ export async function saveSeatRecordToRedis(cleanCode, record, options = {}) {
       }
     }
     localSeatMemoryStore.set(key, record);
+    applyCleanupIndexDirectiveLocal(directive);
     return;
   }
 
   if (options.expectedFenceToken || options.lockKey) {
-    const res = await evalRedisScript(
-      LUA_FENCED_RECORD_WRITE_SCRIPT,
-      [key, options.lockKey || 'asesmerdeka:noop:lock'],
-      [options.ownerToken || '', String(options.expectedFenceToken || 0), JSON.stringify(record)]
-    );
+    const keys = [key, options.lockKey || 'asesmerdeka:noop:lock'];
+    const args = [options.ownerToken || '', String(options.expectedFenceToken || 0), JSON.stringify(record)];
+    if (directive.action === 'ZADD' || directive.action === 'ZREM') {
+      keys.push(RETENTION_CLEANUP_DUE_REDIS_KEY);
+      args.push(
+        directive.action,
+        directive.member,
+        directive.scoreMs !== null ? String(directive.scoreMs) : ''
+      );
+    }
+    const res = await evalRedisScript(LUA_FENCED_RECORD_WRITE_SCRIPT, keys, args);
     const tag = Array.isArray(res.result) ? res.result[0] : 'OK';
     if (tag === 'LOCK_LOST' || tag === 'STALE_FENCE') {
       throw new FencedWriteConflictError();
@@ -1132,6 +1484,9 @@ export async function saveSeatRecordToRedis(cleanCode, record, options = {}) {
   }
 
   await writeRedisJson(key, record);
+  if (directive.action === 'ZADD' || directive.action === 'ZREM') {
+    await syncCleanupIndexInRedis(creds, directive);
+  }
 }
 
 export async function atomicSaveSeatRecordWithCas({
@@ -1144,7 +1499,8 @@ export async function atomicSaveSeatRecordWithCas({
   nextRecord,
 }) {
   const key = buildSeatRedisKey(cleanCode);
-  const { configured } = getRedisCredentials();
+  const { configured } = assertRedisConfiguredForProduction(getRedisCredentials());
+  const directive = computeCleanupIndexDirective(cleanCode, nextRecord);
   if (!configured) {
     const existing = localSeatMemoryStore.get(key) || null;
     if (existing) {
@@ -1160,20 +1516,28 @@ export async function atomicSaveSeatRecordWithCas({
       return { ok: false, reason: 'CONFLICT' };
     }
     localSeatMemoryStore.set(key, nextRecord);
+    applyCleanupIndexDirectiveLocal(directive);
     return { ok: true };
   }
 
-  const evalRes = await evalRedisScript(
-    LUA_ATOMIC_SEAT_CAS_SCRIPT,
-    [key, lockKey || 'asesmerdeka:noop:lock'],
-    [
-      ownerToken || '',
-      String(expectedFenceToken || 0),
-      String(expectedSeatRevision || 0),
-      JSON.stringify(nextRecord),
-      String(maxSeatsLimit || 0),
-    ]
-  );
+  const keys = [key, lockKey || 'asesmerdeka:noop:lock'];
+  const args = [
+    ownerToken || '',
+    String(expectedFenceToken || 0),
+    String(expectedSeatRevision || 0),
+    JSON.stringify(nextRecord),
+    String(maxSeatsLimit || 0),
+  ];
+  if (directive.action === 'ZADD' || directive.action === 'ZREM') {
+    keys.push(RETENTION_CLEANUP_DUE_REDIS_KEY);
+    args.push(
+      directive.action,
+      directive.member,
+      directive.scoreMs !== null ? String(directive.scoreMs) : ''
+    );
+  }
+
+  const evalRes = await evalRedisScript(LUA_ATOMIC_SEAT_CAS_SCRIPT, keys, args);
   const resultArr = Array.isArray(evalRes.result) ? evalRes.result : ['OK'];
   if (resultArr[0] === 'OK') {
     return { ok: true };
@@ -1183,16 +1547,24 @@ export async function atomicSaveSeatRecordWithCas({
 
 export async function deleteSeatRecordFromRedis(cleanCode) {
   const key = buildSeatRedisKey(cleanCode);
-  const { url, token, configured } = getRedisCredentials();
+  const creds = assertRedisConfiguredForProduction(getRedisCredentials());
+  const { url, token, configured } = creds;
+  const zremDirective = {
+    action: 'ZREM',
+    member: String(cleanCode || '').trim().toUpperCase(),
+    scoreMs: null,
+    retentionDeadline: null,
+  };
   if (!configured) {
     localSeatMemoryStore.delete(key);
+    applyCleanupIndexDirectiveLocal(zremDirective);
     return;
   }
 
   let res;
   try {
     const endpoint = `${url.replace(/\/$/, '')}/del/${encodeURIComponent(key)}`;
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -1202,16 +1574,21 @@ export async function deleteSeatRecordFromRedis(cleanCode) {
   if (!res || !res.ok) {
     throw new RedisUnavailableError();
   }
+  try {
+    await syncCleanupIndexInRedis(creds, zremDirective);
+  } catch {
+    throw new RedisUnavailableError('Gagal menghapus entri indeks retensi workspace.');
+  }
 }
 
 async function fetchRedisJson(key) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) return { configured: false, value: null };
 
   let res;
   try {
     const endpoint = `${url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`;
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -1247,13 +1624,13 @@ async function fetchRedisJson(key) {
 }
 
 async function writeRedisJson(key, record) {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) return false;
 
   let res;
   try {
     const endpoint = `${url.replace(/\/$/, '')}/set/${encodeURIComponent(key)}`;
-    res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1672,10 +2049,106 @@ export async function saveWebhookEventRecord(eventId, record, options = {}) {
   await writeRedisJson(key, record);
 }
 
+export function buildResellerPaymentRefKey(paymentRef) {
+  return `asesmerdeka:reseller:payment_ref:v1:${String(paymentRef || '').trim().toUpperCase()}`;
+}
+
+export async function getResellerPaymentRefRecord(paymentRef) {
+  const cleanRef = String(paymentRef || '').trim().toUpperCase();
+  if (!cleanRef) return null;
+  const key = buildResellerPaymentRefKey(cleanRef);
+  const { configured, value } = await fetchRedisJson(key);
+  if (!configured) {
+    return localResellerPaymentRefStore.get(key) || null;
+  }
+  return value;
+}
+
+export async function saveResellerPaymentRefRecord(paymentRef, record, options = {}) {
+  const cleanRef = String(paymentRef || '').trim().toUpperCase();
+  if (!cleanRef) return;
+  const key = buildResellerPaymentRefKey(cleanRef);
+  const { configured } = getRedisCredentials();
+  if (!configured) {
+    if (options.expectedFenceToken) {
+      const existing = localResellerPaymentRefStore.get(key);
+      if (existing?.fenceToken && existing.fenceToken > options.expectedFenceToken) {
+        throw new FencedWriteConflictError();
+      }
+    }
+    localResellerPaymentRefStore.set(key, record);
+    return;
+  }
+  if (options.expectedFenceToken || options.lockKey) {
+    const res = await evalRedisScript(
+      LUA_FENCED_RECORD_WRITE_SCRIPT,
+      [key, options.lockKey || 'asesmerdeka:noop:lock'],
+      [options.ownerToken || '', String(options.expectedFenceToken || 0), JSON.stringify(record)]
+    );
+    const tag = Array.isArray(res.result) ? res.result[0] : 'OK';
+    if (tag === 'LOCK_LOST' || tag === 'STALE_FENCE') {
+      throw new FencedWriteConflictError();
+    }
+    return;
+  }
+  await writeRedisJson(key, record);
+}
+
+export function buildCustomerRenewalRefKey(renewalRef) {
+  return `asesmerdeka:reseller:customer_renewal_ref:v1:${String(renewalRef || '').trim().toUpperCase()}`;
+}
+
+export async function getCustomerRenewalRefRecord(renewalRef) {
+  const cleanRef = String(renewalRef || '').trim().toUpperCase();
+  if (!cleanRef) return null;
+  const key = buildCustomerRenewalRefKey(cleanRef);
+  const { configured, value } = await fetchRedisJson(key);
+  if (!configured) {
+    return localCustomerRenewalRefStore.get(key) || null;
+  }
+  return value;
+}
+
+export async function saveCustomerRenewalRefRecord(renewalRef, record, options = {}) {
+  const cleanRef = String(renewalRef || '').trim().toUpperCase();
+  if (!cleanRef) return;
+  const key = buildCustomerRenewalRefKey(cleanRef);
+  const { configured } = getRedisCredentials();
+  if (!configured) {
+    if (options.expectedFenceToken) {
+      const existing = localCustomerRenewalRefStore.get(key);
+      if (existing?.fenceToken && existing.fenceToken > options.expectedFenceToken) {
+        throw new FencedWriteConflictError();
+      }
+    }
+    localCustomerRenewalRefStore.set(key, record);
+    return;
+  }
+  if (options.expectedFenceToken || options.lockKey) {
+    const res = await evalRedisScript(
+      LUA_FENCED_RECORD_WRITE_SCRIPT,
+      [key, options.lockKey || 'asesmerdeka:noop:lock'],
+      [options.ownerToken || '', String(options.expectedFenceToken || 0), JSON.stringify(record)]
+    );
+    const tag = Array.isArray(res.result) ? res.result[0] : 'OK';
+    if (tag === 'LOCK_LOST' || tag === 'STALE_FENCE') {
+      throw new FencedWriteConflictError();
+    }
+    return;
+  }
+  await writeRedisJson(key, record);
+}
+
 export function generateOrderLicenseCodeServer(planType, seedId) {
   const cleanType = String(planType || '').trim().toLowerCase();
   const prefix =
-    cleanType === 'sekolah_pro'
+    cleanType === 'regular_annual'
+      ? 'RG26'
+      : cleanType === 'reseller' || cleanType === 'reseller_one_time'
+      ? 'RS26'
+      : cleanType === 'reseller_customer'
+      ? 'RC26'
+      : cleanType === 'sekolah_pro'
       ? 'SP26'
       : cleanType === 'sekolah'
       ? 'SK26'
@@ -1860,8 +2333,82 @@ export async function revokeLicenseInRedis(cleanCode) {
   await writeRedisJson(scope.redisKey, list);
 }
 
+export function buildResellerPolicyFieldsServer(isReseller = false) {
+  if (!isReseller) return {};
+  return {
+    entitlementType: 'reseller_entitlement',
+    resellerRights: true,
+    renewalRequired: false,
+    monthlyFee: 0,
+    perCustomerFee: 0,
+    wholesalePrice: 0,
+    platformCommissionRate: 0,
+    revenueDeductionRate: 0,
+    customerLimit: null,
+    pricingAuthority: 'RESELLER',
+  };
+}
+
+export function deriveServerPlanMetadataFromPrefix(planPrefix, existing = null) {
+  const upperPrefix = String(planPrefix || '').trim().toUpperCase();
+  if (upperPrefix === 'RS26' || existing?.planType === 'reseller' || existing?.entitlementType === 'reseller_entitlement') {
+    return {
+      planType: existing?.planType || 'reseller',
+      tier: existing?.tier || 'reseller',
+      entitlementType: 'reseller_entitlement',
+      resellerRights: existing ? Boolean(existing.resellerRights) : true,
+      renewalRequired: false,
+    };
+  }
+  if (upperPrefix === 'RC26' || existing?.planType === 'reseller_customer' || existing?.entitlementType === 'reseller_customer') {
+    return {
+      planType: 'reseller_customer',
+      tier: existing?.tier || 'guru',
+      entitlementType: 'reseller_customer',
+      resellerRights: false,
+      renewalRequired: false,
+    };
+  }
+  if (upperPrefix === 'RG26' || existing?.planType === 'regular_annual' || existing?.entitlementType === 'regular_annual') {
+    return {
+      planType: 'regular_annual',
+      tier: existing?.tier || 'guru',
+      entitlementType: 'regular_annual',
+      resellerRights: false,
+      renewalRequired: true,
+    };
+  }
+  const fallbackTier =
+    existing?.tier ||
+    (upperPrefix === 'SP26'
+      ? 'sekolah_pro'
+      : upperPrefix === 'SK26'
+      ? 'sekolah'
+      : upperPrefix === 'GP26'
+      ? 'pro'
+      : 'guru');
+  const fallbackPlanType =
+    upperPrefix === 'SP26'
+      ? 'sekolah_pro'
+      : upperPrefix === 'SK26'
+      ? 'sekolah'
+      : upperPrefix === 'GP26' || upperPrefix === 'SL26' || upperPrefix === 'GM26'
+      ? 'individu'
+      : existing?.planType === 'pro' || existing?.planType === 'solo'
+      ? 'individu'
+      : existing?.planType || 'individu';
+  return {
+    planType: fallbackPlanType,
+    tier: fallbackTier,
+    entitlementType: existing?.entitlementType || 'legacy',
+    resellerRights: false,
+    renewalRequired: Boolean(existing?.renewalRequired),
+  };
+}
+
 export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, options = {}) {
   const normalizedCode = normalizeLicenseCode(cleanCode);
+  const planPrefix = extractLicensePlanPrefix(normalizedCode);
   const preEnvCheck = validateLicenseEnvironmentBoundary(normalizedCode, null);
   if (!preEnvCheck.allowed) {
     return {
@@ -1877,6 +2424,7 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
 
   const cleanDev = String(deviceId || '').trim().toUpperCase();
   const teacherPinOrId = String(options.teacherPin || options.teacherId || '').trim();
+  const claimedResellerId = String(options.claimedResellerId || '').trim().toUpperCase();
 
   return await withDistributedLock(
     [`seat:${normalizedCode}`],
@@ -1908,6 +2456,91 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
         };
       }
 
+      // Server-authoritative reseller & reseller-customer verification (NEVER client-forged)
+      if (planPrefix === 'RS26' || existing?.entitlementType === 'reseller_entitlement' || existing?.planType === 'reseller') {
+        if (!existing) {
+          return {
+            allowed: false,
+            status: 403,
+            resellerUnauthorized: true,
+            reason: 'RESELLER_ENTITLEMENT_NOT_AUTHORIZED',
+            lifecycleState: 'unverified',
+            usedSeats: 0,
+            maxSeats: Number(maxSeats) || 2,
+            message: 'Kode akses mitra belum diaktifkan melalui proses otorisasi resmi server.',
+          };
+        }
+        if (existing.resellerRights !== true || existing.entitlementType !== 'reseller_entitlement') {
+          return {
+            allowed: false,
+            status: 403,
+            resellerUnauthorized: true,
+            reason: 'RESELLER_ENTITLEMENT_INVALID',
+            lifecycleState: existing.lifecycleState || 'unverified',
+            usedSeats: 0,
+            maxSeats: Number(existing.maxSeats) || 2,
+            message: 'Catatan lisensi ini tidak memiliki hak kemitraan resmi yang sah.',
+          };
+        }
+        if (
+          existing.resellerStatus === 'suspended' ||
+          existing.suspended === true ||
+          existing.lifecycleState === 'suspended'
+        ) {
+          return {
+            allowed: false,
+            status: 403,
+            suspended: true,
+            resellerStatus: 'suspended',
+            lifecycleState: 'suspended',
+            reason: 'RESELLER_SUSPENDED',
+            usedSeats: getEffectiveUsedSeatCount(existing),
+            maxSeats: Number(existing.maxSeats) || 2,
+            message: 'Status akun mitra saat ini sedang ditangguhkan oleh Administrator. Hubungi Admin resmi untuk informasi lebih lanjut.',
+          };
+        }
+      }
+
+      if (planPrefix === 'RC26' || existing?.entitlementType === 'reseller_customer' || existing?.planType === 'reseller_customer') {
+        if (!existing) {
+          return {
+            allowed: false,
+            status: 403,
+            reason: 'CUSTOMER_LICENSE_NOT_PROVISIONED',
+            lifecycleState: 'unverified',
+            usedSeats: 0,
+            maxSeats: Number(maxSeats) || 2,
+            message: 'Kode lisensi belum terdaftar atau belum diaktifkan. Hubungi Admin atau mitra tempat Anda membeli.',
+          };
+        }
+        if (existing.entitlementType !== 'reseller_customer' || !existing.resellerOwnerId) {
+          return {
+            allowed: false,
+            status: 403,
+            reason: 'CUSTOMER_LICENSE_INVALID_OWNER',
+            lifecycleState: existing.lifecycleState || 'unverified',
+            usedSeats: 0,
+            maxSeats: Number(existing.maxSeats) || 2,
+            message: 'Catatan pemilik reseller untuk kode lisensi pelanggan ini tidak valid.',
+          };
+        }
+        if (
+          claimedResellerId &&
+          claimedResellerId !== String(existing.resellerOwnerId).trim().toUpperCase()
+        ) {
+          return {
+            allowed: false,
+            status: 403,
+            reason: 'RESELLER_ID_MISMATCH',
+            lifecycleState: existing.lifecycleState || 'active',
+            usedSeats: getEffectiveUsedSeatCount(existing),
+            maxSeats: Number(existing.maxSeats) || 2,
+            message:
+              'Identitas reseller tidak cocok dengan pemilik resmi kode lisensi pelanggan di server.',
+          };
+        }
+      }
+
       if (existing) {
         const lifecycleCheck = validateSeatRecordLifecycle(existing, {
           requireExplicitLifecycle: Boolean(options.requireExplicitLifecycle),
@@ -1919,13 +2552,58 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
         }
       }
 
+      const planMeta = deriveServerPlanMetadataFromPrefix(planPrefix, existing);
+      const serverNowMs = Date.now();
+      const serverNowIso = new Date(serverNowMs).toISOString();
+      const ONE_YEAR_MS = 365 * 24 * 60 * 60 * 1000;
+      const isResellerCustomer = planMeta.entitlementType === 'reseller_customer';
+      const isRegularAnnual = planMeta.entitlementType === 'regular_annual';
+      const existingActivatedAt =
+        typeof existing?.activatedAt === 'string' && existing.activatedAt.trim()
+          ? existing.activatedAt.trim()
+          : null;
+      const existingExpiresAt =
+        typeof existing?.expiresAt === 'string' && existing.expiresAt.trim()
+          ? existing.expiresAt.trim()
+          : null;
+
+      const effectiveExpiresAt = isResellerCustomer
+        ? existingExpiresAt
+        : existing && existing.expiresAt !== undefined
+        ? existing.expiresAt
+        : planMeta.entitlementType === 'regular_annual'
+        ? new Date(serverNowMs + ONE_YEAR_MS).toISOString()
+        : null;
+
+      const entitlementExtras = {
+        planType: planMeta.planType,
+        tier: planMeta.tier,
+        entitlementType: planMeta.entitlementType,
+        resellerRights: planMeta.resellerRights,
+        renewalRequired: planMeta.renewalRequired,
+        workspaceGeneration: normalizeWorkspaceGeneration(existing?.workspaceGeneration),
+        ...(existing?.resellerId ? { resellerId: existing.resellerId } : {}),
+        ...(existing?.resellerStatus ? { resellerStatus: existing.resellerStatus } : {}),
+        ...(existing?.resellerOwnerId ? { resellerOwnerId: existing.resellerOwnerId } : {}),
+        ...(existing?.resellerOwnerCode ? { resellerOwnerCode: existing.resellerOwnerCode } : {}),
+        ...buildResellerPolicyFieldsServer(planMeta.resellerRights),
+      };
+
       const effectiveMaxSeats = Number(existing?.maxSeats) || Number(maxSeats) || 2;
       const isSchool = isSchoolLicenseCodeServer(cleanCode, effectiveMaxSeats, existing);
       const currentSeatRevision = Number(existing?.seatRevision) || 0;
       const primaryLockKey = lockKeys?.[0] || 'asesmerdeka:noop:lock';
 
       if (!cleanDev && !teacherPinOrId) {
-        return { allowed: true, usedSeats: Math.max(1, getEffectiveUsedSeatCount(existing)), maxSeats: effectiveMaxSeats };
+        return {
+          allowed: true,
+          usedSeats: Math.max(1, getEffectiveUsedSeatCount(existing)),
+          maxSeats: effectiveMaxSeats,
+          activatedAt: existingActivatedAt,
+          expiresAt: effectiveExpiresAt,
+          lifecycleState: existing?.lifecycleState || 'active',
+          ...entitlementExtras,
+        };
       }
 
       // Jalur Lisensi Kolektif Sekolah: maks 25 Kursi Guru aktif, tiap guru maks 2 perangkat (Laptop + HP)
@@ -2024,6 +2702,9 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
           const updatedRecord = {
             ...(existing || {}),
             licenseCode: normalizedCode,
+            customerId: existing?.customerId || deriveCustomerIdFromLicenseCode(cleanCode),
+            workspaceGeneration: normalizeWorkspaceGeneration(existing?.workspaceGeneration),
+            workspaceCleanupState: existing?.workspaceCleanupState || 'active_or_retained',
             environment: isStagingLicenseCode(normalizedCode) ? 'staging' : existing?.environment || 'production',
             planType: existing?.planType || 'sekolah',
             maxSeats: effectiveMaxSeats,
@@ -2078,6 +2759,7 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
             teacherUsedDevices: existingTeacher.devices.length,
             teacherMaxDevices: MAX_DEVICES_PER_SCHOOL_TEACHER,
             lifecycleState: 'active',
+            workspaceGeneration: normalizeWorkspaceGeneration(existing?.workspaceGeneration),
             expiresAt: existing?.expiresAt ?? null,
           };
         }
@@ -2109,6 +2791,9 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
         const updatedRecord = {
           ...(existing || {}),
           licenseCode: normalizedCode,
+          customerId: existing?.customerId || deriveCustomerIdFromLicenseCode(cleanCode),
+          workspaceGeneration: normalizeWorkspaceGeneration(existing?.workspaceGeneration),
+          workspaceCleanupState: existing?.workspaceCleanupState || 'active_or_retained',
           environment: isStagingLicenseCode(normalizedCode) ? 'staging' : existing?.environment || 'production',
           planType: existing?.planType || 'sekolah',
           maxSeats: effectiveMaxSeats,
@@ -2164,11 +2849,12 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
           teacherUsedDevices: cleanDev ? 1 : 0,
           teacherMaxDevices: MAX_DEVICES_PER_SCHOOL_TEACHER,
           lifecycleState: 'active',
+          workspaceGeneration: normalizeWorkspaceGeneration(existing?.workspaceGeneration),
           expiresAt: existing?.expiresAt ?? null,
         };
       }
 
-      // Jalur Lisensi Individu (1 atau 2 perangkat)
+      // Jalur Lisensi Individu / Biasa / Reseller / Pelanggan Reseller (1 atau 2 perangkat pribadi)
       const devices = Array.isArray(existing?.devices) ? [...existing.devices] : [];
 
       if (devices.includes(cleanDev)) {
@@ -2176,8 +2862,11 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
           code: cleanCode,
           maxSeats: effectiveMaxSeats,
           deviceId: cleanDev,
+          planType: planMeta.planType,
+          tier: planMeta.tier,
           lifecycleState: 'active',
-          expiresAt: existing?.expiresAt ?? null,
+          activatedAt: existingActivatedAt || undefined,
+          expiresAt: effectiveExpiresAt,
         });
         return {
           allowed: true,
@@ -2185,7 +2874,9 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
           maxSeats: effectiveMaxSeats,
           devices,
           lifecycleState: 'active',
-          expiresAt: existing?.expiresAt ?? null,
+          activatedAt: existingActivatedAt,
+          expiresAt: effectiveExpiresAt,
+          ...entitlementExtras,
         };
       }
 
@@ -2196,23 +2887,51 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
           usedSeats: devices.length,
           maxSeats: effectiveMaxSeats,
           devices,
-          message: `Aktivasi Ditolak! Kode lisensi ini telah mencapai batas maksimal perangkat (${devices.length}/${effectiveMaxSeats} perangkat: 1 Laptop + 1 HP) dan sudah terkunci pada perangkat pemilik pertama. Kode tidak dapat digunakan di perangkat ke-${devices.length + 1}.`,
+          message: `Kode lisensi ini telah mencapai batas maksimal perangkat (${devices.length}/${effectiveMaxSeats} perangkat: 1 Laptop + 1 HP). Hubungi Admin atau mitra tempat Anda membeli apabila berganti perangkat.`,
         };
       }
 
+      const devicesCountBeforePush = devices.length;
       devices.push(cleanDev);
-      const nowIso = new Date().toISOString();
+      const isAnnualCustomer = isResellerCustomer || isRegularAnnual;
+      const resolvedActivatedAt = isAnnualCustomer
+        ? existingActivatedAt || serverNowIso
+        : existingActivatedAt || undefined;
+      const isFirstUnexplicitAnnualActivation =
+        isRegularAnnual &&
+        devicesCountBeforePush === 0 &&
+        !existingActivatedAt &&
+        !existing?.explicitExpiresAt;
+      const resolvedExpiresAt = isResellerCustomer
+        ? existingExpiresAt || new Date(serverNowMs + ONE_YEAR_MS).toISOString()
+        : isFirstUnexplicitAnnualActivation
+        ? new Date(serverNowMs + ONE_YEAR_MS).toISOString()
+        : effectiveExpiresAt;
+      const resolvedRetentionDeadline = computeRetentionDeadlineIso(resolvedExpiresAt);
+
       const updatedRecord = {
         ...(existing || {}),
         licenseCode: normalizedCode,
+        customerId: existing?.customerId || deriveCustomerIdFromLicenseCode(cleanCode),
+        workspaceGeneration: normalizeWorkspaceGeneration(existing?.workspaceGeneration),
+        workspaceCleanupState: existing?.workspaceCleanupState || 'active_or_retained',
         environment: isStagingLicenseCode(normalizedCode) ? 'staging' : existing?.environment || 'production',
+        ...entitlementExtras,
         maxSeats: effectiveMaxSeats,
         devices,
         usedSeats: devices.length,
         lifecycleState: 'active',
+        ...(resolvedActivatedAt ? { activatedAt: resolvedActivatedAt } : {}),
+        ...(resolvedExpiresAt !== undefined
+          ? {
+              expiresAt: resolvedExpiresAt,
+              ...(isFirstUnexplicitAnnualActivation ? { explicitExpiresAt: false } : {}),
+            }
+          : {}),
+        ...(resolvedRetentionDeadline ? { retentionDeadline: resolvedRetentionDeadline } : {}),
         seatRevision: currentSeatRevision + 1,
         fenceToken,
-        updatedAt: nowIso,
+        updatedAt: serverNowIso,
       };
       const casRes = await atomicSaveSeatRecordWithCas({
         cleanCode,
@@ -2242,8 +2961,11 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
         code: cleanCode,
         maxSeats: effectiveMaxSeats,
         deviceId: cleanDev,
+        planType: planMeta.planType,
+        tier: planMeta.tier,
         lifecycleState: 'active',
-        expiresAt: existing?.expiresAt ?? null,
+        activatedAt: resolvedActivatedAt,
+        expiresAt: resolvedExpiresAt,
       });
 
       return {
@@ -2252,7 +2974,9 @@ export async function checkAndClaimServerSeat(cleanCode, deviceId, maxSeats, opt
         maxSeats: effectiveMaxSeats,
         devices,
         lifecycleState: 'active',
-        expiresAt: existing?.expiresAt ?? null,
+        activatedAt: resolvedActivatedAt ?? null,
+        expiresAt: resolvedExpiresAt,
+        ...entitlementExtras,
       };
     },
     { ttlMs: options.ttlMs, waitTimeoutMs: options.waitTimeoutMs }
@@ -2269,6 +2993,7 @@ export async function autoRegisterLicenseInAdminRegistry({
   teacherSeats,
   usedSeats: explicitUsedSeats,
   lifecycleState,
+  activatedAt,
   expiresAt,
   transactionId,
 }) {
@@ -2284,7 +3009,13 @@ export async function autoRegisterLicenseInAdminRegistry({
 
   const derivedPlanType =
     planType ||
-    (planPrefix === 'SP26'
+    (planPrefix === 'RS26'
+      ? 'reseller'
+      : planPrefix === 'RC26'
+      ? 'reseller_customer'
+      : planPrefix === 'RG26'
+      ? 'regular_annual'
+      : planPrefix === 'SP26'
       ? 'sekolah_pro'
       : planPrefix === 'SK26' || maxSeats >= 25
       ? 'sekolah'
@@ -2296,7 +3027,9 @@ export async function autoRegisterLicenseInAdminRegistry({
 
   const derivedTier =
     tier ||
-    (derivedPlanType === 'sekolah_pro'
+    (derivedPlanType === 'reseller'
+      ? 'reseller'
+      : derivedPlanType === 'sekolah_pro'
       ? 'sekolah_pro'
       : derivedPlanType === 'sekolah'
       ? 'sekolah'
@@ -2315,6 +3048,7 @@ export async function autoRegisterLicenseInAdminRegistry({
       if (label) target.label = label;
       if (planType) target.planType = planType;
       if (tier) target.tier = tier;
+      if (activatedAt && !target.activatedAt) target.activatedAt = activatedAt;
       if (expiresAt !== undefined) target.expiresAt = expiresAt;
       if (transactionId) target.transactionId = transactionId;
       if (teacherSeats) target.teacherSeats = teacherSeats;
@@ -2351,13 +3085,14 @@ export async function autoRegisterLicenseInAdminRegistry({
         ...(teacherSeats ? { teacherSeats } : {}),
         status: initialUsed > 0 ? 'aktif' : 'belum_aktif',
         lifecycleState: lifecycleState || (initialUsed > 0 ? 'active' : 'paid'),
+        ...(activatedAt ? { activatedAt } : {}),
         ...(expiresAt !== undefined ? { expiresAt } : {}),
         ...(transactionId ? { transactionId } : {}),
       });
     }
   }
 
-  const { configured } = getRedisCredentials();
+  const { configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     applyRegistryUpdate(localLicenseRegistryStore);
     return;
@@ -2378,6 +3113,7 @@ export async function autoRegisterLicenseInAdminRegistry({
     label: label || '',
     planType: planType || '',
     tier: tier || '',
+    activatedAt: activatedAt || '',
     hasExpiresAt: expiresAt !== undefined,
     expiresAt: expiresAt !== undefined ? expiresAt : null,
     transactionId: transactionId || '',
@@ -2400,6 +3136,7 @@ export async function autoRegisterLicenseInAdminRegistry({
       ...(teacherSeats ? { teacherSeats } : {}),
       status: computedUsed > 0 ? 'aktif' : 'belum_aktif',
       lifecycleState: resolvedLifecycle,
+      ...(activatedAt ? { activatedAt } : {}),
       ...(expiresAt !== undefined ? { expiresAt } : {}),
       ...(transactionId ? { transactionId } : {}),
     },
@@ -2455,19 +3192,55 @@ export function verifyLegacyProductionSerialOrDeviceCode(cleanCode, deviceId) {
         .slice(0, 4);
 
       if (cipher2 === expectedCipher2 && providedSig === expectedSig) {
+        if (prefix === 'RG26') {
+          return {
+            valid: true,
+            planType: 'regular_annual',
+            tier: 'guru',
+            entitlementType: 'regular_annual',
+            resellerRights: false,
+            maxSeats: 2,
+            environment: 'production',
+            formatVersion: 'V2',
+          };
+        }
+        if (prefix === 'RS26') {
+          return {
+            valid: true,
+            planType: 'reseller',
+            tier: 'reseller',
+            entitlementType: 'reseller_entitlement',
+            resellerRights: true,
+            maxSeats: 2,
+            environment: 'production',
+            formatVersion: 'V2',
+          };
+        }
+        if (prefix === 'RC26') {
+          return {
+            valid: true,
+            planType: 'reseller_customer',
+            tier: 'guru',
+            entitlementType: 'reseller_customer',
+            resellerRights: false,
+            maxSeats: 2,
+            environment: 'production',
+            formatVersion: 'V2',
+          };
+        }
         if (prefix === 'SK26') {
-          return { valid: true, planType: 'sekolah', tier: 'sekolah', maxSeats: 25, environment: 'production', formatVersion: 'V2' };
+          return { valid: true, planType: 'sekolah', tier: 'sekolah', entitlementType: 'legacy', resellerRights: false, maxSeats: 25, environment: 'production', formatVersion: 'V2' };
         }
         if (prefix === 'SP26') {
-          return { valid: true, planType: 'sekolah', tier: 'sekolah_pro', maxSeats: 25, environment: 'production', formatVersion: 'V2' };
+          return { valid: true, planType: 'sekolah', tier: 'sekolah_pro', entitlementType: 'legacy', resellerRights: false, maxSeats: 25, environment: 'production', formatVersion: 'V2' };
         }
         if (prefix === 'GP26') {
-          return { valid: true, planType: 'individu', tier: 'pro', maxSeats: 2, environment: 'production', formatVersion: 'V2' };
+          return { valid: true, planType: 'individu', tier: 'pro', entitlementType: 'legacy', resellerRights: false, maxSeats: 2, environment: 'production', formatVersion: 'V2' };
         }
         if (prefix === 'SL26') {
-          return { valid: true, planType: 'individu', tier: 'guru', maxSeats: 1, environment: 'production', formatVersion: 'V2' };
+          return { valid: true, planType: 'individu', tier: 'guru', entitlementType: 'legacy', resellerRights: false, maxSeats: 1, environment: 'production', formatVersion: 'V2' };
         }
-        return { valid: true, planType: 'individu', tier: 'guru', maxSeats: 2, environment: 'production', formatVersion: 'V2' };
+        return { valid: true, planType: 'individu', tier: 'guru', entitlementType: 'legacy', resellerRights: false, maxSeats: 2, environment: 'production', formatVersion: 'V2' };
       }
     }
   }
@@ -2535,6 +3308,15 @@ export default async function handler(req, res) {
       }
 
       const planId = String(body.planId || '').trim();
+      if (LEGACY_SERVER_PLAN_CATALOG[planId]) {
+        return res.status(400).json({
+          ok: false,
+          retired: true,
+          reason: 'LEGACY_PLAN_RETIRED',
+          retiredPlanId: planId,
+          message: `Paket lama '${planId}' sudah tidak tersedia untuk pembelian baru. Pilih 'regular_annual' (AsesMerdeka Personal) atau 'reseller_one_time' (AsesMerdeka Mitra).`,
+        });
+      }
       const planSpec = SERVER_PLAN_CATALOG[planId];
       if (!planSpec) {
         return res.status(400).json({
@@ -2572,6 +3354,29 @@ export default async function handler(req, res) {
         const mayarPaymentUrl = existingOrder?.mayarPaymentUrl || null;
         const mayarExpiredAt = existingOrder?.expiredAt || null;
 
+        const resellerPolicyOrderFields =
+          planSpec.resellerRights === true
+            ? {
+                entitlementType: 'reseller_entitlement',
+                resellerRights: true,
+                validityDays: null,
+                renewalRequired: false,
+                monthlyFee: 0,
+                perCustomerFee: 0,
+                wholesalePrice: 0,
+                platformCommissionRate: 0,
+                revenueDeductionRate: 0,
+                customerLimit: null,
+                pricingAuthority: 'RESELLER',
+              }
+            : {
+                entitlementType: planSpec.entitlementType || 'regular_annual',
+                resellerRights: false,
+                validityDays: planSpec.validityDays ?? 365,
+                renewalRequired: planSpec.renewalRequired ?? true,
+                pricingAuthority: 'PLATFORM',
+              };
+
         const orderRecord =
           existingOrder && existingOrder.status === 'paid'
             ? {
@@ -2586,6 +3391,7 @@ export default async function handler(req, res) {
                 planId: existingOrder.planId || planSpec.planId,
                 planType: existingOrder.planType || planSpec.planType,
                 tier: existingOrder.tier || planSpec.tier,
+                ...resellerPolicyOrderFields,
                 baseAmount: existingOrder.baseAmount || planSpec.price,
                 maxSeats: existingOrder.maxSeats || planSpec.maxSeats,
                 deviceId: existingOrder.deviceId || String(body.deviceId || '').trim().toUpperCase() || null,
@@ -2606,6 +3412,7 @@ export default async function handler(req, res) {
                 planId: planSpec.planId,
                 planType: planSpec.planType,
                 tier: planSpec.tier,
+                ...resellerPolicyOrderFields,
                 baseAmount: planSpec.price,
                 maxSeats: planSpec.maxSeats,
                 deviceId: String(body.deviceId || '').trim().toUpperCase() || null,
@@ -2670,7 +3477,9 @@ export default async function handler(req, res) {
         });
       }
 
-      const requestedPlanSpec = requestedPlanId ? SERVER_PLAN_CATALOG[requestedPlanId] : null;
+      const requestedPlanSpec = requestedPlanId
+        ? SERVER_PLAN_CATALOG[requestedPlanId] || LEGACY_SERVER_PLAN_CATALOG[requestedPlanId]
+        : null;
       if (requestedPlanId && !requestedPlanSpec) {
         return res.status(400).json({
           ok: false,
@@ -2694,14 +3503,18 @@ export default async function handler(req, res) {
         order?.planId ||
         requestedPlanId ||
         txRecord.planId ||
-        (txRecord.planType === 'sekolah'
+        (txRecord.planType === 'reseller'
+          ? 'reseller_one_time'
+          : txRecord.planType === 'regular_annual'
+          ? 'regular_annual'
+          : txRecord.planType === 'sekolah'
           ? 'pro_sekolah'
           : txRecord.planType === 'sekolah_pro'
           ? 'sekolah_pro'
           : txRecord.planType === 'pro'
           ? 'pro_ai'
           : 'pro_individu');
-      const planSpec = SERVER_PLAN_CATALOG[inferredPlanId];
+      const planSpec = SERVER_PLAN_CATALOG[inferredPlanId] || LEGACY_SERVER_PLAN_CATALOG[inferredPlanId];
       if (!planSpec) {
         return res.status(400).json({
           ok: false,
@@ -2825,6 +3638,9 @@ export default async function handler(req, res) {
         });
       }
 
+      const resolvedExpiresAt =
+        seatClaim?.expiresAt !== undefined ? seatClaim.expiresAt : null;
+
       return res.status(200).json({
         ok: true,
         verified: true,
@@ -2838,6 +3654,18 @@ export default async function handler(req, res) {
         amount: verifiedAmount,
         planId: order?.planId || planSpec.planId,
         planType: txRecord.planType || planSpec.planType,
+        tier: seatClaim?.tier || planSpec.tier,
+        entitlementType: seatClaim?.entitlementType || planSpec.entitlementType || 'legacy',
+        resellerRights: Boolean(seatClaim?.resellerRights ?? planSpec.resellerRights),
+        ...(seatClaim?.resellerId ? { resellerId: seatClaim.resellerId } : {}),
+        ...(seatClaim?.resellerStatus ? { resellerStatus: seatClaim.resellerStatus } : {}),
+        ...(resolvedExpiresAt !== undefined ? { expiresAt: resolvedExpiresAt } : {}),
+        ...(!seatClaim && planSpec.planId === 'regular_annual'
+          ? {
+              activationStartsValidity: true,
+              validityNote: 'Masa aktif 365 hari dimulai saat perangkat pertama diaktivasi.',
+            }
+          : {}),
         ...(seatClaim ? { usedSeats: seatClaim.usedSeats, maxSeats: seatClaim.maxSeats } : {}),
       });
     }
@@ -2889,12 +3717,46 @@ export default async function handler(req, res) {
           message: 'Tanda tangan kode lisensi staging tidak valid.',
         });
       }
+
+      const statusPrefix = extractLicensePlanPrefix(rawCode);
+      if (statusPrefix === 'RS26' && (!seatRecord || seatRecord.resellerRights !== true || seatRecord.entitlementType !== 'reseller_entitlement')) {
+        return res.status(403).json({
+          valid: false,
+          resellerUnauthorized: true,
+          reason: 'RESELLER_ENTITLEMENT_NOT_AUTHORIZED',
+          message: 'Hak reseller tidak terdaftar atau tidak sah di server.',
+        });
+      }
+      if (statusPrefix === 'RC26' && (!seatRecord || seatRecord.entitlementType !== 'reseller_customer' || !seatRecord.resellerOwnerId)) {
+        return res.status(403).json({
+          valid: false,
+          reason: 'CUSTOMER_LICENSE_NOT_PROVISIONED',
+          message: 'Kode lisensi belum terdaftar atau belum diaktifkan. Hubungi Admin atau mitra tempat Anda membeli.',
+        });
+      }
+
+      const claimedStatusResellerId = String(body.resellerId || body.resellerOwnerId || '')
+        .trim()
+        .toUpperCase();
+      if (
+        seatRecord &&
+        statusPrefix === 'RC26' &&
+        claimedStatusResellerId &&
+        claimedStatusResellerId !== String(seatRecord.resellerOwnerId || '').trim().toUpperCase()
+      ) {
+        return res.status(403).json({
+          valid: false,
+          reason: 'RESELLER_ID_MISMATCH',
+          message: 'Identitas reseller tidak cocok dengan catatan pemilik di server.',
+        });
+      }
+
       if (seatRecord) {
         const isInternalCode = Boolean(verifyInternalSerialOrDeviceCode(rawCode, _deviceId));
         const isLegacySchoolStatus = isSchoolLicenseCodeServer(rawCode, seatRecord.maxSeats, seatRecord);
         const legacyMinPriceStatus = isLegacySchoolStatus
-          ? SERVER_PLAN_CATALOG.pro_sekolah.price
-          : SERVER_PLAN_CATALOG.pro_individu.price;
+          ? LEGACY_SERVER_PLAN_CATALOG.pro_sekolah.price
+          : LEGACY_SERVER_PLAN_CATALOG.pro_individu.price;
         const hasStatusLifecycle =
           typeof seatRecord.lifecycleState === 'string' && seatRecord.lifecycleState.trim() !== '';
         const hasVerifiedAuthorityStatus =
@@ -2956,12 +3818,25 @@ export default async function handler(req, res) {
         });
       }
 
+      const statusMeta = deriveServerPlanMetadataFromPrefix(statusPrefix, seatRecord);
       return res.status(200).json({
         valid: true,
-        planType: isSchool ? 'sekolah' : 'individu',
+        planType: isSchool ? 'sekolah' : statusMeta.planType,
+        tier: statusMeta.tier,
+        entitlementType: statusMeta.entitlementType,
+        resellerRights: statusMeta.resellerRights,
+        renewalRequired: statusMeta.renewalRequired,
+        ...(seatRecord?.resellerId ? { resellerId: seatRecord.resellerId } : {}),
+        ...(seatRecord?.resellerStatus ? { resellerStatus: seatRecord.resellerStatus } : {}),
+        ...(seatRecord?.resellerOwnerId ? { resellerOwnerId: seatRecord.resellerOwnerId } : {}),
         usedSeats: getEffectiveUsedSeatCount(seatRecord),
         maxSeats: seatRecord.maxSeats,
+        customerId: seatRecord?.customerId || deriveCustomerIdFromLicenseCode(rawCode),
+        workspaceGeneration: normalizeWorkspaceGeneration(seatRecord?.workspaceGeneration),
+        workspaceCleanupState: seatRecord?.workspaceCleanupState || 'active_or_retained',
+        activatedAt: seatRecord?.activatedAt ?? null,
         expiresAt: seatRecord.expiresAt ?? null,
+        retentionDeadline: computeRetentionDeadlineIso(seatRecord.expiresAt),
         lifecycleState: evaluateServerLifecycleState(seatRecord),
       });
     }
@@ -2980,37 +3855,90 @@ export default async function handler(req, res) {
 
     // Fitur Admin untuk me-reset daftar perangkat pada kode tertentu di Upstash Redis
     if (action === 'reset_seats') {
-      const adminPinHash = computeHash36(`ADMIN_KEYGEN_V1:${String(body.adminPin || '').trim()}:MERDEKA_SALT_2026`);
-      if (adminPinHash !== '2ID3PNQBIO') {
-        return res.status(403).json({ ok: false, message: 'PIN Admin tidak valid.' });
-      }
-      const prevRecord = await getSeatRecordFromRedis(rawCode);
-      const resetEnvCheck = validateLicenseEnvironmentBoundary(rawCode, prevRecord);
-      if (!resetEnvCheck.allowed) {
-        return res.status(resetEnvCheck.status || 403).json({
+      if (hasAdminPinInQueryString(req)) {
+        return res.status(400).json({
           ok: false,
-          forbiddenEnvironment: true,
-          reason: resetEnvCheck.reason,
-          message: resetEnvCheck.message,
+          reason: 'QUERY_PIN_FORBIDDEN',
+          message: 'PIN Admin tidak diizinkan melalui parameter URL. Gunakan header X-Admin-Pin atau body.',
         });
       }
-      const prefixFromCode = extractLicensePlanPrefix(rawCode);
-      const isSchoolReset = prefixFromCode === 'SK26' || prefixFromCode === 'SP26';
-      await saveSeatRecordToRedis(rawCode, {
-        ...(prevRecord || {}),
-        licenseCode: rawCode,
-        environment: isStagingLicenseCode(rawCode) ? 'staging' : prevRecord?.environment || 'production',
-        maxSeats: prevRecord?.maxSeats || (isSchoolReset ? 25 : 2),
-        devices: [],
-        ...(prevRecord?.teacherSeats ? { teacherSeats: {} } : {}),
-        usedSeats: 0,
-        lifecycleState: 'paid',
-        updatedAt: new Date().toISOString(),
-      });
-      return res.status(200).json({
-        ok: true,
-        message: `Daftar kunci perangkat untuk kode ${rawCode} berhasil di-reset di Cloud Redis.`,
-      });
+      const rlCheck = await checkResetSeatsRateLimit(req);
+      if (!rlCheck.allowed) {
+        res.setHeader('Retry-After', String(rlCheck.retryAfterSeconds));
+        return res.status(429).json({
+          ok: false,
+          rateLimited: true,
+          retryAfterSeconds: rlCheck.retryAfterSeconds,
+          message: `Terlalu banyak percobaan PIN Admin yang gagal. Coba lagi dalam ${rlCheck.retryAfterSeconds} detik.`,
+        });
+      }
+      const providedAdminPin = String(body.adminPin || req.headers?.['x-admin-pin'] || '').trim();
+      const pinCheck = evaluateAdminPinCheck(providedAdminPin);
+      if (!pinCheck.configured) {
+        return res.status(503).json({
+          ok: false,
+          reason: 'ADMIN_PIN_NOT_CONFIGURED',
+          message: 'Konfigurasi PIN Admin server belum tersedia.',
+        });
+      }
+      if (!pinCheck.valid) {
+        await recordResetSeatsFailure(req);
+        return res.status(403).json({ ok: false, message: 'PIN Admin tidak valid.' });
+      }
+      await clearResetSeatsFailure(req);
+
+      const resetOutcome = await withDistributedLock(
+        [`seat:${rawCode}`],
+        async ({ lockKeys, ownerToken, fenceToken }) => {
+          const prevRecord = await getSeatRecordFromRedis(rawCode);
+          const resetEnvCheck = validateLicenseEnvironmentBoundary(rawCode, prevRecord);
+          if (!resetEnvCheck.allowed) {
+            return {
+              status: resetEnvCheck.status || 403,
+              payload: {
+                ok: false,
+                forbiddenEnvironment: true,
+                reason: resetEnvCheck.reason,
+                message: resetEnvCheck.message,
+              },
+            };
+          }
+          const prefixFromCode = extractLicensePlanPrefix(rawCode);
+          const isSchoolReset = prefixFromCode === 'SK26' || prefixFromCode === 'SP26';
+          const nextFenceToken = Math.max(fenceToken || 0, Number(prevRecord?.fenceToken) || 0);
+          await saveSeatRecordToRedis(
+            rawCode,
+            {
+              ...(prevRecord || {}),
+              licenseCode: rawCode,
+              environment: isStagingLicenseCode(rawCode)
+                ? 'staging'
+                : prevRecord?.environment || 'production',
+              maxSeats: prevRecord?.maxSeats || (isSchoolReset ? 25 : 2),
+              devices: [],
+              ...(prevRecord?.teacherSeats ? { teacherSeats: {} } : {}),
+              usedSeats: 0,
+              lifecycleState: 'paid',
+              fenceToken: nextFenceToken,
+              updatedAt: new Date().toISOString(),
+            },
+            {
+              lockKey: lockKeys?.[0],
+              ownerToken,
+              expectedFenceToken: nextFenceToken,
+            }
+          );
+          return {
+            status: 200,
+            payload: {
+              ok: true,
+              message: `Daftar kunci perangkat untuk kode ${rawCode} berhasil di-reset di Cloud Redis.`,
+            },
+          };
+        },
+        { fenceNamespace: `SEAT:${rawCode}` }
+      );
+      return res.status(resetOutcome.status).json(resetOutcome.payload);
     }
 
     // Jika aktivasi mewajibkan bukti pembayaran (requirePaymentProof / invoiceId / orderId / transactionId), validasi dari Persistent Registry
@@ -3041,7 +3969,11 @@ export default async function handler(req, res) {
       const proofPlanId =
         verifyOrder?.planId ||
         txProof.planId ||
-        (txProof.planType === 'sekolah'
+        (txProof.planType === 'reseller' || proofPrefix === 'RS26'
+          ? 'reseller_one_time'
+          : txProof.planType === 'regular_annual' || proofPrefix === 'RG26'
+          ? 'regular_annual'
+          : txProof.planType === 'sekolah'
           ? 'pro_sekolah'
           : txProof.planType === 'sekolah_pro'
           ? 'sekolah_pro'
@@ -3054,7 +3986,8 @@ export default async function handler(req, res) {
           : proofPrefix === 'GP26'
           ? 'pro_ai'
           : 'pro_individu');
-      const proofPlanSpec = SERVER_PLAN_CATALOG[proofPlanId];
+      const proofPlanSpec =
+        SERVER_PLAN_CATALOG[proofPlanId] || LEGACY_SERVER_PLAN_CATALOG[proofPlanId];
       const proofAmount = parseValidPaymentAmount(txProof.amount);
       if (!proofPlanSpec || proofAmount === null || proofAmount < proofPlanSpec.price) {
         return res.status(400).json({
@@ -3075,8 +4008,10 @@ export default async function handler(req, res) {
     // 0. Cek apakah kode lisensi adalah Kode Terenkripsi AsesMerdeka (ASM-...)
     const internalMatch = verifyInternalSerialOrDeviceCode(rawCode, _deviceId);
     if (internalMatch) {
+      const claimedResellerId = String(body.resellerId || body.resellerOwnerId || '').trim();
       const seatCheck = await checkAndClaimServerSeat(rawCode, _deviceId, internalMatch.maxSeats, {
         teacherPin,
+        claimedResellerId,
       });
       if (!seatCheck.allowed) {
         return res.status(403).json({
@@ -3089,6 +4024,8 @@ export default async function handler(req, res) {
           revoked: Boolean(seatCheck.revoked),
           expired: Boolean(seatCheck.expired),
           suspended: Boolean(seatCheck.suspended),
+          resellerUnauthorized: Boolean(seatCheck.resellerUnauthorized),
+          resellerStatus: seatCheck.resellerStatus,
           paymentUnverified: Boolean(seatCheck.paymentUnverified),
           lifecycleState: seatCheck.lifecycleState,
           expiresAt: seatCheck.expiresAt ?? null,
@@ -3101,22 +4038,47 @@ export default async function handler(req, res) {
         });
       }
 
+      const resolvedPlanType = seatCheck.planType || internalMatch.planType;
+      const resolvedTier = seatCheck.tier || internalMatch.tier;
+      const resolvedEntitlement =
+        seatCheck.entitlementType || internalMatch.entitlementType || 'legacy';
+      const resolvedResellerRights = Boolean(seatCheck.resellerRights);
+
+      let activeMessage = `Lisensi AsesMerdeka aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Perangkat).`;
+      if (resolvedPlanType === 'sekolah' || resolvedPlanType === 'sekolah_pro') {
+        activeMessage = `Lisensi Kolektif Sekolah aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Kursi Guru${seatCheck.teacherUsedDevices ? ` • Perangkat Anda: ${seatCheck.teacherUsedDevices}/${seatCheck.teacherMaxDevices}` : ''}).`;
+      } else if (resolvedEntitlement === 'reseller_entitlement') {
+        activeMessage = `Program AsesMerdeka Mitra & akses pribadi aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Perangkat).`;
+      } else if (resolvedEntitlement === 'regular_annual') {
+        activeMessage = `Lisensi AsesMerdeka Personal (12 Bulan) aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Perangkat).`;
+      } else if (resolvedEntitlement === 'reseller_customer') {
+        activeMessage = `Lisensi AsesMerdeka (12 Bulan) aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Perangkat).`;
+      }
+
       return res.status(200).json({
         valid: true,
         environment: internalMatch.environment || 'production',
-        planType: internalMatch.planType,
-        tier: internalMatch.tier,
+        planType: resolvedPlanType,
+        tier: resolvedTier,
+        entitlementType: resolvedEntitlement,
+        resellerRights: resolvedResellerRights,
+        renewalRequired: Boolean(seatCheck.renewalRequired),
+        ...(seatCheck.resellerId ? { resellerId: seatCheck.resellerId } : {}),
+        ...(seatCheck.resellerStatus ? { resellerStatus: seatCheck.resellerStatus } : {}),
+        ...(seatCheck.resellerOwnerId ? { resellerOwnerId: seatCheck.resellerOwnerId } : {}),
+        ...(seatCheck.resellerOwnerCode ? { resellerOwnerCode: seatCheck.resellerOwnerCode } : {}),
+        ...(resolvedResellerRights ? buildResellerPolicyFieldsServer(true) : {}),
         usedSeats: seatCheck.usedSeats,
         maxSeats: seatCheck.maxSeats,
         teacherKey: seatCheck.teacherKey,
         teacherUsedDevices: seatCheck.teacherUsedDevices,
         teacherMaxDevices: seatCheck.teacherMaxDevices,
         lifecycleState: seatCheck.lifecycleState || 'active',
+        workspaceGeneration: normalizeWorkspaceGeneration(seatCheck.workspaceGeneration),
+        activatedAt: seatCheck.activatedAt ?? null,
         expiresAt: seatCheck.expiresAt ?? null,
-        message:
-          internalMatch.planType === 'sekolah' || internalMatch.planType === 'sekolah_pro'
-            ? `Lisensi Kolektif Sekolah aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Kursi Guru${seatCheck.teacherUsedDevices ? ` • Perangkat Anda: ${seatCheck.teacherUsedDevices}/${seatCheck.teacherMaxDevices}` : ''}).`
-            : `Lisensi Guru Mandiri aktif (${seatCheck.usedSeats}/${seatCheck.maxSeats} Perangkat).`,
+        retentionDeadline: computeRetentionDeadlineIso(seatCheck.expiresAt),
+        message: activeMessage,
         details: rawCode,
       });
     }
@@ -3155,8 +4117,8 @@ export default async function handler(req, res) {
       const legacyPlanType = isLegacySchool ? 'sekolah' : 'individu';
       const legacyTier = isLegacySchool ? 'sekolah' : 'guru';
       const legacyMinPrice = isLegacySchool
-        ? SERVER_PLAN_CATALOG.pro_sekolah.price
-        : SERVER_PLAN_CATALOG.pro_individu.price;
+        ? LEGACY_SERVER_PLAN_CATALOG.pro_sekolah.price
+        : LEGACY_SERVER_PLAN_CATALOG.pro_individu.price;
 
       const hasExplicitLifecycle =
         typeof existingSeatRecord.lifecycleState === 'string' &&
@@ -3231,7 +4193,7 @@ export default async function handler(req, res) {
         verified: false,
         activated: false,
         redisUnavailable: true,
-        reason: 'REDIS_UNAVAILABLE',
+        reason: error?.reason || 'REDIS_UNAVAILABLE',
         message: error.message,
       });
     }
@@ -3273,8 +4235,8 @@ export default async function handler(req, res) {
       ok: false,
       verified: false,
       activated: false,
+      reason: 'INTERNAL_SERVER_ERROR',
       message: 'Terjadi kesalahan internal pada server saat memverifikasi lisensi.',
-      error: error?.message,
     });
   }
 }

@@ -1,10 +1,18 @@
 import crypto from 'node:crypto';
 import {
   getRedisCredentials,
+  assertRedisConfiguredForProduction,
+  evaluateAdminPinCheck,
+  RedisUnavailableError,
+  FencedWriteConflictError,
+  LockContentionError,
+  evalRedisScript,
+  LUA_UPSERT_ADMIN_REGISTRY_SCRIPT,
   getSeatRecordFromRedis,
   saveSeatRecordToRedis,
   deleteSeatRecordFromRedis,
   revokeLicenseInRedis,
+  isLicenseRevokedInRedis,
   localLicenseRegistryStore,
   getEffectiveUsedSeatCount,
   evaluateServerLifecycleState,
@@ -18,8 +26,26 @@ import {
   isStagingLicenseCode,
   isDeprecatedStagingLicenseCode,
   validateLicenseEnvironmentBoundary,
+  extractLicensePlanPrefix,
+  buildResellerPolicyFieldsServer,
+  withDistributedLock,
+  getResellerPaymentRefRecord,
+  saveResellerPaymentRefRecord,
+  getCustomerRenewalRefRecord,
+  saveCustomerRenewalRefRecord,
+  parseValidPaymentAmount,
 } from './activate-license.js';
 import { OFFICIAL_SEEDED_LICENSES } from './officialSeeds.js';
+import {
+  deriveCustomerIdFromLicenseCode,
+  normalizeWorkspaceGeneration,
+  computeRetentionDeadlineIso,
+  computeRenewalGenerationTransition,
+  runWorkspaceRetentionDryRun,
+  simulateWorkspaceRetentionBackfill,
+  sanitizeDryRunReportForHttp,
+  fetchWithTimeout,
+} from './_lib/workspaceRetention.js';
 
 export { localLicenseRegistryStore };
 
@@ -41,25 +67,43 @@ function resolveAdminRateLimitKey(req) {
 async function checkAdminRateLimit(req) {
   const key = resolveAdminRateLimitKey(req);
   const now = Date.now();
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   let entry = null;
 
   if (!configured) {
     entry = localAdminRateLimitStore.get(key) || null;
   } else {
+    let res;
     try {
-      const res = await fetch(`${url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`, {
+      res = await fetchWithTimeout(`${url.replace(/\/$/, '')}/get/${encodeURIComponent(key)}`, {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (res.ok) {
-        const data = await res.json().catch(() => null);
-        if (data?.result) {
-          entry = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
-        }
-      }
     } catch {
-      entry = localAdminRateLimitStore.get(key) || null;
+      throw new RedisUnavailableError(
+        'Layanan rate limit Admin tidak tersedia.',
+        'REDIS_RATE_LIMIT_UNAVAILABLE'
+      );
+    }
+    if (!res || !res.ok) {
+      throw new RedisUnavailableError(
+        'Layanan rate limit Admin tidak tersedia.',
+        'REDIS_RATE_LIMIT_UNAVAILABLE'
+      );
+    }
+    const data = await res.json().catch(() => null);
+    if (!data || data.error) {
+      throw new RedisUnavailableError(
+        'Layanan rate limit Admin tidak tersedia.',
+        'REDIS_RATE_LIMIT_UNAVAILABLE'
+      );
+    }
+    if (data.result) {
+      try {
+        entry = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
+      } catch {
+        entry = null;
+      }
     }
   }
 
@@ -83,7 +127,7 @@ async function recordFailedAdminAttempt(req) {
   if (configured) {
     try {
       const ttlSec = Math.max(60, Math.ceil((resetAt - now) / 1000));
-      await fetch(`${url.replace(/\/$/, '')}/set/${encodeURIComponent(key)}?EX=${ttlSec}`, {
+      await fetchWithTimeout(`${url.replace(/\/$/, '')}/set/${encodeURIComponent(key)}?EX=${ttlSec}`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -92,7 +136,7 @@ async function recordFailedAdminAttempt(req) {
         body: JSON.stringify(record),
       });
     } catch {
-      // ignore
+      // ignore write failure during failure logging
     }
   }
 }
@@ -103,19 +147,17 @@ async function clearAdminFailedAttempts(req) {
   const { url, token, configured } = getRedisCredentials();
   if (configured) {
     try {
-      await fetch(`${url.replace(/\/$/, '')}/del/${encodeURIComponent(key)}`, {
+      await fetchWithTimeout(`${url.replace(/\/$/, '')}/del/${encodeURIComponent(key)}`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
     } catch {
-      // ignore
+      // ignore cleanup failure
     }
   }
 }
 
 const REGISTRY_REDIS_KEY = 'asesmerdeka:admin:license_registry:v1';
-const EXPECTED_ADMIN_PIN_HASH_36 = '2ID3PNQBIO';
-const ADMIN_PIN_SHA256 = '1b088972675a71586edd3702980f4228826fbb266e8b0efd2e06ab57faf18a8c';
 
 function computeHash36(input) {
   let h1 = 0xdeadbeef ^ input.length;
@@ -138,32 +180,7 @@ function normalizeLicenseCode(raw) {
     .toUpperCase();
 }
 
-function verifyAdminPin(pin) {
-  if (!pin || typeof pin !== 'string') return false;
-  const cleanPin = pin.trim();
-  if (cleanPin.length < 4) return false;
-
-  const envPin = (process.env.ADMIN_PIN || process.env.VITE_ADMIN_PIN || '').trim();
-  if (envPin) {
-    const a = Buffer.from(cleanPin, 'utf8');
-    const b = Buffer.from(envPin, 'utf8');
-    return a.length === b.length && crypto.timingSafeEqual(a, b);
-  }
-
-  const hash36 = computeHash36(`ADMIN_KEYGEN_V1:${cleanPin}:MERDEKA_SALT_2026`);
-  if (hash36 === EXPECTED_ADMIN_PIN_HASH_36) return true;
-
-  try {
-    const inputSha = crypto.createHash('sha256').update(cleanPin).digest('hex');
-    const a = Buffer.from(inputSha, 'hex');
-    const b = Buffer.from(ADMIN_PIN_SHA256, 'hex');
-    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-      return true;
-    }
-  } catch {}
-
-  return false;
-}
+// Admin PIN verification centralized via evaluateAdminPinCheck (fail-closed 503 in prod/preview when ADMIN_PIN is missing).
 
 function safeParseJson(raw) {
   try {
@@ -182,31 +199,52 @@ function isStagingRegistryEntry(item) {
 }
 
 async function readRawRegistryFromRedis() {
-  const { url, token, configured } = getRedisCredentials();
+  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
   if (!configured) {
     return [...localLicenseRegistryStore];
   }
 
   const endpoint = `${url.replace(/\/$/, '')}/get/${encodeURIComponent(REGISTRY_REDIS_KEY)}`;
+  let res;
   try {
-    const res = await fetch(endpoint, {
+    res = await fetchWithTimeout(endpoint, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (res.ok) {
-      const data = await res.json().catch(() => null);
-      if (data && data.result) {
-        const parsed = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
-        if (Array.isArray(parsed)) {
-          return parsed;
-        }
-      }
-      return [];
-    }
   } catch {
-    return [...localLicenseRegistryStore];
+    throw new RedisUnavailableError(
+      'Gagal membaca registri lisensi dari Redis.',
+      'REDIS_REGISTRY_READ_FAILED'
+    );
   }
-  return [];
+  if (!res || !res.ok) {
+    throw new RedisUnavailableError(
+      'Gagal membaca registri lisensi dari Redis.',
+      'REDIS_REGISTRY_READ_FAILED'
+    );
+  }
+  const data = await res.json().catch(() => null);
+  if (!data || data.error) {
+    throw new RedisUnavailableError(
+      'Respons pembacaan registri lisensi dari Redis tidak valid.',
+      'REDIS_REGISTRY_READ_FAILED'
+    );
+  }
+  if (data.result === null || data.result === undefined || data.result === '') {
+    return [];
+  }
+  try {
+    const parsed = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
+    if (!Array.isArray(parsed)) {
+      throw new Error('Registry payload is not an array');
+    }
+    return parsed;
+  } catch {
+    throw new RedisUnavailableError(
+      'Format registri lisensi pada Redis tidak valid.',
+      'REDIS_REGISTRY_READ_FAILED'
+    );
+  }
 }
 
 async function getRegistryFromRedis() {
@@ -251,7 +289,8 @@ async function getRegistryFromRedis() {
   });
 }
 
-async function saveRegistryToRedis(registryList) {
+async function upsertRegistryEntryAtomic(entry) {
+  if (!entry || !entry.code) return;
   const runtimeEnv = resolveLicenseRuntimeEnvironment();
   if (
     runtimeEnv !== 'production' &&
@@ -261,57 +300,46 @@ async function saveRegistryToRedis(registryList) {
   ) {
     return;
   }
+  const itemIsStaging = isStagingRegistryEntry(entry);
+  if (runtimeEnv === 'preview' && !itemIsStaging) return;
+  if (runtimeEnv === 'production' && itemIsStaging) return;
 
-  const outgoingItems = (Array.isArray(registryList) ? registryList : []).filter((item) => {
-    if (!item || !item.code) return false;
-    const itemIsStaging = isStagingRegistryEntry(item);
-    if (runtimeEnv === 'preview') return itemIsStaging;
-    if (runtimeEnv === 'production') return !itemIsStaging;
-    return true;
-  });
-
-  const existingRaw = await readRawRegistryFromRedis();
-  const outgoingCodes = new Set(outgoingItems.map((item) => item.code));
-  const preservedItems = existingRaw.filter((item) => {
-    if (!item || !item.code) return false;
-    if (outgoingCodes.has(item.code)) return false;
-    const itemIsStaging = isStagingRegistryEntry(item);
-    if (runtimeEnv === 'preview') {
-      return !itemIsStaging || Boolean(item.deleted);
-    }
-    if (runtimeEnv === 'production') {
-      return itemIsStaging || Boolean(item.deleted);
-    }
-    return Boolean(item.deleted);
-  });
-
-  const mergedRegistry = [...outgoingItems, ...preservedItems];
-
-  const { url, token, configured } = getRedisCredentials();
+  const { configured } = assertRedisConfiguredForProduction(getRedisCredentials());
+  const normalizedEntry = { ...entry, updatedAt: entry.updatedAt || new Date().toISOString() };
   if (!configured) {
-    localLicenseRegistryStore.length = 0;
-    localLicenseRegistryStore.push(...mergedRegistry);
+    const idx = localLicenseRegistryStore.findIndex((item) => item && item.code === normalizedEntry.code);
+    if (idx >= 0) {
+      localLicenseRegistryStore[idx] = normalizedEntry;
+    } else {
+      localLicenseRegistryStore.unshift(normalizedEntry);
+    }
     return;
   }
 
-  const endpoint = `${url.replace(/\/$/, '')}/set/${encodeURIComponent(REGISTRY_REDIS_KEY)}`;
-  try {
-    await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'text/plain;charset=utf-8',
-      },
-      body: JSON.stringify(mergedRegistry),
-    });
-  } catch {
-    localLicenseRegistryStore.length = 0;
-    localLicenseRegistryStore.push(...mergedRegistry);
+  const evalRes = await evalRedisScript(
+    LUA_UPSERT_ADMIN_REGISTRY_SCRIPT,
+    [REGISTRY_REDIS_KEY],
+    [
+      JSON.stringify({
+        code: normalizedEntry.code,
+        updatedAt: normalizedEntry.updatedAt,
+        replaceEntry: normalizedEntry,
+      }),
+    ]
+  );
+  const tag = Array.isArray(evalRes.result) ? evalRes.result[0] : '';
+  if (tag !== 'OK') {
+    throw new RedisUnavailableError(
+      'Gagal memperbarui registri lisensi secara atomik di Redis.',
+      'REDIS_REGISTRY_WRITE_FAILED'
+    );
   }
 }
 
+// Mutasi registri menggunakan upsertRegistryEntryAtomic (LUA_UPSERT_ADMIN_REGISTRY_SCRIPT) — tidak lagi menimpa seluruh array.
+
 function generateOfficialLicenseCode(prefix, seed) {
-  const validPrefixes = ['GM26', 'SK26', 'GP26', 'SP26', 'SL26'];
+  const validPrefixes = ['RG26', 'RS26', 'RC26', 'GM26', 'SK26', 'GP26', 'SP26', 'SL26'];
   const cleanPrefix = validPrefixes.includes(prefix) ? prefix : 'GM26';
   const cleanSeed = String(seed || '')
     .replace(/[^A-Z0-9]/gi, '')
@@ -366,7 +394,15 @@ export default async function handler(req, res) {
     const body = typeof req.body === 'string' ? safeParseJson(req.body) : req.body || {};
     const adminPin = String(body.adminPin || req.headers?.['x-admin-pin'] || '').trim();
 
-    if (!verifyAdminPin(adminPin)) {
+    const pinCheck = evaluateAdminPinCheck(adminPin);
+    if (!pinCheck.configured) {
+      return res.status(503).json({
+        ok: false,
+        reason: 'ADMIN_PIN_NOT_CONFIGURED',
+        message: 'Konfigurasi PIN Admin server belum tersedia.',
+      });
+    }
+    if (!pinCheck.valid) {
       await recordFailedAdminAttempt(req);
       return res.status(403).json({
         ok: false,
@@ -416,13 +452,76 @@ export default async function handler(req, res) {
             false
           );
           const status = usedSeats > 0 ? 'aktif' : 'belum_aktif';
+          const resolvedPlanType = seatRecord?.planType || item.planType || 'individu';
+          const resolvedEntitlement =
+            seatRecord?.entitlementType ||
+            item.entitlementType ||
+            (resolvedPlanType === 'reseller'
+              ? 'reseller_entitlement'
+              : resolvedPlanType === 'reseller_customer'
+              ? 'reseller_customer'
+              : resolvedPlanType === 'regular_annual'
+              ? 'regular_annual'
+              : 'legacy');
+          const resolvedResellerRights = Boolean(
+            seatRecord?.resellerRights ?? item.resellerRights ?? resolvedEntitlement === 'reseller_entitlement'
+          );
+          const resolvedResellerId = seatRecord?.resellerId || item.resellerId;
+          const resolvedResellerStatus =
+            seatRecord?.resellerStatus ||
+            item.resellerStatus ||
+            (resolvedEntitlement === 'reseller_entitlement'
+              ? lifecycleState === 'suspended'
+                ? 'suspended'
+                : 'active'
+              : undefined);
+          const resolvedOwnerId = seatRecord?.resellerOwnerId || item.resellerOwnerId;
+          const resolvedOwnerCode = seatRecord?.resellerOwnerCode || item.resellerOwnerCode;
+          const resolvedAuditLog = Array.isArray(seatRecord?.statusAuditLog)
+            ? seatRecord.statusAuditLog
+            : Array.isArray(item.statusAuditLog)
+            ? item.statusAuditLog
+            : undefined;
+          const resolvedRenewalHistory = Array.isArray(seatRecord?.renewalHistory)
+            ? seatRecord.renewalHistory
+            : Array.isArray(item.renewalHistory)
+            ? item.renewalHistory
+            : undefined;
+
           return {
             ...item,
+            planType: resolvedPlanType,
+            tier: seatRecord?.tier || item.tier,
+            entitlementType: resolvedEntitlement,
+            resellerRights: resolvedResellerRights,
+            ...(resolvedResellerId ? { resellerId: resolvedResellerId } : {}),
+            ...(resolvedResellerStatus ? { resellerStatus: resolvedResellerStatus } : {}),
+            ...(resolvedOwnerId ? { resellerOwnerId: resolvedOwnerId } : {}),
+            ...(resolvedOwnerCode ? { resellerOwnerCode: resolvedOwnerCode } : {}),
+            ...(seatRecord?.paymentRef || item.paymentRef
+              ? { paymentRef: seatRecord?.paymentRef || item.paymentRef }
+              : {}),
+            ...(seatRecord?.paymentVerifiedAt || item.paymentVerifiedAt
+              ? { paymentVerifiedAt: seatRecord?.paymentVerifiedAt || item.paymentVerifiedAt }
+              : {}),
+            ...(seatRecord?.paymentAmount ?? item.paymentAmount
+              ? { paymentAmount: seatRecord?.paymentAmount ?? item.paymentAmount }
+              : {}),
+            ...(seatRecord?.suspensionReason ?? item.suspensionReason
+              ? { suspensionReason: seatRecord?.suspensionReason ?? item.suspensionReason }
+              : {}),
+            ...(resolvedAuditLog ? { statusAuditLog: resolvedAuditLog } : {}),
+            ...(resolvedRenewalHistory ? { renewalHistory: resolvedRenewalHistory } : {}),
+            ...(seatRecord?.renewalRequired !== undefined || item.renewalRequired !== undefined
+              ? { renewalRequired: seatRecord?.renewalRequired ?? item.renewalRequired }
+              : {}),
+            ...(resolvedResellerRights ? buildResellerPolicyFieldsServer(true) : {}),
             maxSeats,
             usedSeats,
             devices,
             ...(teacherSeats ? { teacherSeats, activeTeacherCount: usedSeats } : {}),
             ...(isSchool ? { maxDevicesPerTeacher: 2 } : {}),
+            activatedAt: seatRecord?.activatedAt ?? item.activatedAt ?? null,
             expiresAt,
             renewedAt: seatRecord?.renewedAt || item.renewedAt || null,
             lifecycleState,
@@ -431,6 +530,22 @@ export default async function handler(req, res) {
           };
         })
       );
+
+      // Hitung jumlah pelanggan per reseller secara informasional saja (BUKAN quota/limit)
+      const customerCountsByReseller = new Map();
+      for (const lic of licenses) {
+        if (lic.entitlementType === 'reseller_customer' && lic.resellerOwnerId) {
+          customerCountsByReseller.set(
+            lic.resellerOwnerId,
+            (customerCountsByReseller.get(lic.resellerOwnerId) || 0) + 1
+          );
+        }
+      }
+      for (const lic of licenses) {
+        if (lic.resellerRights && lic.resellerId) {
+          lic.provisionedCustomerCount = customerCountsByReseller.get(lic.resellerId) || 0;
+        }
+      }
 
       // Urutkan: lisensi aktif di paling atas, kemudian berdasarkan pembaruan terbaru
       licenses.sort((a, b) => {
@@ -445,19 +560,23 @@ export default async function handler(req, res) {
       });
     }
 
-    // 3. Action: create_license
-    if (action === 'create_license') {
+    // Helper validasi environment penerbitan kode lisensi (shared create_license, activate_reseller, provision_reseller_customer)
+    function validateMintEnvironmentContext() {
       const runtimeEnv = resolveLicenseRuntimeEnvironment();
       const requestedTargetEnv = String(body.targetEnvironment || '')
         .trim()
         .toLowerCase();
       if (requestedTargetEnv === 'staging' && runtimeEnv === 'production') {
-        return res.status(403).json({
+        return {
           ok: false,
-          errorCode: 'STAGING_SIGNING_FORBIDDEN_IN_PRODUCTION',
-          forbiddenEnvironment: true,
-          message: 'Pencetakan lisensi staging ditolak pada environment Production.',
-        });
+          status: 403,
+          payload: {
+            ok: false,
+            errorCode: 'STAGING_SIGNING_FORBIDDEN_IN_PRODUCTION',
+            forbiddenEnvironment: true,
+            message: 'Pencetakan lisensi staging ditolak pada environment Production.',
+          },
+        };
       }
 
       if (
@@ -466,12 +585,16 @@ export default async function handler(req, res) {
       ) {
         const branchCheck = validateStagingBranchContext({ runtimeEnv });
         if (!branchCheck.allowed) {
-          return res.status(branchCheck.status || 403).json({
+          return {
             ok: false,
-            errorCode: branchCheck.reason,
-            forbiddenEnvironment: true,
-            message: branchCheck.message,
-          });
+            status: branchCheck.status || 403,
+            payload: {
+              ok: false,
+              errorCode: branchCheck.reason,
+              forbiddenEnvironment: true,
+              message: branchCheck.message,
+            },
+          };
         }
       }
 
@@ -480,17 +603,822 @@ export default async function handler(req, res) {
       if (useStagingFormat) {
         const stagingSecret = getStagingSigningSecretConfig();
         if (!stagingSecret.configured) {
-          return res.status(503).json({
+          return {
             ok: false,
-            errorCode: 'STAGING_SIGNING_SECRET_UNAVAILABLE',
-            message:
-              stagingSecret.error ||
-              'ASESMERDEKA_STAGING_LICENSE_SIGNING_SECRET belum dikonfigurasi pada Preview (minimal 32 karakter).',
-          });
+            status: 503,
+            payload: {
+              ok: false,
+              errorCode: 'STAGING_SIGNING_SECRET_UNAVAILABLE',
+              message:
+                stagingSecret.error ||
+                'ASESMERDEKA_STAGING_LICENSE_SIGNING_SECRET belum dikonfigurasi pada Preview (minimal 32 karakter).',
+            },
+          };
         }
       }
 
-      const planType = String(body.planType || 'individu').trim().toLowerCase();
+      return { ok: true, useStagingFormat };
+    }
+
+    async function activateResellerEntitlementServer({
+      label,
+      paymentRef,
+      verificationNote,
+      verifiedAmount,
+      customMaxSeats,
+      useStagingFormat,
+    }) {
+      if (
+        verifiedAmount !== undefined &&
+        verifiedAmount !== null &&
+        String(verifiedAmount).trim() !== ''
+      ) {
+        const numericAmount = parseValidPaymentAmount(verifiedAmount);
+        if (numericAmount === null || numericAmount < 999000) {
+          return {
+            ok: false,
+            status: 400,
+            payload: {
+              ok: false,
+              reason: 'AMOUNT_MISMATCH',
+              message:
+                'Nominal pembayaran terverifikasi untuk AsesMerdeka Reseller minimal Rp999.000.',
+            },
+          };
+        }
+      }
+
+      const cleanPaymentRef = String(paymentRef || '').trim().toUpperCase();
+      const executeActivation = async () => {
+        const currentRegistry = await getRegistryFromRedis();
+
+        if (cleanPaymentRef) {
+          const existingRefMapping = await getResellerPaymentRefRecord(cleanPaymentRef);
+          const existingCode = existingRefMapping?.licenseCode || '';
+          const regByRef = currentRegistry.find(
+            (l) =>
+              (existingCode && l.code === existingCode) ||
+              (l.paymentRef && String(l.paymentRef).trim().toUpperCase() === cleanPaymentRef)
+          );
+          if (regByRef && !(await isLicenseRevokedInRedis(regByRef.code))) {
+            const existingSeat = await getSeatRecordFromRedis(regByRef.code);
+            const merged = {
+              ...regByRef,
+              ...(existingSeat || {}),
+              code: regByRef.code,
+            };
+            return {
+              ok: true,
+              status: 200,
+              payload: {
+                ok: true,
+                idempotentReplay: true,
+                created: [merged],
+                reseller: merged,
+                message: `Pembayaran ${cleanPaymentRef} sudah teraktivasi sebelumnya (${regByRef.code}). Idempotent replay diterapkan tanpa aktivasi ganda.`,
+              },
+            };
+          }
+        }
+
+        const nowIso = new Date().toISOString();
+        const entropy = crypto.randomBytes(5).toString('hex').toUpperCase();
+        const code = useStagingFormat
+          ? generateStagingLicenseCode('RS26', entropy)
+          : generateOfficialLicenseCode('RS26', entropy);
+        const licenseEnv = isStagingLicenseCode(code) ? 'staging' : 'production';
+        const resellerId = `RSL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+        const finalMaxSeats = customMaxSeats || 2;
+        const policyFields = buildResellerPolicyFieldsServer(true);
+        const initialAudit = [
+          {
+            at: nowIso,
+            action: 'reseller_activated',
+            previousStatus: null,
+            nextStatus: 'active',
+            reason:
+              String(verificationNote || '').trim() ||
+              'Pembayaran AsesMerdeka Reseller (Rp999.000) terverifikasi Admin.',
+            ...(cleanPaymentRef ? { paymentRef: cleanPaymentRef } : {}),
+            actor: 'admin',
+          },
+        ];
+
+        const resellerItem = {
+          code,
+          label,
+          planType: 'reseller',
+          tier: 'reseller',
+          environment: licenseEnv,
+          ...policyFields,
+          resellerId,
+          resellerStatus: 'active',
+          expiresAt: null,
+          maxSeats: finalMaxSeats,
+          usedSeats: 0,
+          devices: [],
+          status: 'belum_aktif',
+          lifecycleState: 'paid',
+          ...(cleanPaymentRef ? { paymentRef: cleanPaymentRef } : {}),
+          paymentVerifiedAt: nowIso,
+          paymentAmount: 999000,
+          statusAuditLog: initialAudit,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+        await saveSeatRecordToRedis(code, {
+          licenseCode: code,
+          planType: 'reseller',
+          tier: 'reseller',
+          environment: licenseEnv,
+          ...policyFields,
+          resellerId,
+          resellerStatus: 'active',
+          expiresAt: null,
+          maxSeats: finalMaxSeats,
+          devices: [],
+          lifecycleState: 'paid',
+          ...(cleanPaymentRef ? { paymentRef: cleanPaymentRef } : {}),
+          paymentVerifiedAt: nowIso,
+          paymentAmount: 999000,
+          statusAuditLog: initialAudit,
+          updatedAt: nowIso,
+        });
+
+        await upsertRegistryEntryAtomic(resellerItem);
+
+        if (cleanPaymentRef) {
+          await saveResellerPaymentRefRecord(cleanPaymentRef, {
+            paymentRef: cleanPaymentRef,
+            licenseCode: code,
+            resellerId,
+            activatedAt: nowIso,
+          });
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          payload: {
+            ok: true,
+            idempotentReplay: false,
+            created: [resellerItem],
+            reseller: resellerItem,
+            message: `Hak Reseller (${resellerId}) berhasil diaktifkan dengan pembayaran satu kali (Rp999.000).`,
+          },
+        };
+      };
+
+      if (cleanPaymentRef) {
+        return await withDistributedLock([`reseller_pay:${cleanPaymentRef}`], executeActivation);
+      }
+      return await executeActivation();
+    }
+
+    async function provisionResellerCustomerServer({
+      resellerCode,
+      resellerId,
+      label,
+      count,
+      customMaxSeats,
+      expiresAt,
+      useStagingFormat,
+    }) {
+      const cleanResellerCode = normalizeLicenseCode(resellerCode || '');
+      const cleanResellerId = String(resellerId || '').trim().toUpperCase();
+      if (!cleanResellerCode && !cleanResellerId) {
+        return {
+          ok: false,
+          status: 400,
+          payload: {
+            ok: false,
+            reason: 'RESELLER_IDENTIFIER_REQUIRED',
+            message: 'Identitas reseller pemilik (resellerCode atau resellerId) wajib disertakan.',
+          },
+        };
+      }
+
+      if (expiresAt && Number.isNaN(Date.parse(expiresAt))) {
+        return {
+          ok: false,
+          status: 400,
+          payload: {
+            ok: false,
+            reason: 'INVALID_EXPIRES_AT',
+            message: 'Format tanggal masa aktif pelanggan (expiresAt) tidak valid.',
+          },
+        };
+      }
+
+      const currentRegistry = await getRegistryFromRedis();
+      const resellerEntry = currentRegistry.find(
+        (l) =>
+          (cleanResellerCode && l.code === cleanResellerCode) ||
+          (cleanResellerId && String(l.resellerId || '').trim().toUpperCase() === cleanResellerId)
+      );
+
+      if (!resellerEntry) {
+        return {
+          ok: false,
+          status: 403,
+          payload: {
+            ok: false,
+            reason: 'INVALID_RESELLER_ACCOUNT',
+            message: 'Akun reseller pemilik tidak ditemukan pada registri server.',
+          },
+        };
+      }
+
+      const resellerSeat = await getSeatRecordFromRedis(resellerEntry.code);
+      const isGenuineReseller =
+        Boolean(resellerSeat?.resellerRights ?? resellerEntry.resellerRights) &&
+        (resellerSeat?.entitlementType === 'reseller_entitlement' ||
+          resellerEntry.entitlementType === 'reseller_entitlement' ||
+          resellerEntry.planType === 'reseller');
+      if (!isGenuineReseller) {
+        return {
+          ok: false,
+          status: 403,
+          payload: {
+            ok: false,
+            reason: 'INVALID_RESELLER_ACCOUNT',
+            message: 'Lisensi tersebut bukan akun Reseller resmi yang memiliki hak reseller.',
+          },
+        };
+      }
+
+      if (await isLicenseRevokedInRedis(resellerEntry.code)) {
+        return {
+          ok: false,
+          status: 403,
+          payload: {
+            ok: false,
+            reason: 'RESELLER_REVOKED',
+            message: 'Akun reseller telah dicabut dan tidak dapat menerbitkan akses pelanggan baru.',
+          },
+        };
+      }
+
+      const currentResellerStatus =
+        resellerSeat?.resellerStatus || resellerEntry.resellerStatus || 'active';
+      const isSuspended =
+        currentResellerStatus === 'suspended' ||
+        Boolean(resellerSeat?.suspended) ||
+        resellerSeat?.lifecycleState === 'suspended' ||
+        resellerEntry.lifecycleState === 'suspended';
+      if (isSuspended) {
+        return {
+          ok: false,
+          status: 403,
+          payload: {
+            ok: false,
+            reason: 'RESELLER_SUSPENDED',
+            message:
+              'Reseller berstatus ditangguhkan (suspended) sehingga tidak dapat menerbitkan akses pelanggan baru.',
+          },
+        };
+      }
+
+      const ownerResellerId =
+        resellerSeat?.resellerId || resellerEntry.resellerId || `RSL-${resellerEntry.code.slice(-6)}`;
+      const customerExpiresAt =
+        typeof expiresAt === 'string' && expiresAt.trim() ? expiresAt.trim() : null;
+      const nowIso = new Date().toISOString();
+      const finalMaxSeats = customMaxSeats || 2;
+      const created = [];
+
+      // TIDAK ADA counter limit, TIDAK ADA pengecekan saldo/kredit, TIDAK ADA biaya per pelanggan!
+      // Masa aktif 365 hari pelanggan dimulai saat First Activation di server (kecuali expiresAt kustom diisi eksplisit).
+      for (let i = 0; i < count; i++) {
+        const entropy =
+          crypto.randomBytes(4).toString('hex').toUpperCase() + String(i).padStart(2, '0');
+        const code = useStagingFormat
+          ? generateStagingLicenseCode('RC26', entropy)
+          : generateOfficialLicenseCode('RC26', entropy);
+        const licenseEnv = isStagingLicenseCode(code) ? 'staging' : 'production';
+
+        const customerItem = {
+          code,
+          label,
+          planType: 'reseller_customer',
+          tier: 'guru',
+          environment: licenseEnv,
+          entitlementType: 'reseller_customer',
+          resellerRights: false,
+          resellerOwnerId: ownerResellerId,
+          resellerOwnerCode: resellerEntry.code,
+          maxSeats: finalMaxSeats,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          usedSeats: 0,
+          devices: [],
+          status: 'belum_aktif',
+          lifecycleState: 'paid',
+          activatedAt: null,
+          expiresAt: customerExpiresAt,
+          validityDays: 365,
+          renewalRequired: true,
+          renewalHistory: [],
+          perCustomerFee: 0,
+          renewalFeeToReseller: 0,
+          wholesalePrice: 0,
+          platformCommissionRate: 0,
+          revenueDeductionRate: 0,
+          creditDeducted: 0,
+          billedToReseller: false,
+          pricingAuthority: 'RESELLER',
+        };
+
+        await saveSeatRecordToRedis(code, {
+          licenseCode: code,
+          customerId: deriveCustomerIdFromLicenseCode(code),
+          workspaceGeneration: 1,
+          workspaceCleanupState: 'active_or_retained',
+          planType: 'reseller_customer',
+          tier: 'guru',
+          environment: licenseEnv,
+          entitlementType: 'reseller_customer',
+          resellerRights: false,
+          resellerOwnerId: ownerResellerId,
+          resellerOwnerCode: resellerEntry.code,
+          maxSeats: finalMaxSeats,
+          devices: [],
+          lifecycleState: 'paid',
+          activatedAt: null,
+          expiresAt: customerExpiresAt,
+          validityDays: 365,
+          renewalRequired: true,
+          renewalHistory: [],
+          perCustomerFee: 0,
+          renewalFeeToReseller: 0,
+          wholesalePrice: 0,
+          platformCommissionRate: 0,
+          revenueDeductionRate: 0,
+          creditDeducted: 0,
+          billedToReseller: false,
+          pricingAuthority: 'RESELLER',
+          updatedAt: nowIso,
+        });
+
+        created.push(customerItem);
+        await upsertRegistryEntryAtomic(customerItem);
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        payload: {
+          ok: true,
+          created,
+          resellerOwnerId: ownerResellerId,
+          resellerOwnerCode: resellerEntry.code,
+          validityDays: 365,
+          perCustomerFee: 0,
+          renewalFeeToReseller: 0,
+          wholesalePrice: 0,
+          platformCommissionRate: 0,
+          revenueDeductionRate: 0,
+          creditDeducted: 0,
+          billedToReseller: false,
+          pricingAuthority: 'RESELLER',
+          message: `${created.length} kode akses pelanggan (365 hari sejak aktivasi pertama) untuk reseller ${ownerResellerId} berhasil diterbitkan tanpa biaya per pelanggan (Rp0).`,
+        },
+      };
+    }
+
+    async function renewResellerCustomerServer(inputBody) {
+      const rawCode = String(inputBody?.licenseCode || '').trim();
+      if (!rawCode) {
+        return {
+          ok: false,
+          status: 400,
+          payload: {
+            ok: false,
+            reason: 'LICENSE_CODE_REQUIRED',
+            message: 'Parameter licenseCode pelanggan wajib disertakan.',
+          },
+        };
+      }
+
+      const cleanCode = normalizeLicenseCode(rawCode);
+      const cleanRenewalRef = String(inputBody?.renewalRef || '').trim().toUpperCase();
+      if (!cleanRenewalRef) {
+        return {
+          ok: false,
+          status: 400,
+          payload: {
+            ok: false,
+            reason: 'RENEWAL_REF_REQUIRED',
+            message:
+              'Referensi perpanjangan (renewalRef) wajib diisi untuk mencegah perpanjangan ganda.',
+          },
+        };
+      }
+
+      const cleanReason = String(inputBody?.reason || '').trim();
+      if (cleanReason.length < 3) {
+        return {
+          ok: false,
+          status: 400,
+          payload: {
+            ok: false,
+            reason: 'RENEWAL_REASON_REQUIRED',
+            message: 'Alasan audit perpanjangan wajib diisi (minimal 3 karakter).',
+          },
+        };
+      }
+
+      const claimedResellerId = String(
+        inputBody?.resellerId || inputBody?.resellerOwnerId || ''
+      )
+        .trim()
+        .toUpperCase();
+      const claimedResellerCode = normalizeLicenseCode(
+        inputBody?.resellerCode || inputBody?.resellerOwnerCode || ''
+      );
+      const requestedCustomerRef = String(inputBody?.customerRef || '').trim();
+      const actor = String(inputBody?.adminActor || inputBody?.actor || 'admin').trim() || 'admin';
+
+      const preSeat = await getSeatRecordFromRedis(cleanCode);
+      const envCheck = validateLicenseEnvironmentBoundary(cleanCode, preSeat);
+      if (!envCheck.allowed) {
+        return {
+          ok: false,
+          status: envCheck.status || 403,
+          payload: {
+            ok: false,
+            errorCode: envCheck.reason,
+            forbiddenEnvironment: true,
+            message: envCheck.message,
+          },
+        };
+      }
+
+      return await withDistributedLock(
+        [`customer_renew:${cleanRenewalRef}`, `seat:${cleanCode}`],
+        async ({ lockKeys, ownerToken, fenceToken }) => {
+          const existingRef = await getCustomerRenewalRefRecord(cleanRenewalRef);
+          if (existingRef) {
+            const sameLicense = existingRef.licenseCode === cleanCode;
+            const sameResellerId =
+              !claimedResellerId ||
+              claimedResellerId === String(existingRef.resellerOwnerId || '').trim().toUpperCase();
+            const sameResellerCode =
+              !claimedResellerCode ||
+              claimedResellerCode === normalizeLicenseCode(existingRef.resellerOwnerCode || '');
+            const sameReason = cleanReason === String(existingRef.reason || '').trim();
+            const sameCustomerRef =
+              requestedCustomerRef === String(existingRef.requestedCustomerRef || '').trim();
+
+            if (sameLicense && sameResellerId && sameResellerCode && sameReason && sameCustomerRef) {
+              return {
+                ok: true,
+                status: 200,
+                payload: {
+                  ok: true,
+                  idempotentReplay: true,
+                  renewal: existingRef,
+                  licenseCode: existingRef.licenseCode,
+                  customerId:
+                    existingRef.customerId ||
+                    deriveCustomerIdFromLicenseCode(existingRef.licenseCode),
+                  workspaceGeneration: normalizeWorkspaceGeneration(
+                    existingRef.workspaceGeneration
+                  ),
+                  workspaceCleanupState:
+                    existingRef.workspaceCleanupState || 'active_or_retained',
+                  customerRef: existingRef.customerRef,
+                  resellerOwnerId: existingRef.resellerOwnerId,
+                  resellerOwnerCode: existingRef.resellerOwnerCode || null,
+                  previousExpiresAt: existingRef.previousExpiresAt ?? null,
+                  expiresAt: existingRef.newExpiresAt,
+                  newExpiresAt: existingRef.newExpiresAt,
+                  retentionDeadline:
+                    existingRef.retentionDeadline ||
+                    computeRetentionDeadlineIso(existingRef.newExpiresAt),
+                  renewalMode: existingRef.renewalMode,
+                  renewalRef: existingRef.renewalRef,
+                  renewedAt: existingRef.renewedAt,
+                  actor: existingRef.actor,
+                  reason: existingRef.reason,
+                  perCustomerFee: 0,
+                  renewalFeeToReseller: 0,
+                  wholesalePrice: 0,
+                  platformCommissionRate: 0,
+                  revenueDeductionRate: 0,
+                  creditDeducted: 0,
+                  billedToReseller: false,
+                  pricingAuthority: 'RESELLER',
+                  message: `Referensi perpanjangan ${cleanRenewalRef} sudah pernah diproses untuk ${existingRef.licenseCode} (idempotent replay — tidak ada penambahan masa aktif ganda).`,
+                },
+              };
+            }
+
+            return {
+              ok: false,
+              status: 409,
+              payload: {
+                ok: false,
+                conflict: true,
+                reason: 'RENEWAL_REF_CONFLICT',
+                renewalRef: cleanRenewalRef,
+                message: `Konflik referensi perpanjangan ${cleanRenewalRef}: referensi ini sudah tercatat dengan payload berbeda dan ditolak untuk mencegah mutasi ganda atau tidak sah.`,
+              },
+            };
+          }
+
+          const currentRegistry = await getRegistryFromRedis();
+          const existingSeat = await getSeatRecordFromRedis(cleanCode);
+          const regItem = currentRegistry.find((l) => l.code === cleanCode && !l.deleted);
+
+          if (
+            (await isLicenseRevokedInRedis(cleanCode)) ||
+            existingSeat?.revoked ||
+            existingSeat?.lifecycleState === 'revoked'
+          ) {
+            return {
+              ok: false,
+              status: 403,
+              payload: {
+                ok: false,
+                reason: 'LICENSE_REVOKED',
+                message: 'Lisensi pelanggan telah dicabut dan tidak dapat diperpanjang.',
+              },
+            };
+          }
+
+          const targetPrefix = extractLicensePlanPrefix(cleanCode);
+          const isResellerTarget = Boolean(
+            targetPrefix === 'RS26' ||
+              existingSeat?.resellerRights ||
+              regItem?.resellerRights ||
+              existingSeat?.entitlementType === 'reseller_entitlement' ||
+              existingSeat?.planType === 'reseller' ||
+              regItem?.planType === 'reseller'
+          );
+          if (isResellerTarget) {
+            return {
+              ok: false,
+              status: 400,
+              payload: {
+                ok: false,
+                reason: 'RESELLER_NO_RENEWAL_REQUIRED',
+                message:
+                  'Paket AsesMerdeka Reseller berlaku satu kali bayar (Rp999.000) dan tidak memerlukan perpanjangan.',
+              },
+            };
+          }
+
+          if (!existingSeat && !regItem) {
+            return {
+              ok: false,
+              status: 404,
+              payload: {
+                ok: false,
+                reason: 'CUSTOMER_LICENSE_NOT_FOUND',
+                message: `Lisensi pelanggan ${cleanCode} tidak ditemukan pada server.`,
+              },
+            };
+          }
+
+          const isCustomerTarget = Boolean(
+            targetPrefix === 'RC26' ||
+              existingSeat?.entitlementType === 'reseller_customer' ||
+              existingSeat?.planType === 'reseller_customer' ||
+              regItem?.entitlementType === 'reseller_customer' ||
+              regItem?.planType === 'reseller_customer'
+          );
+          if (!isCustomerTarget) {
+            return {
+              ok: false,
+              status: 400,
+              payload: {
+                ok: false,
+                reason: 'NOT_A_RESELLER_CUSTOMER_LICENSE',
+                message: `Lisensi ${cleanCode} bukan lisensi pelanggan reseller.`,
+              },
+            };
+          }
+
+          const ownerResellerId = String(
+            existingSeat?.resellerOwnerId || regItem?.resellerOwnerId || ''
+          )
+            .trim()
+            .toUpperCase();
+          const ownerResellerCode = normalizeLicenseCode(
+            existingSeat?.resellerOwnerCode || regItem?.resellerOwnerCode || ''
+          );
+          if (!ownerResellerId) {
+            return {
+              ok: false,
+              status: 403,
+              payload: {
+                ok: false,
+                reason: 'CUSTOMER_LICENSE_INVALID_OWNER',
+                message: 'Catatan pemilik reseller untuk kode pelanggan ini tidak ditemukan.',
+              },
+            };
+          }
+
+          if (
+            (claimedResellerId && claimedResellerId !== ownerResellerId) ||
+            (claimedResellerCode && ownerResellerCode && claimedResellerCode !== ownerResellerCode)
+          ) {
+            return {
+              ok: false,
+              status: 403,
+              payload: {
+                ok: false,
+                reason: 'RESELLER_OWNERSHIP_MISMATCH',
+                message:
+                  'Referensi reseller tidak sesuai dengan pemilik resmi lisensi pelanggan di server.',
+              },
+            };
+          }
+
+          // SELALU gunakan jam server UTC saat renewal berhasil sebagai sumber kebenaran;
+          // abaikan jam/expiresAt dari klien dan jangan menambahkan ke previousExpiresAt.
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          const ONE_YEAR_MS = 365 * 24 * 60 * 60 * 1000;
+          const previousExpiresAt = existingSeat?.expiresAt ?? regItem?.expiresAt ?? null;
+          const prevExpiryMs =
+            typeof previousExpiresAt === 'string' && previousExpiresAt.trim()
+              ? Date.parse(previousExpiresAt)
+              : NaN;
+          const isBeforeExpiry = !Number.isNaN(prevExpiryMs) && prevExpiryMs > nowMs;
+          const newExpiresAt = new Date(nowMs + ONE_YEAR_MS).toISOString();
+          const renewalMode = isBeforeExpiry ? 'before_expiry' : 'after_expiry';
+
+          const resolvedCustomerRef =
+            requestedCustomerRef || String(regItem?.label || cleanCode).trim();
+          const genTransition = computeRenewalGenerationTransition(existingSeat);
+          const customerId =
+            existingSeat?.customerId || deriveCustomerIdFromLicenseCode(cleanCode);
+          const retentionDeadline = computeRetentionDeadlineIso(newExpiresAt);
+
+          const auditEntry = {
+            renewalRef: cleanRenewalRef,
+            licenseCode: cleanCode,
+            customerId,
+            workspaceGeneration: genTransition.workspaceGeneration,
+            workspaceCleanupState: genTransition.workspaceCleanupState,
+            retentionDeadline,
+            customerRef: resolvedCustomerRef,
+            requestedCustomerRef,
+            resellerOwnerId: ownerResellerId,
+            resellerOwnerCode: ownerResellerCode || null,
+            previousExpiresAt,
+            newExpiresAt,
+            renewalMode,
+            renewedAt: nowIso,
+            actor,
+            reason: cleanReason,
+            validityDaysAdded: 365,
+            perCustomerFee: 0,
+            renewalFeeToReseller: 0,
+            wholesalePrice: 0,
+            platformCommissionRate: 0,
+            revenueDeductionRate: 0,
+            creditDeducted: 0,
+            billedToReseller: false,
+            pricingAuthority: 'RESELLER',
+            fenceToken,
+          };
+
+          const existingHistory = Array.isArray(existingSeat?.renewalHistory)
+            ? [...existingSeat.renewalHistory]
+            : Array.isArray(regItem?.renewalHistory)
+            ? [...regItem.renewalHistory]
+            : [];
+          const nextRenewalHistory = [...existingHistory, auditEntry];
+
+          const existingDevices = Array.isArray(existingSeat?.devices) ? existingSeat.devices : [];
+          const usedSeats = existingSeat
+            ? getEffectiveUsedSeatCount(existingSeat)
+            : existingDevices.length;
+          const nextLifecycle = usedSeats > 0 ? 'active' : 'paid';
+          const licenseEnv = isStagingLicenseCode(cleanCode)
+            ? 'staging'
+            : existingSeat?.environment || regItem?.environment || 'production';
+
+          const nextSeat = {
+            ...(existingSeat || {}),
+            licenseCode: cleanCode,
+            customerId,
+            workspaceGeneration: genTransition.workspaceGeneration,
+            workspaceCleanupState: genTransition.workspaceCleanupState,
+            planType: 'reseller_customer',
+            tier: existingSeat?.tier || regItem?.tier || 'guru',
+            environment: licenseEnv,
+            entitlementType: 'reseller_customer',
+            resellerRights: false,
+            resellerOwnerId: ownerResellerId,
+            ...(ownerResellerCode ? { resellerOwnerCode: ownerResellerCode } : {}),
+            maxSeats: existingSeat?.maxSeats || regItem?.maxSeats || 2,
+            devices: existingDevices,
+            suspended: false,
+            activatedAt: existingSeat?.activatedAt ?? regItem?.activatedAt ?? null,
+            expiresAt: newExpiresAt,
+            explicitExpiresAt: false,
+            retentionDeadline,
+            renewedAt: nowIso,
+            lifecycleState: nextLifecycle,
+            renewalHistory: nextRenewalHistory,
+            perCustomerFee: 0,
+            renewalFeeToReseller: 0,
+            wholesalePrice: 0,
+            platformCommissionRate: 0,
+            revenueDeductionRate: 0,
+            creditDeducted: 0,
+            billedToReseller: false,
+            pricingAuthority: 'RESELLER',
+            updatedAt: nowIso,
+          };
+
+          const seatLockKey =
+            (Array.isArray(lockKeys)
+              ? lockKeys.find((k) => String(k).endsWith(`:SEAT:${cleanCode}`))
+              : null) || lockKeys?.[0];
+          const nextFenceToken = Math.max(fenceToken || 0, Number(existingSeat?.fenceToken) || 0);
+          nextSeat.fenceToken = nextFenceToken;
+
+          await saveSeatRecordToRedis(cleanCode, nextSeat, {
+            lockKey: seatLockKey,
+            ownerToken,
+            expectedFenceToken: nextFenceToken,
+          });
+          if (regItem) {
+            regItem.customerId = customerId;
+            regItem.workspaceGeneration = genTransition.workspaceGeneration;
+            regItem.workspaceCleanupState = genTransition.workspaceCleanupState;
+            regItem.expiresAt = newExpiresAt;
+            regItem.retentionDeadline = retentionDeadline;
+            regItem.renewedAt = nowIso;
+            regItem.lifecycleState = nextLifecycle;
+            regItem.renewalHistory = nextRenewalHistory;
+            regItem.updatedAt = nowIso;
+            await upsertRegistryEntryAtomic(regItem);
+          }
+
+          await saveCustomerRenewalRefRecord(cleanRenewalRef, auditEntry, {
+            lockKey: seatLockKey,
+            ownerToken,
+            expectedFenceToken: nextFenceToken,
+          });
+
+          return {
+            ok: true,
+            status: 200,
+            payload: {
+              ok: true,
+              idempotentReplay: false,
+              renewal: auditEntry,
+              licenseCode: cleanCode,
+              customerId,
+              workspaceGeneration: genTransition.workspaceGeneration,
+              workspaceCleanupState: genTransition.workspaceCleanupState,
+              reactivatedAfterCleanup: genTransition.reactivatedAfterCleanup,
+              customerRef: resolvedCustomerRef,
+              resellerOwnerId: ownerResellerId,
+              resellerOwnerCode: ownerResellerCode || null,
+              previousExpiresAt,
+              expiresAt: newExpiresAt,
+              newExpiresAt,
+              retentionDeadline,
+              renewalMode,
+              renewalRef: cleanRenewalRef,
+              renewedAt: nowIso,
+              actor,
+              reason: cleanReason,
+              lifecycleState: nextLifecycle,
+              renewalHistory: nextRenewalHistory,
+              perCustomerFee: 0,
+              renewalFeeToReseller: 0,
+              wholesalePrice: 0,
+              platformCommissionRate: 0,
+              revenueDeductionRate: 0,
+              creditDeducted: 0,
+              billedToReseller: false,
+              pricingAuthority: 'RESELLER',
+              message: `Masa berlaku pelanggan ${cleanCode} diperpanjang 365 hari mulai waktu server perpanjangan (${nowIso}) hingga ${newExpiresAt} (Rp0 biaya ke reseller).`,
+            },
+          };
+        },
+        { fenceNamespace: `SEAT:${cleanCode}` }
+      );
+    }
+
+    // 3. Action: create_license
+    if (action === 'create_license') {
+      const envCheck = validateMintEnvironmentContext();
+      if (!envCheck.ok) {
+        return res.status(envCheck.status).json(envCheck.payload);
+      }
+      const { useStagingFormat } = envCheck;
+
+      const planType = String(body.planType || 'regular_annual').trim().toLowerCase();
       const label = String(body.label || '').trim() || 'Umum';
       const count = Math.max(1, Math.min(100, Number(body.count) || 1));
       const customMaxSeats =
@@ -498,11 +1426,47 @@ export default async function handler(req, res) {
       const expiresAt =
         typeof body.expiresAt === 'string' && body.expiresAt.trim() ? body.expiresAt.trim() : null;
 
+      if (planType === 'reseller' || planType === 'reseller_one_time') {
+        const resResult = await activateResellerEntitlementServer({
+          label,
+          paymentRef: body.paymentRef,
+          verificationNote: body.verificationNote,
+          verifiedAmount: body.verifiedAmount,
+          customMaxSeats,
+          useStagingFormat,
+        });
+        return res.status(resResult.status).json(resResult.payload);
+      }
+
+      if (planType === 'reseller_customer') {
+        const custResult = await provisionResellerCustomerServer({
+          resellerCode: body.resellerCode,
+          resellerId: body.resellerId,
+          label,
+          count,
+          customMaxSeats,
+          expiresAt,
+          useStagingFormat,
+        });
+        return res.status(custResult.status).json(custResult.payload);
+      }
+
       let prefix = 'GM26';
       let tier = 'guru';
       let defaultMaxSeats = 2;
+      let entitlementType = 'legacy';
+      let effectiveExpiresAt = expiresAt;
+      let renewalRequired = false;
 
-      if (planType === 'solo') {
+      if (planType === 'regular_annual') {
+        prefix = 'RG26';
+        tier = 'guru';
+        defaultMaxSeats = 2;
+        entitlementType = 'regular_annual';
+        renewalRequired = true;
+        // Kebijakan 365 hari: masa aktif dimulai saat perangkat pertama diaktivasi, kecuali admin menentukan eksplisit.
+        effectiveExpiresAt = expiresAt || null;
+      } else if (planType === 'solo') {
         prefix = 'SL26';
         tier = 'guru';
         defaultMaxSeats = 1;
@@ -519,7 +1483,7 @@ export default async function handler(req, res) {
         tier = 'sekolah_pro';
         defaultMaxSeats = 25;
       } else {
-        // individu / default
+        // individu / legacy default
         prefix = 'GM26';
         tier = 'guru';
         defaultMaxSeats = 2;
@@ -528,7 +1492,6 @@ export default async function handler(req, res) {
       const finalMaxSeats = customMaxSeats || defaultMaxSeats;
       const nowIso = new Date().toISOString();
       const created = [];
-      const currentRegistry = await getRegistryFromRedis();
 
       for (let i = 0; i < count; i++) {
         const entropy =
@@ -544,6 +1507,9 @@ export default async function handler(req, res) {
           planType,
           tier,
           environment: licenseEnv,
+          entitlementType,
+          resellerRights: false,
+          renewalRequired,
           maxSeats: finalMaxSeats,
           createdAt: nowIso,
           updatedAt: nowIso,
@@ -551,32 +1517,90 @@ export default async function handler(req, res) {
           devices: [],
           status: 'belum_aktif',
           lifecycleState: 'paid',
-          ...(expiresAt ? { expiresAt } : {}),
+          activatedAt: null,
+          expiresAt: effectiveExpiresAt ?? null,
+          explicitExpiresAt: Boolean(expiresAt),
         };
 
         // Simpan catatan kursi awal ke asesmerdeka:seats:v1:<CODE>
         await saveSeatRecordToRedis(code, {
           licenseCode: code,
+          customerId: deriveCustomerIdFromLicenseCode(code),
+          workspaceGeneration: 1,
+          workspaceCleanupState: 'active_or_retained',
           planType,
           tier,
           environment: licenseEnv,
+          entitlementType,
+          resellerRights: false,
+          renewalRequired,
           maxSeats: finalMaxSeats,
           devices: [],
           lifecycleState: 'paid',
-          ...(expiresAt ? { expiresAt } : {}),
+          activatedAt: null,
+          expiresAt: effectiveExpiresAt ?? null,
+          explicitExpiresAt: Boolean(expiresAt),
           updatedAt: nowIso,
         });
 
         created.push(licenseItem);
-        currentRegistry.unshift(licenseItem);
+        await upsertRegistryEntryAtomic(licenseItem);
       }
-
-      await saveRegistryToRedis(currentRegistry);
 
       return res.status(200).json({
         ok: true,
         created,
       });
+    }
+
+    // 3B. Action: activate_reseller — Verifikasi pembayaran Rp999.000 & aktivasi idempoten hak reseller
+    if (action === 'activate_reseller') {
+      const paymentRef = String(body.paymentRef || body.transactionId || body.orderId || '').trim();
+      if (!paymentRef) {
+        return res.status(400).json({
+          ok: false,
+          reason: 'PAYMENT_REF_REQUIRED',
+          message: 'Referensi bukti pembayaran (paymentRef) wajib disertakan untuk aktivasi reseller.',
+        });
+      }
+      const envCheck = validateMintEnvironmentContext();
+      if (!envCheck.ok) {
+        return res.status(envCheck.status).json(envCheck.payload);
+      }
+      const resResult = await activateResellerEntitlementServer({
+        label: String(body.label || '').trim() || 'Mitra Reseller',
+        paymentRef,
+        verificationNote: body.verificationNote,
+        verifiedAmount: body.verifiedAmount,
+        customMaxSeats: Number(body.customMaxSeats) > 0 ? Math.round(Number(body.customMaxSeats)) : null,
+        useStagingFormat: envCheck.useStagingFormat,
+      });
+      return res.status(resResult.status).json(resResult.payload);
+    }
+
+    // 3C. Action: provision_reseller_customer — Terbitkan akses pelanggan reseller (tanpa biaya/kuota berbayar)
+    if (action === 'provision_reseller_customer') {
+      const envCheck = validateMintEnvironmentContext();
+      if (!envCheck.ok) {
+        return res.status(envCheck.status).json(envCheck.payload);
+      }
+      const custResult = await provisionResellerCustomerServer({
+        resellerCode: body.resellerCode,
+        resellerId: body.resellerId,
+        label: String(body.label || '').trim() || 'Pelanggan Reseller',
+        count: Math.max(1, Math.min(100, Number(body.count) || 1)),
+        customMaxSeats: Number(body.customMaxSeats) > 0 ? Math.round(Number(body.customMaxSeats)) : null,
+        expiresAt:
+          typeof body.expiresAt === 'string' && body.expiresAt.trim() ? body.expiresAt.trim() : null,
+        useStagingFormat: envCheck.useStagingFormat,
+      });
+      return res.status(custResult.status).json(custResult.payload);
+    }
+
+    // 3D. Action: renew_reseller_customer — Admin-assisted perpanjangan 365 hari pelanggan reseller (idempoten & server clock)
+    if (action === 'renew_reseller_customer') {
+      const renewCustRes = await renewResellerCustomerServer(body);
+      return res.status(renewCustRes.status).json(renewCustRes.payload);
     }
 
     // 4. Action: reset_license_seats
@@ -629,7 +1653,7 @@ export default async function handler(req, res) {
         if (regItem.teacherSeats) regItem.teacherSeats = {};
         regItem.status = 'belum_aktif';
         regItem.lifecycleState = 'paid';
-        await saveRegistryToRedis(currentRegistry);
+        await upsertRegistryEntryAtomic(regItem);
       }
 
       return res.status(200).json({
@@ -716,7 +1740,7 @@ export default async function handler(req, res) {
         regItem.teacherSeats = seatRecord.teacherSeats;
         regItem.status = nextUsedSeats > 0 ? 'aktif' : 'belum_aktif';
         regItem.updatedAt = nowIso;
-        await saveRegistryToRedis(currentRegistry);
+        await upsertRegistryEntryAtomic(regItem);
       }
 
       return res.status(200).json({
@@ -733,8 +1757,13 @@ export default async function handler(req, res) {
       });
     }
 
-    // 4C. Actions Lifecycle: renew_license & suspend_license
-    if (action === 'renew_license' || action === 'suspend_license') {
+    // 4C. Actions Lifecycle: renew_license, suspend_license, suspend_reseller, reactivate_reseller
+    if (
+      action === 'renew_license' ||
+      action === 'suspend_license' ||
+      action === 'suspend_reseller' ||
+      action === 'reactivate_reseller'
+    ) {
       const rawCode = String(body.licenseCode || '').trim();
       if (!rawCode) {
         return res.status(400).json({
@@ -762,7 +1791,47 @@ export default async function handler(req, res) {
         ? 'staging'
         : existingSeat?.environment || regItem?.environment || 'production';
 
-      if (action === 'suspend_license') {
+      const targetPrefix = extractLicensePlanPrefix(cleanCode);
+      const isResellerTarget = Boolean(
+        existingSeat?.resellerRights ||
+          regItem?.resellerRights ||
+          existingSeat?.planType === 'reseller' ||
+          regItem?.planType === 'reseller' ||
+          targetPrefix === 'RS26'
+      );
+
+      if (action === 'suspend_license' || action === 'suspend_reseller') {
+        const cleanReason = String(body.reason || '').trim();
+        if (isResellerTarget && cleanReason.length < 5) {
+          return res.status(400).json({
+            ok: false,
+            reason: 'SUSPENSION_REASON_REQUIRED',
+            message:
+              'Alasan penangguhan reseller wajib diisi (minimal 5 karakter) untuk jejak audit yang sah.',
+          });
+        }
+
+        const existingAudit = Array.isArray(existingSeat?.statusAuditLog)
+          ? [...existingSeat.statusAuditLog]
+          : Array.isArray(regItem?.statusAuditLog)
+          ? [...regItem.statusAuditLog]
+          : [];
+        if (isResellerTarget || cleanReason) {
+          existingAudit.push({
+            at: nowIso,
+            action: 'reseller_suspended',
+            previousStatus:
+              existingSeat?.resellerStatus ||
+              regItem?.resellerStatus ||
+              existingSeat?.lifecycleState ||
+              'active',
+            nextStatus: 'suspended',
+            reason: cleanReason || 'Penangguhan administratif oleh Admin.',
+            actor: 'admin',
+          });
+        }
+
+        // Penting: Penangguhan reseller TIDAK menghapus atau menonaktifkan lisensi pelanggan existing.
         const nextSeat = {
           ...(existingSeat || {}),
           licenseCode: cleanCode,
@@ -771,6 +1840,9 @@ export default async function handler(req, res) {
           devices: Array.isArray(existingSeat?.devices) ? existingSeat.devices : [],
           suspended: true,
           suspendedAt: nowIso,
+          ...(isResellerTarget ? { resellerStatus: 'suspended' } : {}),
+          ...(cleanReason ? { suspensionReason: cleanReason } : {}),
+          ...(existingAudit.length > 0 ? { statusAuditLog: existingAudit } : {}),
           lifecycleState: 'suspended',
           updatedAt: nowIso,
         };
@@ -778,52 +1850,326 @@ export default async function handler(req, res) {
         if (regItem) {
           regItem.lifecycleState = 'suspended';
           regItem.suspendedAt = nowIso;
+          if (isResellerTarget) regItem.resellerStatus = 'suspended';
+          if (cleanReason) regItem.suspensionReason = cleanReason;
+          if (existingAudit.length > 0) regItem.statusAuditLog = existingAudit;
           regItem.updatedAt = nowIso;
-          await saveRegistryToRedis(currentRegistry);
+          await upsertRegistryEntryAtomic(regItem);
         }
         return res.status(200).json({
           ok: true,
           lifecycleState: 'suspended',
-          message: `Lisensi ${cleanCode} berhasil ditangguhkan sementara (data akademik pengguna tetap aman).`,
+          ...(isResellerTarget ? { resellerStatus: 'suspended' } : {}),
+          ...(cleanReason ? { suspensionReason: cleanReason } : {}),
+          ...(existingAudit.length > 0 ? { statusAuditLog: existingAudit } : {}),
+          message: isResellerTarget
+            ? `Akun Reseller ${cleanCode} ditangguhkan dengan alasan "${cleanReason}". Pelanggan reseller yang sudah aktif tetap dipertahankan.`
+            : `Lisensi ${cleanCode} berhasil ditangguhkan sementara (data akademik pengguna tetap aman).`,
+        });
+      }
+
+      if (action === 'reactivate_reseller') {
+        if (!isResellerTarget) {
+          return res.status(400).json({
+            ok: false,
+            reason: 'NOT_A_RESELLER_LICENSE',
+            message: 'Aksi reactivate_reseller hanya berlaku untuk akun AsesMerdeka Reseller.',
+          });
+        }
+        const cleanReason = String(body.reason || '').trim();
+        if (cleanReason.length < 3) {
+          return res.status(400).json({
+            ok: false,
+            reason: 'REACTIVATION_REASON_REQUIRED',
+            message: 'Alasan pengaktifan kembali reseller wajib diisi (minimal 3 karakter).',
+          });
+        }
+
+        const existingDevices = Array.isArray(existingSeat?.devices) ? existingSeat.devices : [];
+        const usedSeats = existingSeat
+          ? getEffectiveUsedSeatCount(existingSeat)
+          : existingDevices.length;
+        const nextLifecycle = usedSeats > 0 ? 'active' : 'paid';
+        const existingAudit = Array.isArray(existingSeat?.statusAuditLog)
+          ? [...existingSeat.statusAuditLog]
+          : Array.isArray(regItem?.statusAuditLog)
+          ? [...regItem.statusAuditLog]
+          : [];
+        existingAudit.push({
+          at: nowIso,
+          action: 'reseller_reactivated',
+          previousStatus:
+            existingSeat?.resellerStatus || regItem?.resellerStatus || 'suspended',
+          nextStatus: 'active',
+          reason: cleanReason,
+          actor: 'admin',
+        });
+
+        const nextSeat = {
+          ...(existingSeat || {}),
+          licenseCode: cleanCode,
+          environment: licenseEnv,
+          maxSeats: existingSeat?.maxSeats || regItem?.maxSeats || 2,
+          devices: existingDevices,
+          suspended: false,
+          suspensionReason: null,
+          resellerStatus: 'active',
+          statusAuditLog: existingAudit,
+          lifecycleState: nextLifecycle,
+          updatedAt: nowIso,
+        };
+        await saveSeatRecordToRedis(cleanCode, nextSeat);
+        if (regItem) {
+          regItem.lifecycleState = nextLifecycle;
+          regItem.resellerStatus = 'active';
+          regItem.suspensionReason = null;
+          regItem.statusAuditLog = existingAudit;
+          regItem.updatedAt = nowIso;
+          await upsertRegistryEntryAtomic(regItem);
+        }
+        return res.status(200).json({
+          ok: true,
+          lifecycleState: nextLifecycle,
+          resellerStatus: 'active',
+          statusAuditLog: existingAudit,
+          message: `Hak Reseller ${cleanCode} telah diaktifkan kembali.`,
         });
       }
 
       // renew_license
-      const newExpiresAt =
-        typeof body.expiresAt === 'string' && body.expiresAt.trim()
-          ? body.expiresAt.trim()
-          : new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
-      const existingDevices = Array.isArray(existingSeat?.devices) ? existingSeat.devices : [];
-      const usedSeats = existingSeat ? getEffectiveUsedSeatCount(existingSeat) : existingDevices.length;
-      const nextLifecycle = usedSeats > 0 ? 'active' : 'paid';
-
-      const nextSeat = {
-        ...(existingSeat || {}),
-        licenseCode: cleanCode,
-        environment: licenseEnv,
-        maxSeats: existingSeat?.maxSeats || regItem?.maxSeats || 2,
-        devices: existingDevices,
-        suspended: false,
-        expiresAt: newExpiresAt,
-        renewedAt: nowIso,
-        lifecycleState: nextLifecycle,
-        updatedAt: nowIso,
-      };
-      await saveSeatRecordToRedis(cleanCode, nextSeat);
-      if (regItem) {
-        regItem.expiresAt = newExpiresAt;
-        regItem.renewedAt = nowIso;
-        regItem.lifecycleState = nextLifecycle;
-        regItem.updatedAt = nowIso;
-        await saveRegistryToRedis(currentRegistry);
+      if (isResellerTarget) {
+        return res.status(400).json({
+          ok: false,
+          reason: 'RESELLER_NO_RENEWAL_REQUIRED',
+          message:
+            'Paket AsesMerdeka Reseller berlaku satu kali bayar (Rp999.000) dan tidak memerlukan perpanjangan berbayar.',
+        });
       }
 
-      return res.status(200).json({
-        ok: true,
-        lifecycleState: nextLifecycle,
-        expiresAt: newExpiresAt,
-        message: `Masa berlaku lisensi ${cleanCode} berhasil diperpanjang hingga ${newExpiresAt}.`,
-      });
+      const isResellerCustomerTarget = Boolean(
+        targetPrefix === 'RC26' ||
+          existingSeat?.entitlementType === 'reseller_customer' ||
+          existingSeat?.planType === 'reseller_customer' ||
+          regItem?.entitlementType === 'reseller_customer' ||
+          regItem?.planType === 'reseller_customer'
+      );
+      if (isResellerCustomerTarget) {
+        const delegatedCustRenew = await renewResellerCustomerServer(body);
+        return res.status(delegatedCustRenew.status).json(delegatedCustRenew.payload);
+      }
+
+      const cleanRenewalRef = String(body.renewalRef || '').trim().toUpperCase();
+      const rawReason = typeof body.reason === 'string' ? body.reason.trim() : '';
+      const cleanReason = rawReason || 'Admin direct renewal';
+      const requestedCustomerRef = String(body.customerRef || '').trim();
+      const actor = String(body.adminActor || body.actor || 'admin').trim() || 'admin';
+      const lockNames = cleanRenewalRef
+        ? [`customer_renew:${cleanRenewalRef}`, `seat:${cleanCode}`]
+        : [`seat:${cleanCode}`];
+
+      const renewResult = await withDistributedLock(lockNames, async ({ lockKeys, ownerToken, fenceToken }) => {
+        if (cleanRenewalRef) {
+          const existingRef = await getCustomerRenewalRefRecord(cleanRenewalRef);
+          if (existingRef) {
+            const sameLicense = existingRef.licenseCode === cleanCode;
+            const sameChannel = !existingRef.resellerOwnerId;
+            const sameReason = cleanReason === String(existingRef.reason || '').trim();
+            const sameCustomerRef =
+              requestedCustomerRef === String(existingRef.requestedCustomerRef || '').trim();
+
+            if (sameLicense && sameChannel && sameReason && sameCustomerRef) {
+              return {
+                status: 200,
+                payload: {
+                  ok: true,
+                  idempotentReplay: true,
+                  renewal: existingRef,
+                  licenseCode: existingRef.licenseCode,
+                  customerId:
+                    existingRef.customerId ||
+                    deriveCustomerIdFromLicenseCode(existingRef.licenseCode),
+                  workspaceGeneration: normalizeWorkspaceGeneration(
+                    existingRef.workspaceGeneration
+                  ),
+                  workspaceCleanupState:
+                    existingRef.workspaceCleanupState || 'active_or_retained',
+                  previousExpiresAt: existingRef.previousExpiresAt ?? null,
+                  expiresAt: existingRef.newExpiresAt,
+                  newExpiresAt: existingRef.newExpiresAt,
+                  retentionDeadline:
+                    existingRef.retentionDeadline ||
+                    computeRetentionDeadlineIso(existingRef.newExpiresAt),
+                  renewalMode: existingRef.renewalMode,
+                  renewalRef: existingRef.renewalRef,
+                  renewedAt: existingRef.renewedAt,
+                  actor: existingRef.actor,
+                  reason: existingRef.reason,
+                  message: `Referensi perpanjangan ${cleanRenewalRef} sudah pernah diproses untuk ${existingRef.licenseCode} (idempotent replay — tidak ada penambahan masa aktif ganda).`,
+                },
+              };
+            }
+
+            return {
+              status: 409,
+              payload: {
+                ok: false,
+                conflict: true,
+                reason: 'RENEWAL_REF_CONFLICT',
+                renewalRef: cleanRenewalRef,
+                message: `Konflik referensi perpanjangan ${cleanRenewalRef}: referensi ini sudah tercatat dengan payload berbeda.`,
+              },
+            };
+          }
+        }
+
+        const freshRegistry = await getRegistryFromRedis();
+        const freshSeat = await getSeatRecordFromRedis(cleanCode);
+        const freshRegItem = freshRegistry.find((l) => l.code === cleanCode);
+
+        if (
+          (await isLicenseRevokedInRedis(cleanCode)) ||
+          freshSeat?.revoked ||
+          freshSeat?.lifecycleState === 'revoked'
+        ) {
+          return {
+            status: 403,
+            payload: {
+              ok: false,
+              reason: 'LICENSE_REVOKED',
+              message: 'Lisensi pelanggan telah dicabut dan tidak dapat diperpanjang.',
+            },
+          };
+        }
+
+        const freshEnv = isStagingLicenseCode(cleanCode)
+          ? 'staging'
+          : freshSeat?.environment || freshRegItem?.environment || 'production';
+
+        const renewalNowMs = Date.now();
+        const renewalNowIso = new Date(renewalNowMs).toISOString();
+        const ONE_YEAR_MS = 365 * 24 * 60 * 60 * 1000;
+        const previousExpiresAt = freshSeat?.expiresAt ?? freshRegItem?.expiresAt ?? null;
+        const prevExpiryMs =
+          typeof previousExpiresAt === 'string' && previousExpiresAt.trim()
+            ? Date.parse(previousExpiresAt)
+            : NaN;
+        const isBeforeExpiry = !Number.isNaN(prevExpiryMs) && prevExpiryMs > renewalNowMs;
+        const renewalMode = isBeforeExpiry ? 'before_expiry' : 'after_expiry';
+
+        // Kebijakan terbaru: seluruh lisensi berjangka (RG26 maupun legacy) selalu dihitung dari timestamp server UTC saat renewal.
+        const newExpiresAt = new Date(renewalNowMs + ONE_YEAR_MS).toISOString();
+
+        const genTransition = computeRenewalGenerationTransition(freshSeat);
+        const customerId =
+          freshSeat?.customerId || deriveCustomerIdFromLicenseCode(cleanCode);
+        const retentionDeadline = computeRetentionDeadlineIso(newExpiresAt);
+        const existingDevices = Array.isArray(freshSeat?.devices) ? freshSeat.devices : [];
+        const usedSeats = freshSeat ? getEffectiveUsedSeatCount(freshSeat) : existingDevices.length;
+        const nextLifecycle = usedSeats > 0 ? 'active' : 'paid';
+
+        const existingHistory = Array.isArray(freshSeat?.renewalHistory)
+          ? [...freshSeat.renewalHistory]
+          : Array.isArray(freshRegItem?.renewalHistory)
+          ? [...freshRegItem.renewalHistory]
+          : [];
+        const resolvedRef = cleanRenewalRef || `DIRECT-${cleanCode}-${renewalNowMs}`;
+        const auditEntry = {
+          renewalRef: resolvedRef,
+          licenseCode: cleanCode,
+          customerId,
+          workspaceGeneration: genTransition.workspaceGeneration,
+          workspaceCleanupState: genTransition.workspaceCleanupState,
+          retentionDeadline,
+          customerRef: requestedCustomerRef || String(freshRegItem?.label || cleanCode).trim(),
+          requestedCustomerRef,
+          resellerOwnerId: null,
+          resellerOwnerCode: null,
+          previousExpiresAt,
+          newExpiresAt,
+          renewalMode,
+          renewedAt: renewalNowIso,
+          actor,
+          reason: cleanReason,
+          validityDaysAdded: 365,
+          fenceToken,
+        };
+        const nextRenewalHistory = [...existingHistory, auditEntry];
+
+        const seatLockKey =
+          (Array.isArray(lockKeys)
+            ? lockKeys.find((k) => String(k).endsWith(`:SEAT:${cleanCode}`))
+            : null) || lockKeys?.[0];
+        const nextFenceToken = Math.max(fenceToken || 0, Number(freshSeat?.fenceToken) || 0);
+
+        const nextSeat = {
+          ...(freshSeat || {}),
+          licenseCode: cleanCode,
+          customerId,
+          workspaceGeneration: genTransition.workspaceGeneration,
+          workspaceCleanupState: genTransition.workspaceCleanupState,
+          environment: freshEnv,
+          maxSeats: freshSeat?.maxSeats || freshRegItem?.maxSeats || 2,
+          devices: existingDevices,
+          suspended: false,
+          expiresAt: newExpiresAt,
+          explicitExpiresAt: false,
+          retentionDeadline,
+          renewedAt: renewalNowIso,
+          lifecycleState: nextLifecycle,
+          renewalHistory: nextRenewalHistory,
+          fenceToken: nextFenceToken,
+          updatedAt: renewalNowIso,
+        };
+        await saveSeatRecordToRedis(cleanCode, nextSeat, {
+          lockKey: seatLockKey,
+          ownerToken,
+          expectedFenceToken: nextFenceToken,
+        });
+        if (freshRegItem) {
+          freshRegItem.customerId = customerId;
+          freshRegItem.workspaceGeneration = genTransition.workspaceGeneration;
+          freshRegItem.workspaceCleanupState = genTransition.workspaceCleanupState;
+          freshRegItem.expiresAt = newExpiresAt;
+          freshRegItem.retentionDeadline = retentionDeadline;
+          freshRegItem.renewedAt = renewalNowIso;
+          freshRegItem.lifecycleState = nextLifecycle;
+          freshRegItem.renewalHistory = nextRenewalHistory;
+          freshRegItem.updatedAt = renewalNowIso;
+          await upsertRegistryEntryAtomic(freshRegItem);
+        }
+
+        if (cleanRenewalRef && auditEntry) {
+          await saveCustomerRenewalRefRecord(cleanRenewalRef, auditEntry, {
+            lockKey: seatLockKey,
+            ownerToken,
+            expectedFenceToken: nextFenceToken,
+          });
+        }
+
+        return {
+          status: 200,
+          payload: {
+            ok: true,
+            idempotentReplay: false,
+            customerId,
+            workspaceGeneration: genTransition.workspaceGeneration,
+            workspaceCleanupState: genTransition.workspaceCleanupState,
+            reactivatedAfterCleanup: genTransition.reactivatedAfterCleanup,
+            lifecycleState: nextLifecycle,
+            previousExpiresAt,
+            expiresAt: newExpiresAt,
+            newExpiresAt,
+            renewedAt: renewalNowIso,
+            renewalMode,
+            retentionDeadline,
+            ...(cleanRenewalRef ? { renewalRef: cleanRenewalRef } : {}),
+            ...(auditEntry ? { renewal: auditEntry, renewalHistory: nextRenewalHistory } : {}),
+            message: `Masa berlaku lisensi ${cleanCode} berhasil diperpanjang 365 hari mulai ${renewalNowIso} hingga ${newExpiresAt}.`,
+          },
+        };
+      }, { fenceNamespace: `SEAT:${cleanCode}` });
+
+      return res.status(renewResult.status).json(renewResult.payload);
     }
 
     // 5. Action: delete_license
@@ -859,15 +2205,38 @@ export default async function handler(req, res) {
       await revokeLicenseInRedis(cleanCode);
 
       // 3. Hapus dari registri dan tandai terhapus agar master seeds tidak memunculkan kembali
-      const currentRegistry = await getRegistryFromRedis();
-      const nextRegistry = currentRegistry
-        .filter((l) => l.code !== cleanCode)
-        .concat([{ code: cleanCode, deleted: true, environment: deletedEnv }]);
-      await saveRegistryToRedis(nextRegistry);
+      await upsertRegistryEntryAtomic({
+        code: cleanCode,
+        deleted: true,
+        environment: deletedEnv,
+        updatedAt: new Date().toISOString(),
+      });
 
       return res.status(200).json({
         ok: true,
         message: 'Lisensi berhasil dihapus.',
+      });
+    }
+
+    // 6. Action: run_workspace_retention_dry_run (Structurally Read-Only; Admin PIN required)
+    if (action === 'run_workspace_retention_dry_run') {
+      const report = await runWorkspaceRetentionDryRun({
+        batchLimit: body.batchLimit,
+      });
+      return res.status(200).json({
+        ok: true,
+        ...sanitizeDryRunReportForHttp(report),
+      });
+    }
+
+    // 7. Action: simulate_workspace_retention_backfill (Read-Only Simulation; Blocked on Production)
+    if (action === 'simulate_workspace_retention_backfill') {
+      const simulation = await simulateWorkspaceRetentionBackfill({
+        maxScanLimit: body.maxScanLimit,
+      });
+      return res.status(200).json({
+        ok: true,
+        ...simulation,
       });
     }
 
@@ -876,9 +2245,37 @@ export default async function handler(req, res) {
       message: `Aksi '${action}' tidak dikenal.`,
     });
   } catch (error) {
+    if (error instanceof RedisUnavailableError || error?.name === 'RedisUnavailableError' || error?.statusCode === 503) {
+      return res.status(503).json({
+        ok: false,
+        redisUnavailable: true,
+        reason: error?.reason || 'REDIS_UNAVAILABLE',
+        message: error?.message || 'Layanan penyimpanan server sementara tidak tersedia.',
+      });
+    }
+    if (
+      error instanceof FencedWriteConflictError ||
+      error instanceof LockContentionError ||
+      error?.statusCode === 409
+    ) {
+      return res.status(409).json({
+        ok: false,
+        conflict: true,
+        reason: error?.reason || 'CONFLICT',
+        message: error?.message || 'Terjadi konflik pembaruan data. Silakan coba lagi.',
+      });
+    }
+    if (error?.statusCode === 403 || error?.reason === 'PRODUCTION_BACKFILL_BLOCKED') {
+      return res.status(403).json({
+        ok: false,
+        reason: error.reason || 'FORBIDDEN',
+        message: error.message,
+      });
+    }
     return res.status(500).json({
       ok: false,
-      message: error?.message || 'Terjadi kesalahan pada server.',
+      reason: 'INTERNAL_SERVER_ERROR',
+      message: 'Terjadi kesalahan internal pada server.',
     });
   }
 }

@@ -280,7 +280,12 @@ class DeterministicLuaRedis {
         const list = curRaw ? (JSON.parse(curRaw) as any[]) : [];
         const idx = list.findIndex((item) => item && item.code === patch.code);
         if (idx >= 0) {
-          list[idx] = { ...list[idx], ...patch };
+          list[idx] =
+            patch.replaceEntry && typeof patch.replaceEntry === 'object'
+              ? patch.replaceEntry
+              : { ...list[idx], ...patch };
+        } else if (patch.replaceEntry && typeof patch.replaceEntry === 'object') {
+          list.unshift(patch.replaceEntry);
         } else if (patch.newEntry) {
           list.unshift(patch.newEntry);
         }
@@ -667,7 +672,7 @@ describe('Task 13.2 — Payment Security Regression Coverage & Legacy License Fa
     const staleOrderRes = await invokeHandler(activateLicenseHandler, {
       body: {
         action: 'create_payment_order',
-        planId: 'pro_individu',
+        planId: 'regular_annual',
         invoiceId: orderId,
         deviceId: 'DEV-STALE-ORD',
         buyerName: 'Stale Order',
@@ -756,7 +761,7 @@ describe('Task 13.2 — Payment Security Regression Coverage & Legacy License Fa
       invokeHandler(activateLicenseHandler, {
         body: {
           action: 'create_payment_order',
-          planId: 'pro_individu',
+          planId: 'regular_annual',
           invoiceId: orderId,
           deviceId: 'DEV-WAIT-2',
         },
@@ -817,7 +822,7 @@ describe('Task 13.2 — Payment Security Regression Coverage & Legacy License Fa
         body: { action: 'verify', licenseCode: indivCode, deviceId: 'DEV-OUTAGE-1' },
       }),
       invokeHandler(activateLicenseHandler, {
-        body: { action: 'create_payment_order', planId: 'pro_individu', invoiceId: 'INV-OUT-503' },
+        body: { action: 'create_payment_order', planId: 'regular_annual', invoiceId: 'INV-OUT-503' },
       }),
       invokeHandler(activateLicenseHandler, {
         body: { action: 'verify_payment_order', invoiceId: 'INV-OUT-503' },

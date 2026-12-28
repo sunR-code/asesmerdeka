@@ -103,7 +103,10 @@ export const SimulatedDataNoticeBanner: React.FC<SimulatedDataNoticeBannerProps>
           gap: 10,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+      <div
+        data-source-status="legacy_unverified"
+        style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}
+      >
           <AlertTriangle
             size={18}
             color="#1d4ed8"
@@ -115,7 +118,7 @@ export const SimulatedDataNoticeBanner: React.FC<SimulatedDataNoticeBannerProps>
               Data Lama Perlu Verifikasi Asal-Usul ({kelasHarian.daftarSiswa.length} siswa)
             </div>
             <div style={{ fontSize: 12.5, color: '#1e40af', lineHeight: 1.5 }}>
-              Data pada {contextLabel} berasal dari penyimpanan versi sebelumnya tanpa metadata sumber (status: <strong>legacy_unverified</strong>). Seluruh data tetap dipertahankan utuh. Pastikan apakah daftar ini benar data aktual kelas Anda atau sisa data simulasi sebelum mencetak/mengekspor.
+              Data pada {contextLabel} berasal dari penyimpanan versi aplikasi sebelumnya sehingga asal-usulnya belum terverifikasi. Seluruh data tetap dipertahankan utuh. Pastikan apakah daftar ini benar data aktual kelas Anda atau sisa data simulasi sebelum mencetak/mengekspor.
             </div>
           </div>
         </div>

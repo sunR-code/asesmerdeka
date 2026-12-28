@@ -236,7 +236,15 @@ export interface GenerationRequest {
   allowOfflineFallback?: boolean;
 }
 
-export type LicenseTier = 'free' | 'guru' | 'sekolah' | 'pro' | 'sekolah_pro';
+export type LicenseTier = 'free' | 'guru' | 'reseller' | 'sekolah' | 'pro' | 'sekolah_pro';
+
+export type LicenseEntitlementType =
+  | 'regular_annual'
+  | 'reseller_entitlement'
+  | 'reseller_customer'
+  | 'legacy';
+
+export type ResellerStatus = 'active' | 'suspended';
 
 export type QuotaLifecycleState =
   | 'pending_payment'
@@ -257,4 +265,9 @@ export interface UserQuota {
   lifecycleState?: QuotaLifecycleState;
   expiresAt?: string | null;
   teacherSeatKey?: string;
+  entitlementType?: LicenseEntitlementType;
+  resellerRights?: boolean;
+  resellerId?: string;
+  resellerStatus?: ResellerStatus;
+  resellerOwnerId?: string;
 }

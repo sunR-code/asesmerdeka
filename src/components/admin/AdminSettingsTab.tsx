@@ -154,7 +154,7 @@ export const AdminSettingsTab: React.FC = () => {
                 1. Kanal Pembelian Lisensi Aktif
               </h3>
               <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '2px 0 0 0' }}>
-                Pembelian lisensi Guru Mandiri dan Kolektif Sekolah saat ini dilayani melalui WhatsApp Admin Manual.
+                Pembelian AsesMerdeka Biasa (Rp149.000 / 12 bulan) dan AsesMerdeka Reseller (Rp999.000 / bayar sekali) dilayani melalui WhatsApp Admin Manual.
               </p>
             </div>
           </div>
@@ -209,14 +209,14 @@ export const AdminSettingsTab: React.FC = () => {
                 2. Batas Kursi Perangkat (Device Seat Binding)
               </h3>
               <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '2px 0 0 0' }}>
-                Tentukan jumlah perangkat yang diizinkan untuk lisensi personal (Guru Mandiri).
+                Tentukan jumlah perangkat yang diizinkan untuk lisensi personal (AsesMerdeka Biasa / Reseller).
               </p>
             </div>
           </div>
 
           <div style={{ maxWidth: 480 }}>
             <label className="form-label" htmlFor="max-seats-select" style={{ fontSize: 12.5 }}>
-              Batas Default Perangkat Kode Individu (Guru Mandiri)
+              Batas Default Perangkat Kode Personal
             </label>
             <select
               id="max-seats-select"

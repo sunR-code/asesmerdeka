@@ -782,7 +782,7 @@ export const TEACHER_GUIDE_CHAPTERS: GuideChapter[] = [
     kapanDigunakan:
       'Saat ada pemeriksaan administrasi oleh Kepala Sekolah atau Pengawas Sekolah, saat akreditasi, maupun pada akhir semester untuk mengarsipkan perangkat lengkap di laptop/flashdisk.',
     persiapan: [
-      'Lisensi Guru Mandiri atau Lisensi Kolektif Sekolah sudah diaktifkan (karena ekspor Word/ZIP dan cetak terkunci di Mode Pratinjau).',
+      'Lisensi AsesMerdeka aktif sudah diaktifkan (karena ekspor Word/ZIP dan cetak terkunci di Mode Pratinjau).',
       'Identitas sekolah, guru, dan kepala sekolah di "Profil sekolah" sudah lengkap.',
       'Data TP/ATP/Prota/Promes serta data siswa asli di Presensi dan Buku Nilai sudah diperiksa (bukan lagi data simulasi jika ingin diserahkan secara resmi).',
     ],
@@ -865,13 +865,13 @@ export const TEACHER_GUIDE_CHAPTERS: GuideChapter[] = [
       'Sebelum membersihkan cache/history browser, saat pindah kerja antara laptop sekolah dan HP/laptop rumah, saat memasukkan kode lisensi ke perangkat kedua, atau ketika menemukan error di layar.',
     persiapan: [
       'Akses ke perangkat tempat pekerjaan terakhir Anda disimpan.',
-      'Kode Lisensi asli Bapak/Ibu (dan Nama Singkat / PIN Pribadi Guru jika memakai Lisensi Kolektif Sekolah 25 Guru) bila ingin memakai Cloud Sync.',
+      'Kode Lisensi asli Bapak/Ibu (dan Nama Singkat / PIN Pribadi Guru khusus pemegang Lisensi Kolektif Sekolah 25 Guru terdahulu) bila ingin memakai Cloud Sync.',
     ],
     langkahLangkah: [
       {
         action: '1. Pahami penanda penyimpanan di bilah atas: Penyimpanan Lokal vs Cloud Sync',
         detail:
-          'Pada Mode Pratinjau, data disimpan hanya secara lokal di penyimpanan peramban (localStorage) perangkat tersebut ("Tersimpan lokal") — sehingga bila Anda membersihkan data browser atau pindah ke komputer lain, data belum otomatis berpindah. Ketika lisensi PRO aktif dan server Cloud Sync tersedia, aplikasi menyinkronkan data workspace secara berkala ke server melalui koneksi HTTPS ("Lokal & cloud").',
+          'Pada Mode Pratinjau, data disimpan hanya secara lokal di penyimpanan peramban (localStorage) perangkat tersebut ("Tersimpan lokal") — sehingga bila Anda membersihkan data browser atau pindah ke komputer lain, data belum otomatis berpindah. Ketika lisensi aktif dan server Cloud Sync tersedia, aplikasi menyinkronkan data workspace secara berkala ke server melalui koneksi HTTPS ("Lokal & cloud").',
       },
       {
         action: '2. Buat cadangan manual ke berkas aman: buka "Profil sekolah" -> klik "Unduh Backup Data (.json)"',
@@ -914,8 +914,8 @@ export const TEACHER_GUIDE_CHAPTERS: GuideChapter[] = [
       text: 'Semua tahap penggunaan AsesMerdeka telah lengkap! Anda dapat kembali ke ruang kerja atau mencetak panduan ini sebagai pegangan di sekolah.',
     },
     importantCallout: {
-      title: 'Informasi Jujur Tentang Keamanan Cloud Sync & Penyimpanan',
-      body: 'Transpor Cloud Sync dilindungi koneksi terenkripsi HTTPS (TLS) dan otorisasi lisensi serta PIN Guru pada server, sedangkan penyimpanan lokal berada pada peramban perangkat Anda. Cloud Sync tidak memakai End-to-End Encryption (E2EE), sehingga pengelola server/database tetap dapat memproses struktur data sesuai layanan, dan Anda selalu disarankan menyimpan berkas Backup (.json) secara berkala di perangkat pribadi.',
+      title: 'Informasi Jujur Tentang Keamanan Cloud Sync, Retensi 90 Hari & Penyimpanan',
+      body: 'Transpor Cloud Sync dilindungi koneksi terenkripsi HTTPS (TLS) dan otorisasi lisensi serta PIN Guru pada server, sedangkan penyimpanan lokal berada pada peramban perangkat Anda. Cloud Sync tidak memakai End-to-End Encryption (E2EE), sehingga pengelola server/database tetap dapat memproses struktur data sesuai layanan. Cadangan Cloud dipertahankan maksimal 90 hari setelah masa aktif lisensi berakhir sebelum ruang kerja Cloud lama dibersihkan permanen (data lokal perangkat tetap utuh). Anda selalu disarankan menyimpan berkas Backup (.json) secara berkala di perangkat pribadi.',
       tone: 'info',
     },
     uiButtonPills: [
@@ -928,12 +928,17 @@ export const TEACHER_GUIDE_CHAPTERS: GuideChapter[] = [
       {
         question: 'Apakah saya bisa memakai 1 lisensi di Laptop sekolah dan HP pribadi?',
         answer:
-          'Ya. Satu Lisensi Guru Mandiri mendukung maksimal 2 perangkat aktif (misalnya 1 Laptop + 1 HP), dan Lisensi Kolektif Sekolah mendukung hingga 25 Guru (masing-masing maks. 2 perangkat).',
+          'Ya. Satu lisensi AsesMerdeka mendukung maksimal 2 perangkat pribadi aktif (misalnya 1 Laptop dan 1 HP pribadi).',
       },
       {
-        question: 'Bagaimana jika tombol "Hubungi Admin via WhatsApp" diperlukan saat membeli lisensi?',
+        question: 'Bagaimana cara membeli paket AsesMerdeka melalui tombol "Hubungi Admin via WhatsApp"?',
         answer:
-          'Pembelian online otomatis website sementara belum aktif pada rilis awal. Klik tombol "Lisensi" di bilah atas, pilih paket "Lisensi Guru Mandiri" (Rp 99.000) atau "Lisensi Kolektif Sekolah" (Rp 749.000), lalu klik tombol beli untuk melihat rincian dan menekan "Hubungi Admin via WhatsApp".',
+          'Pembelian online otomatis website sementara belum aktif. Klik tombol "Lisensi" di bilah atas, pilih paket "AsesMerdeka Personal" (Rp149.000 / 12 bulan) atau "AsesMerdeka Mitra" (Rp999.000 / bayar sekali), lalu klik tombol beli untuk melihat rincian dan menekan "Hubungi Admin via WhatsApp".',
+      },
+      {
+        question: 'Apa yang terjadi pada data jika masa aktif lisensi berakhir?',
+        answer:
+          'Data siswa, presensi, jurnal, nilai, dan bank soal yang tersimpan lokal di perangkat Anda tetap utuh 100% dan tidak dihapus. Cadangan Sinkronisasi Cloud disimpan maksimal 90 hari setelah masa aktif berakhir sebelum ruang kerja Cloud lama dibersihkan permanen.',
       },
       {
         question: 'Bagaimana jika data di Laptop dan HP pernah teredit bersamaan dan muncul "Konflik Cloud"?',

@@ -1033,7 +1033,7 @@ export const ClassSetupStepView: React.FC<ClassSetupStepViewProps> = ({
                 }}
               >
                 <Key size={14} style={{ color: '#64748b' }} aria-hidden="true" />
-                <span>Sudah punya lisensi Pro?</span>
+                <span>Sudah punya kode lisensi?</span>
               </div>
               <p
                 style={{

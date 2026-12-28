@@ -614,9 +614,15 @@ describe('Task 6.2 — Cloud Sync Reliability, OCC & Conflict Resolution', () =>
           const cmd = JSON.parse(String(init.body));
           if (Array.isArray(cmd) && cmd[0] === 'EVAL') {
             sawLuaEval = true;
+            const script = String(cmd[1] || '');
+            const numKeys = Number(cmd[2] || 1);
+            const arg0 = 3 + numKeys;
             const key = cmd[3] as string;
-            const expectedRev = Number(cmd[4]);
-            const nextJson = cmd[5] as string;
+            if (script.includes('ASESMERDEKA_REGISTER_PENDING_CHUNKS_V1')) {
+              return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
+            }
+            const expectedRev = Number(cmd[arg0]);
+            const nextJson = cmd[arg0 + 1] as string;
             const currentRaw = mockRedisKv.get(key);
             if (!currentRaw) {
               if (expectedRev > 0) {
@@ -849,7 +855,7 @@ describe('Task 6.2 — Cloud Sync Reliability, OCC & Conflict Resolution', () =>
           storageStatus: getCloudSyncUiStatus(),
         })
       );
-      expect(headerUnconfiguredHtml).toContain('Cloud belum dikonfigurasi');
+      expect(headerUnconfiguredHtml).toContain('Sinkronisasi cloud nonaktif');
       expect(headerUnconfiguredHtml).not.toContain('Lokal &amp; cloud');
 
       const modalUnconfiguredHtml = renderToStaticMarkup(
@@ -860,7 +866,7 @@ describe('Task 6.2 — Cloud Sync Reliability, OCC & Conflict Resolution', () =>
           onUpdateQuota: () => {},
         })
       );
-      expect(modalUnconfiguredHtml).toContain('Mode Dev Lokal (Cloud Redis Belum Dikonfigurasi)');
+      expect(modalUnconfiguredHtml).toContain('Sinkronisasi Cloud Belum Aktif');
       expect(modalUnconfiguredHtml).not.toContain('✓ Tersinkron');
 
       // Uji status 'synced' asli hanya ketika backend mengembalikan cloudConfigured: true

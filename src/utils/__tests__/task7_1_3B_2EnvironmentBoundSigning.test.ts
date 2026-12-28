@@ -105,6 +105,89 @@ function clearServerMemoryState() {
   clearAdminPortalRateLimitStore();
 }
 
+function installMockProdRedisFetch() {
+  const prevFetch = globalThis.fetch;
+  const prevUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const prevToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+  process.env.UPSTASH_REDIS_REST_URL = 'https://prod-mock.upstash.test';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'prod-mock-token';
+
+  const kv = new Map<string, string>();
+  globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('/get/')) {
+      const key = decodeURIComponent(url.split('/get/')[1].split('?')[0]);
+      return new Response(JSON.stringify({ result: kv.get(key) ?? null }), { status: 200 });
+    }
+    if (url.includes('/set/')) {
+      const key = decodeURIComponent(url.split('/set/')[1].split('?')[0]);
+      kv.set(key, String(init?.body || ''));
+      return new Response(JSON.stringify({ result: 'OK' }), { status: 200 });
+    }
+    if (url.includes('/del/')) {
+      const key = decodeURIComponent(url.split('/del/')[1].split('?')[0]);
+      return new Response(JSON.stringify({ result: kv.delete(key) ? 1 : 0 }), { status: 200 });
+    }
+    if (init?.method === 'POST' && init.body) {
+      const cmd = JSON.parse(String(init.body)) as unknown[];
+      if (Array.isArray(cmd) && String(cmd[0]).toUpperCase() === 'EVAL') {
+        const script = String(cmd[1] || '');
+        const numKeys = Number(cmd[2] || 0);
+        const firstKey = String(cmd[3] || '');
+        const args = cmd.slice(3 + numKeys).map((v) => String(v ?? ''));
+        if (script.includes('ASESMERDEKA_SYNC_RETENTION_ZSET_V1')) {
+          return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
+        }
+        if (script.includes('ASESMERDEKA_UPSERT_ADMIN_REGISTRY_V1')) {
+          const patch = JSON.parse(args[0] || '{}') as {
+            code?: string;
+            replaceEntry?: Record<string, unknown>;
+            newEntry?: Record<string, unknown>;
+          };
+          const curRaw = kv.get(firstKey);
+          const list = curRaw ? (JSON.parse(curRaw) as Array<Record<string, unknown>>) : [];
+          const entry = patch.replaceEntry || patch.newEntry;
+          if (entry) {
+            const idx = list.findIndex((item) => item && item.code === patch.code);
+            if (idx >= 0) list[idx] = entry;
+            else list.unshift(entry);
+          }
+          kv.set(firstKey, JSON.stringify(list));
+          return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
+        }
+        if (script.includes('ASESMERDEKA_ATOMIC_SEAT_CAS_V1')) {
+          kv.set(firstKey, args[4] || '{}');
+          return new Response(JSON.stringify({ result: ['OK', ''] }), { status: 200 });
+        }
+        if (
+          script.includes('ASESMERDEKA_MULTI_LOCK') ||
+          script.includes('ACQUIRE') ||
+          (numKeys >= 1 && script.includes('NX'))
+        ) {
+          return new Response(JSON.stringify({ result: ['ACQUIRED', '1'] }), { status: 200 });
+        }
+        if (script.includes('RELEASE') || script.includes("redis.call('DEL'")) {
+          return new Response(JSON.stringify({ result: 1 }), { status: 200 });
+        }
+        if (script.includes('PTTL')) {
+          return new Response(JSON.stringify({ result: [0, -1] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ result: ['OK', ''] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ result: 1 }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ result: null }), { status: 200 });
+  }) as typeof fetch;
+
+  return () => {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL;
+    else process.env.UPSTASH_REDIS_REST_URL = prevUrl;
+    if (prevToken === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    else process.env.UPSTASH_REDIS_REST_TOKEN = prevToken;
+  };
+}
+
 async function callHandler(
   handlerFn: (req: Record<string, unknown>, res: Record<string, unknown>) => Promise<unknown>,
   method: string,
@@ -264,133 +347,189 @@ describe('Task 7.1.3B.2 — Environment-Bound License Signing & Staging Isolatio
     process.env.NODE_ENV = 'production';
     process.env.ASESMERDEKA_STAGING_LICENSE_SIGNING_SECRET = TEST_STAGING_SECRET;
 
-    expect(resolveLicenseRuntimeEnvironment()).toBe('production');
-    expect(verifyInternalSerialOrDeviceCode(validStagingCode, 'DEV-PROD-1')).toBeNull();
-    expect(validateLicenseEnvironmentBoundary(validStagingCode).allowed).toBe(false);
+    const restoreProdRedis = installMockProdRedisFetch();
+    try {
+      expect(resolveLicenseRuntimeEnvironment()).toBe('production');
+      expect(verifyInternalSerialOrDeviceCode(validStagingCode, 'DEV-PROD-1')).toBeNull();
+      expect(validateLicenseEnvironmentBoundary(validStagingCode).allowed).toBe(false);
 
-    // 1. /api/activate-license menolak 403
-    const actProd = await callHandler(activateLicenseHandler, 'POST', {
-      action: 'verify',
-      licenseCode: validStagingCode,
-      deviceId: 'DEV-PROD-1',
-      teacherPin: 'GURU1:1234',
-    });
-    expect(actProd.statusCode).toBe(403);
-    expect(actProd.body.valid).toBe(false);
-    expect(actProd.body.forbiddenEnvironment).toBe(true);
+      // 1. /api/activate-license menolak 403
+      const actProd = await callHandler(activateLicenseHandler, 'POST', {
+        action: 'verify',
+        licenseCode: validStagingCode,
+        deviceId: 'DEV-PROD-1',
+        teacherPin: 'GURU1:1234',
+      });
+      expect(actProd.statusCode).toBe(403);
+      expect(actProd.body.valid).toBe(false);
+      expect(actProd.body.forbiddenEnvironment).toBe(true);
 
-    // 2. Direct seat claim menolak sebelum mutasi kursi
-    const directClaim = await checkAndClaimServerSeat(validStagingCode, 'DEV-PROD-1', 25, {
-      teacherPin: 'GURU1:1234',
-    });
-    expect(directClaim.allowed).toBe(false);
-    expect(directClaim.status).toBe(403);
+      // 2. Direct seat claim menolak sebelum mutasi kursi
+      const directClaim = await checkAndClaimServerSeat(validStagingCode, 'DEV-PROD-1', 25, {
+        teacherPin: 'GURU1:1234',
+      });
+      expect(directClaim.allowed).toBe(false);
+      expect(directClaim.status).toBe(403);
 
-    // 3. /api/cloud-sync menolak 403
-    const syncProd = await callHandler(cloudSyncHandler, 'POST', {
-      action: 'push',
-      licenseCode: validStagingCode,
-      deviceId: 'DEV-PROD-1',
-      teacherPin: 'GURU1:1234',
-      baseRevision: 0,
-      entries: { x: 1 },
-    });
-    expect(syncProd.statusCode).toBe(403);
-    expect(syncProd.body.forbiddenEnvironment).toBe(true);
+      // 3. /api/cloud-sync menolak 403
+      const syncProd = await callHandler(cloudSyncHandler, 'POST', {
+        action: 'push',
+        licenseCode: validStagingCode,
+        deviceId: 'DEV-PROD-1',
+        teacherPin: 'GURU1:1234',
+        baseRevision: 0,
+        entries: { x: 1 },
+      });
+      expect(syncProd.statusCode).toBe(403);
+      expect(syncProd.body.forbiddenEnvironment).toBe(true);
 
-    // 4. /api/gemini menolak 403
-    process.env.GEMINI_API_KEY = 'dummy-key-never-called';
-    const aiProd = await callHandler(geminiHandler, 'POST', {
-      licenseCode: validStagingCode,
-      deviceId: 'DEV-PROD-1',
-      teacherPin: 'GURU1:1234',
-      prompt: 'Tes',
-    });
-    expect(aiProd.statusCode).toBe(403);
+      // 4. /api/gemini menolak 403
+      process.env.GEMINI_API_KEY = 'dummy-key-never-called';
+      const aiProd = await callHandler(geminiHandler, 'POST', {
+        licenseCode: validStagingCode,
+        deviceId: 'DEV-PROD-1',
+        teacherPin: 'GURU1:1234',
+        prompt: 'Tes',
+      });
+      expect(aiProd.statusCode).toBe(403);
 
-    // 5. /api/shared-curriculum menolak 403
-    const shareProd = await callHandler(sharedCurriculumHandler, 'POST', {
-      licenseCode: validStagingCode,
-      deviceId: 'DEV-PROD-1',
-      type: 'modul',
-      jenjang: 'SMP',
-      kelas: '8',
-      mapel: 'Matematika',
-      tpKode: 'TP-1',
-      materiPokok: 'Aljabar Linear',
-      data: VALID_CURRICULUM_DRAFT,
-    });
-    expect(shareProd.statusCode).toBe(403);
+      // 5. /api/shared-curriculum menolak 403
+      const shareProd = await callHandler(sharedCurriculumHandler, 'POST', {
+        licenseCode: validStagingCode,
+        deviceId: 'DEV-PROD-1',
+        type: 'modul',
+        jenjang: 'SMP',
+        kelas: '8',
+        mapel: 'Matematika',
+        tpKode: 'TP-1',
+        materiPokok: 'Aljabar Linear',
+        data: VALID_CURRICULUM_DRAFT,
+      });
+      expect(shareProd.statusCode).toBe(403);
 
-    // 6. /api/admin-portal menolak create_license target staging & aksi pada ASM-STG2-*
-    const adminCreateStgInProd = await callHandler(adminPortalHandler, 'POST', {
-      adminPin: TEST_ADMIN_PIN,
-      action: 'create_license',
-      targetEnvironment: 'staging',
-      planType: 'individu',
-    });
-    expect(adminCreateStgInProd.statusCode).toBe(403);
+      // 6. /api/admin-portal menolak create_license target staging & aksi pada ASM-STG2-*
+      const adminCreateStgInProd = await callHandler(adminPortalHandler, 'POST', {
+        adminPin: TEST_ADMIN_PIN,
+        action: 'create_license',
+        targetEnvironment: 'staging',
+        planType: 'individu',
+      });
+      expect(adminCreateStgInProd.statusCode).toBe(403);
 
-    const adminDeleteStgInProd = await callHandler(adminPortalHandler, 'POST', {
-      adminPin: TEST_ADMIN_PIN,
-      action: 'delete_license',
-      licenseCode: validStagingCode,
-    });
-    expect(adminDeleteStgInProd.statusCode).toBe(403);
+      const adminDeleteStgInProd = await callHandler(adminPortalHandler, 'POST', {
+        adminPin: TEST_ADMIN_PIN,
+        action: 'delete_license',
+        licenseCode: validStagingCode,
+      });
+      expect(adminDeleteStgInProd.statusCode).toBe(403);
 
-    // 7. Record legacy/non-STG2 yang ditandai environment='staging' juga ditolak di Production
-    const disguisedCode = licenseManager.computeSerialLicenseCode('DISGUISED01');
-    await saveSeatRecordToRedis(disguisedCode, {
-      licenseCode: disguisedCode,
-      environment: 'staging',
-      maxSeats: 2,
-      devices: [],
-    });
-    const disguisedRes = await callHandler(activateLicenseHandler, 'POST', {
-      action: 'verify',
-      licenseCode: disguisedCode,
-      deviceId: 'DEV-PROD-9',
-    });
-    expect(disguisedRes.statusCode).toBe(403);
-    expect(disguisedRes.body.forbiddenEnvironment).toBe(true);
+      // 7. Record legacy/non-STG2 yang ditandai environment='staging' juga ditolak di Production
+      const disguisedCode = licenseManager.computeSerialLicenseCode('DISGUISED01');
+      await saveSeatRecordToRedis(disguisedCode, {
+        licenseCode: disguisedCode,
+        environment: 'staging',
+        maxSeats: 2,
+        devices: [],
+      });
+      const disguisedRes = await callHandler(activateLicenseHandler, 'POST', {
+        action: 'verify',
+        licenseCode: disguisedCode,
+        deviceId: 'DEV-PROD-9',
+      });
+      expect(disguisedRes.statusCode).toBe(403);
+      expect(disguisedRes.body.forbiddenEnvironment).toBe(true);
+    } finally {
+      restoreProdRedis();
+    }
   });
 
   it('Test 3: Kompatibilitas penuh lisensi Production eksisting (GM26, SK26, GP26, SP26, SL26, ASM-DV26, & seeded) di Production', async () => {
     process.env.VERCEL_ENV = 'production';
     process.env.NODE_ENV = 'production';
+    process.env.UPSTASH_REDIS_REST_URL = 'https://prod-compat.upstash.test';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'prod-compat-token';
 
-    const realGm = generateOrderLicenseCodeServer('individu', 'PROD-SEED-GM');
-    const realSl = generateOrderLicenseCodeServer('solo', 'PROD-SEED-SL');
-    const realGp = generateOrderLicenseCodeServer('pro', 'PROD-SEED-GP');
-    const realSk = generateOrderLicenseCodeServer('sekolah', 'PROD-SEED-SK');
-    const realSp = generateOrderLicenseCodeServer('sekolah_pro', 'PROD-SEED-SP');
-    const seededCode = OFFICIAL_SEEDED_LICENSES[0].code;
+    const kv = new Map<string, string>();
+    const origFetchLocal = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/get/')) {
+        const k = decodeURIComponent(url.split('/get/')[1]);
+        return new Response(JSON.stringify({ result: kv.get(k) ?? null }), { status: 200 });
+      }
+      if (url.includes('/set/')) {
+        const k = decodeURIComponent(url.split('/set/')[1].split('?')[0]);
+        kv.set(k, String(init?.body || ''));
+        return new Response(JSON.stringify({ result: 'OK' }), { status: 200 });
+      }
+      if (url.includes('/del/')) {
+        const k = decodeURIComponent(url.split('/del/')[1]);
+        kv.delete(k);
+        return new Response(JSON.stringify({ result: 1 }), { status: 200 });
+      }
+      if (init?.method === 'POST' && init.body) {
+        const cmd = JSON.parse(String(init.body)) as unknown[];
+        const script = String(cmd[1] || '');
+        const numKeys = Number(cmd[2] || 0);
+        const firstKey = String(cmd[3] || '');
+        const args = cmd.slice(3 + numKeys).map((v) => String(v ?? ''));
+        if (script.includes('ACQUIRE') || script.includes("redis.call('INCR'")) {
+          return new Response(JSON.stringify({ result: ['ACQUIRED', '1'] }), { status: 200 });
+        }
+        if (script.includes('RELEASE')) {
+          return new Response(JSON.stringify({ result: 1 }), { status: 200 });
+        }
+        if (script.includes('ASESMERDEKA_UPSERT_ADMIN_REGISTRY_V1')) {
+          return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
+        }
+        if (script.includes('ASESMERDEKA_SYNC_RETENTION_ZSET_V1')) {
+          return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
+        }
+        if (script.includes('ASESMERDEKA_ATOMIC_SEAT_CAS_V1')) {
+          kv.set(firstKey, args[4] || '{}');
+          return new Response(JSON.stringify({ result: ['OK', ''] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ result: ['OK', ''] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ result: null }), { status: 200 });
+    }) as typeof fetch;
 
-    const devId = 'DEV-PROD-LEG-1';
-    const dvCode = licenseManager.computeLicenseCodeForDevice(devId);
-    expect(dvCode).toMatch(/^ASM-DV26-/);
+    try {
+      const realGm = generateOrderLicenseCodeServer('individu', 'PROD-SEED-GM');
+      const realSl = generateOrderLicenseCodeServer('solo', 'PROD-SEED-SL');
+      const realGp = generateOrderLicenseCodeServer('pro', 'PROD-SEED-GP');
+      const realSk = generateOrderLicenseCodeServer('sekolah', 'PROD-SEED-SK');
+      const realSp = generateOrderLicenseCodeServer('sekolah_pro', 'PROD-SEED-SP');
+      const seededCode = OFFICIAL_SEEDED_LICENSES[0].code;
 
-    for (const [label, code, expectedPlan] of [
-      ['GM26', realGm, 'individu'],
-      ['SL26', realSl, 'solo'],
-      ['GP26', realGp, 'pro'],
-      ['SK26', realSk, 'sekolah'],
-      ['SP26', realSp, 'sekolah_pro'],
-      ['SEEDED', seededCode, 'individu'],
-      ['DV26', dvCode, 'individu'],
-    ] as const) {
-      const act = await callHandler(activateLicenseHandler, 'POST', {
-        action: 'verify',
-        licenseCode: code,
-        deviceId: devId,
-        ...(expectedPlan === 'sekolah' || expectedPlan === 'sekolah_pro'
-          ? { teacherPin: `GURU_${label}:PIN1` }
-          : {}),
-      });
-      expect(act.statusCode, label).toBe(200);
-      expect(act.body.valid, label).toBe(true);
-      expect(act.body.environment, label).toBe('production');
-      expect(licenseManager.isValidLicenseCode(code, devId), label).toBe(true);
+      const devId = 'DEV-PROD-LEG-1';
+      const dvCode = licenseManager.computeLicenseCodeForDevice(devId);
+      expect(dvCode).toMatch(/^ASM-DV26-/);
+
+      for (const [label, code, expectedPlan] of [
+        ['GM26', realGm, 'individu'],
+        ['SL26', realSl, 'solo'],
+        ['GP26', realGp, 'pro'],
+        ['SK26', realSk, 'sekolah'],
+        ['SP26', realSp, 'sekolah_pro'],
+        ['SEEDED', seededCode, 'individu'],
+        ['DV26', dvCode, 'individu'],
+      ] as const) {
+        const act = await callHandler(activateLicenseHandler, 'POST', {
+          action: 'verify',
+          licenseCode: code,
+          deviceId: devId,
+          ...(expectedPlan === 'sekolah' || expectedPlan === 'sekolah_pro'
+            ? { teacherPin: `GURU_${label}:PIN1` }
+            : {}),
+        });
+        expect(act.statusCode, label).toBe(200);
+        expect(act.body.valid, label).toBe(true);
+        expect(act.body.environment, label).toBe('production');
+        expect(licenseManager.isValidLicenseCode(code, devId), label).toBe(true);
+      }
+    } finally {
+      globalThis.fetch = origFetchLocal;
     }
   });
 
@@ -442,20 +581,26 @@ describe('Task 7.1.3B.2 — Environment-Bound License Signing & Staging Isolatio
       for (const targetEnv of ['preview', 'production'] as const) {
         process.env.VERCEL_ENV = targetEnv;
         process.env.VERCEL_GIT_COMMIT_REF = targetEnv === 'preview' ? 'staging' : 'main';
-        const act = await callHandler(activateLicenseHandler, 'POST', {
-          action: 'verify',
-          licenseCode: forged,
-          deviceId: 'DEV-ENVSWAP-1',
-        });
-        expect(act.statusCode).toBe(403);
-        expect(act.body.valid).toBe(false);
+        const restoreProdRedis =
+          targetEnv === 'production' ? installMockProdRedisFetch() : null;
+        try {
+          const act = await callHandler(activateLicenseHandler, 'POST', {
+            action: 'verify',
+            licenseCode: forged,
+            deviceId: 'DEV-ENVSWAP-1',
+          });
+          expect(act.statusCode).toBe(403);
+          expect(act.body.valid).toBe(false);
 
-        const sync = await callHandler(cloudSyncHandler, 'POST', {
-          action: 'pull',
-          licenseCode: forged,
-          deviceId: 'DEV-ENVSWAP-1',
-        });
-        expect(sync.statusCode).toBe(403);
+          const sync = await callHandler(cloudSyncHandler, 'POST', {
+            action: 'pull',
+            licenseCode: forged,
+            deviceId: 'DEV-ENVSWAP-1',
+          });
+          expect(sync.statusCode).toBe(403);
+        } finally {
+          restoreProdRedis?.();
+        }
       }
     }
   });
@@ -580,12 +725,40 @@ describe('Task 7.1.3B.2 — Environment-Bound License Signing & Staging Isolatio
               const script = String(cmd[1] || '');
               const numKeys = Number(cmd[2] || 0);
               const firstKey = String(cmd[3] || '');
-              const firstArg = String(cmd[3 + numKeys] || '');
-              if (script.includes('RELEASE') || script.includes('redis.call(\'DEL\'')) {
+              const args = cmd.slice(3 + numKeys).map((v) => String(v ?? ''));
+              const firstArg = args[0] || '';
+              if (script.includes('ASESMERDEKA_SYNC_RETENTION_ZSET_V1')) {
+                return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
+              }
+              if (script.includes('ASESMERDEKA_UPSERT_ADMIN_REGISTRY_V1')) {
+                const patch = JSON.parse(firstArg || '{}') as { code?: string; replaceEntry?: Record<string, unknown>; newEntry?: Record<string, unknown> };
+                const curRaw = redisKV.get(firstKey);
+                const list = curRaw ? (JSON.parse(curRaw) as Array<Record<string, unknown>>) : [];
+                const entry = patch.replaceEntry || patch.newEntry;
+                if (entry) {
+                  const idx = list.findIndex((item) => item && item.code === patch.code);
+                  if (idx >= 0) list[idx] = entry;
+                  else list.unshift(entry);
+                }
+                redisKV.set(firstKey, JSON.stringify(list));
+                return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
+              }
+              if (script.includes('ASESMERDEKA_ATOMIC_SEAT_CAS_V1')) {
+                redisKV.set(firstKey, args[4] || '{}');
+                return new Response(JSON.stringify({ result: ['OK', ''] }), { status: 200 });
+              }
+              if (
+                script.includes('ASESMERDEKA_MULTI_LOCK') ||
+                script.includes('ACQUIRE') ||
+                (numKeys >= 1 && script.includes('NX'))
+              ) {
+                return new Response(JSON.stringify({ result: ['ACQUIRED', '1'] }), { status: 200 });
+              }
+              if (script.includes('RELEASE') || script.includes("redis.call('DEL'")) {
                 return new Response(JSON.stringify({ result: 1 }), { status: 200 });
               }
-              if (script.includes('PTTL') || script.includes('ASESMERDEKA_MULTI_LOCK') || numKeys >= 1 && script.includes('NX')) {
-                return new Response(JSON.stringify({ result: [1, 1] }), { status: 200 });
+              if (script.includes('PTTL')) {
+                return new Response(JSON.stringify({ result: [0, -1] }), { status: 200 });
               }
               if (firstKey && firstArg) {
                 redisKV.set(firstKey, firstArg);
@@ -635,10 +808,8 @@ describe('Task 7.1.3B.2 — Environment-Bound License Signing & Staging Isolatio
     process.env.VERCEL_ENV = 'preview';
     expect(await isLicenseRevokedInRedis(stgCode)).toBe(true);
 
-    // Aktivasi Production tetap berhasil
+    // Aktivasi Production tetap berhasil dengan Redis Production terkonfigurasi (fail-closed)
     process.env.VERCEL_ENV = 'production';
-    delete process.env.UPSTASH_REDIS_REST_URL;
-    delete process.env.UPSTASH_REDIS_REST_TOKEN;
     const actProd = await callHandler(activateLicenseHandler, 'POST', {
       action: 'verify',
       licenseCode: prodCode,
@@ -1060,38 +1231,44 @@ describe('Task 7.1.3B.2 — Environment-Bound License Signing & Staging Isolatio
         process.env.NODE_ENV = 'production';
       }
 
-      expect(verifyStagingLicenseCode(legacyStg1Code), envMode).toBeNull();
-      expect(verifyInternalSerialOrDeviceCode(legacyStg1Code, 'DEV-STG1'), envMode).toBeNull();
-      expect(validateLicenseEnvironmentBoundary(legacyStg1Code).allowed, envMode).toBe(false);
+      const restoreProdRedis =
+        envMode === 'production' ? installMockProdRedisFetch() : null;
+      try {
+        expect(verifyStagingLicenseCode(legacyStg1Code), envMode).toBeNull();
+        expect(verifyInternalSerialOrDeviceCode(legacyStg1Code, 'DEV-STG1'), envMode).toBeNull();
+        expect(validateLicenseEnvironmentBoundary(legacyStg1Code).allowed, envMode).toBe(false);
 
-      const act = await callHandler(activateLicenseHandler, 'POST', {
-        action: 'verify',
-        licenseCode: legacyStg1Code,
-        deviceId: 'DEV-STG1',
-      });
-      expect(act.statusCode, envMode).toBe(403);
-      expect(act.body.valid, envMode).toBe(false);
+        const act = await callHandler(activateLicenseHandler, 'POST', {
+          action: 'verify',
+          licenseCode: legacyStg1Code,
+          deviceId: 'DEV-STG1',
+        });
+        expect(act.statusCode, envMode).toBe(403);
+        expect(act.body.valid, envMode).toBe(false);
 
-      const sync = await callHandler(cloudSyncHandler, 'POST', {
-        action: 'pull',
-        licenseCode: legacyStg1Code,
-        deviceId: 'DEV-STG1',
-      });
-      expect(sync.statusCode, envMode).toBe(403);
+        const sync = await callHandler(cloudSyncHandler, 'POST', {
+          action: 'pull',
+          licenseCode: legacyStg1Code,
+          deviceId: 'DEV-STG1',
+        });
+        expect(sync.statusCode, envMode).toBe(403);
 
-      const ai = await callHandler(geminiHandler, 'POST', {
-        licenseCode: legacyStg1Code,
-        deviceId: 'DEV-STG1',
-        prompt: 'Tes STG1',
-      });
-      expect(ai.statusCode, envMode).toBe(403);
+        const ai = await callHandler(geminiHandler, 'POST', {
+          licenseCode: legacyStg1Code,
+          deviceId: 'DEV-STG1',
+          prompt: 'Tes STG1',
+        });
+        expect(ai.statusCode, envMode).toBe(403);
 
-      const adminReset = await callHandler(adminPortalHandler, 'POST', {
-        adminPin: TEST_ADMIN_PIN,
-        action: 'reset_license_seats',
-        licenseCode: legacyStg1Code,
-      });
-      expect(adminReset.statusCode, envMode).toBe(403);
+        const adminReset = await callHandler(adminPortalHandler, 'POST', {
+          adminPin: TEST_ADMIN_PIN,
+          action: 'reset_license_seats',
+          licenseCode: legacyStg1Code,
+        });
+        expect(adminReset.statusCode, envMode).toBe(403);
+      } finally {
+        restoreProdRedis?.();
+      }
     }
   });
 

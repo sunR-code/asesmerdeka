@@ -936,8 +936,12 @@ body {
 
 /* Smartphone Layout & Bottom Navigation Bar (<= 768px) */
 @media (max-width: 768px) {
+  .app-content-column {
+    padding-bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+  }
+
   .app-main-container {
-    padding: 14px 12px 96px !important;
+    padding: 14px 12px 28px !important;
   }
 
   .app-top-header {

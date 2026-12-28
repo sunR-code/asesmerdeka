@@ -424,7 +424,7 @@ export const AssessmentViewer: React.FC<AssessmentViewerProps> = ({
               userSelect: 'none',
               letterSpacing: '0.1em'
             }}>
-              ASESMERDEKA • LISENSI EVALUASI PRIBADI
+              ASESMERDEKA • MODE PRATINJAU
             </div>
           </div>
         )}

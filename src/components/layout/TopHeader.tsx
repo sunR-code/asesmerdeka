@@ -55,8 +55,8 @@ const STORAGE_STATUS_META: Record<
     icon: 'local',
   },
   unconfigured: {
-    label: 'Cloud belum dikonfigurasi',
-    title: 'Server berjalan pada memori dev lokal tanpa Upstash Redis; data tersimpan aman di perangkat ini',
+    label: 'Sinkronisasi cloud nonaktif',
+    title: 'Data tersimpan aman di perangkat ini.',
     dotColor: '#d97706',
     textColor: '#92400e',
     icon: 'local',
