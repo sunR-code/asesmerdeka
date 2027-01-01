@@ -139,7 +139,11 @@ export default async function handler(req, res) {
       merchantKey,
     });
     if (!isSigValid) {
-      logWebhookEvent('error', { stage: 'signature_auth', reason: 'INVALID_SIGNATURE' });
+      logWebhookEvent('error', {
+        stage: 'signature_auth',
+        reason: 'INVALID_SIGNATURE',
+        receivedEvent: parsed.event || null,
+      });
       return res.status(401).json({
         ok: false,
         reason: 'INVALID_SIGNATURE',

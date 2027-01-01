@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -800,6 +802,16 @@ describe('Fase 4B — Lynk.id Direct Sales Webhook, Resend Delivery Proof & OTP 
     );
     expect(html).toContain('Pembelian Online Sementara Belum Tersedia');
     expect(html).toContain('data-testid="btn-toggle-lynk-claim"');
+  });
+
+  it('16. vercel.json excludes /api/ from SPA index.html fallback so dynamic webhook routes are invoked', () => {
+    const vercelConfig = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf8')
+    ) as { rewrites?: Array<{ source: string; destination: string }>; crons?: unknown[] };
+    const rewrites = vercelConfig.rewrites || [];
+    expect(rewrites.some((r) => r.source === '/(.*)' && r.destination === '/index.html')).toBe(false);
+    expect(rewrites).toContainEqual({ source: '/((?!api/).*)', destination: '/index.html' });
+    expect(vercelConfig.crons ?? []).toHaveLength(0);
   });
 });
 
