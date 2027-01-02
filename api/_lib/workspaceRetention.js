@@ -234,6 +234,9 @@ export function isValidOwnedWorkspaceKey(key, cleanCode, generation = 1) {
     'asesmerdeka:ratelimit:',
     'asesmerdeka:feedback_reports:',
     'asesmerdeka:staging:diagnostics:',
+    'asesmerdeka:lynkid:',
+    'asesmerdeka:marketplace:',
+    'asesmerdeka:activation:',
   ];
   if (forbiddenPrefixes.some((p) => lower.startsWith(p))) {
     return false;

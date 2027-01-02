@@ -13,6 +13,21 @@ import {
   registerRetentionRuntimeDefaults,
   fetchWithTimeout,
 } from './_lib/workspaceRetention.js';
+import {
+  normalizeLynkRefId,
+  normalizeEmailAddress,
+  hashNormalizedEmail,
+  maskEmailAddress,
+  timingSafeEqualHexOrString,
+  getLynkOrderRecord,
+  saveLynkOrderRecord,
+  getLynkClaimOtpRecord,
+  saveLynkClaimOtpRecord,
+  deleteLynkClaimOtpRecord,
+  checkLynkClaimRateLimit,
+  recordLynkClaimRateLimitAttempt,
+} from './_lib/lynkidWebhook.js';
+import { sendClaimOtpEmail } from './_lib/emailDelivery.js';
 
 export {
   RETENTION_CLEANUP_DUE_REDIS_KEY,
@@ -3288,6 +3303,231 @@ export default async function handler(req, res) {
     const teacherPin = String(body.teacherPin || body.teacherId || '').trim();
     const action = String(body.action || 'verify').trim().toLowerCase();
 
+    // Action: request_lynk_claim_otp — Self-service OTP email verification untuk klaim pesanan Lynk.id
+    if (action === 'request_lynk_claim_otp') {
+      const cleanRefId = normalizeLynkRefId(body.refId || body.orderId || '');
+      const cleanEmail = normalizeEmailAddress(body.email || body.buyerEmail || '');
+      if (!cleanRefId || !cleanEmail) {
+        return res.status(400).json({
+          ok: false,
+          reason: 'INVALID_CLAIM_INPUT',
+          message: 'Nomor pesanan (Ref ID) dan email pembelian yang valid wajib diisi.',
+        });
+      }
+
+      assertRedisConfiguredForProduction(getRedisCredentials());
+      const fwdIp = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+      const clientIp = fwdIp || String(req?.socket?.remoteAddress || req?.ip || 'local').trim();
+      const rlScope = `${clientIp}:${cleanRefId}`;
+      const rlCheck = await checkLynkClaimRateLimit(rlScope, 5, 15 * 60 * 1000);
+      if (!rlCheck.allowed) {
+        res.setHeader('Retry-After', String(rlCheck.retryAfterSeconds));
+        return res.status(429).json({
+          ok: false,
+          rateLimited: true,
+          reason: 'CLAIM_RATE_LIMITED',
+          retryAfterSeconds: rlCheck.retryAfterSeconds,
+          message: `Terlalu banyak percobaan klaim pesanan. Coba lagi dalam ${rlCheck.retryAfterSeconds} detik.`,
+        });
+      }
+      await recordLynkClaimRateLimitAttempt(rlScope, 15 * 60 * 1000);
+
+      const order = await getLynkOrderRecord(cleanRefId);
+      const runtimeEnv = resolveLicenseRuntimeEnvironment();
+      const orderEnv = String(order?.environment || 'production').toLowerCase();
+      const envMatches =
+        runtimeEnv === 'preview'
+          ? orderEnv === 'staging'
+          : runtimeEnv === 'production'
+          ? orderEnv === 'production'
+          : true;
+
+      const emailHash = hashNormalizedEmail(cleanEmail);
+      const isMatch =
+        Boolean(order) &&
+        order.status === 'issued' &&
+        Boolean(order.licenseCode) &&
+        envMatches &&
+        Boolean(order.customerEmailHash) &&
+        timingSafeEqualHexOrString(emailHash, order.customerEmailHash);
+
+      if (!isMatch) {
+        return res.status(404).json({
+          ok: false,
+          reason: 'ORDER_NOT_FOUND_OR_MISMATCH',
+          message: 'Pesanan tidak ditemukan atau email tidak sesuai dengan data pembelian Lynk.id.',
+        });
+      }
+
+      const otpCode = String(crypto.randomInt(100000, 1000000));
+      const otpHash = crypto
+        .createHash('sha256')
+        .update(`${cleanRefId}:${emailHash}:${otpCode}`, 'utf8')
+        .digest('hex');
+      const nowMs = Date.now();
+      const expiresAt = new Date(nowMs + 10 * 60 * 1000).toISOString();
+
+      await saveLynkClaimOtpRecord(
+        cleanRefId,
+        {
+          refId: cleanRefId,
+          emailHash,
+          otpHash,
+          attempts: 0,
+          maxAttempts: 5,
+          createdAt: new Date(nowMs).toISOString(),
+          expiresAt,
+        },
+        600
+      );
+
+      const delivery = await sendClaimOtpEmail({
+        toEmail: cleanEmail,
+        customerName: order.customerName || '',
+        otpCode,
+        refId: cleanRefId,
+        expiresMinutes: 10,
+      });
+
+      if (delivery.status !== 'sent') {
+        await deleteLynkClaimOtpRecord(cleanRefId);
+        return res.status(503).json({
+          ok: false,
+          reason: 'EMAIL_DELIVERY_UNAVAILABLE',
+          message:
+            'Pengiriman email OTP sedang tidak tersedia. Silakan hubungi Admin melalui WhatsApp dengan menyertakan Nomor Pesanan Anda.',
+        });
+      }
+
+      return res.status(200).json({
+        ok: true,
+        otpSent: true,
+        refId: cleanRefId,
+        recipientMasked: maskEmailAddress(cleanEmail),
+        expiresInSeconds: 600,
+        message: 'Kode OTP 6 digit telah dikirim ke email pembelian Anda.',
+      });
+    }
+
+    // Action: verify_lynk_claim_otp — Verifikasi OTP 6 digit sekali pakai & kembalikan kode lisensi pesanan
+    if (action === 'verify_lynk_claim_otp') {
+      const cleanRefId = normalizeLynkRefId(body.refId || body.orderId || '');
+      const cleanEmail = normalizeEmailAddress(body.email || body.buyerEmail || '');
+      const cleanOtp = String(body.otpCode || body.otp || '').replace(/\s+/g, '');
+      if (!cleanRefId || !cleanEmail || !/^\d{6}$/.test(cleanOtp)) {
+        return res.status(400).json({
+          ok: false,
+          reason: 'INVALID_OTP_INPUT',
+          message: 'Nomor pesanan, email pembelian, dan kode OTP 6 digit wajib diisi dengan benar.',
+        });
+      }
+
+      assertRedisConfiguredForProduction(getRedisCredentials());
+      const fwdIp = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+      const clientIp = fwdIp || String(req?.socket?.remoteAddress || req?.ip || 'local').trim();
+      const rlScope = `verify:${clientIp}:${cleanRefId}`;
+      const rlCheck = await checkLynkClaimRateLimit(rlScope, 5, 15 * 60 * 1000);
+      if (!rlCheck.allowed) {
+        res.setHeader('Retry-After', String(rlCheck.retryAfterSeconds));
+        return res.status(429).json({
+          ok: false,
+          rateLimited: true,
+          reason: 'CLAIM_RATE_LIMITED',
+          retryAfterSeconds: rlCheck.retryAfterSeconds,
+          message: `Terlalu banyak percobaan verifikasi OTP. Coba lagi dalam ${rlCheck.retryAfterSeconds} detik.`,
+        });
+      }
+
+      const otpRec = await getLynkClaimOtpRecord(cleanRefId);
+      if (!otpRec || !otpRec.otpHash || !otpRec.expiresAt || Date.now() > Date.parse(otpRec.expiresAt)) {
+        if (otpRec) await deleteLynkClaimOtpRecord(cleanRefId);
+        return res.status(401).json({
+          ok: false,
+          reason: 'OTP_EXPIRED_OR_NOT_FOUND',
+          message: 'Kode OTP tidak ditemukan atau sudah kedaluwarsa. Silakan minta kode OTP baru.',
+        });
+      }
+
+      const emailHash = hashNormalizedEmail(cleanEmail);
+      const expectedOtpHash = crypto
+        .createHash('sha256')
+        .update(`${cleanRefId}:${emailHash}:${cleanOtp}`, 'utf8')
+        .digest('hex');
+
+      const emailOk = timingSafeEqualHexOrString(emailHash, otpRec.emailHash);
+      const otpOk = timingSafeEqualHexOrString(expectedOtpHash, otpRec.otpHash);
+
+      if (!emailOk || !otpOk) {
+        const nextAttempts = Number(otpRec.attempts || 0) + 1;
+        const maxAttempts = Number(otpRec.maxAttempts || 5);
+        await recordLynkClaimRateLimitAttempt(rlScope, 15 * 60 * 1000);
+        if (nextAttempts >= maxAttempts) {
+          await deleteLynkClaimOtpRecord(cleanRefId);
+          return res.status(401).json({
+            ok: false,
+            reason: 'OTP_MAX_ATTEMPTS_EXCEEDED',
+            remainingAttempts: 0,
+            message: 'Kode OTP salah melebihi batas maksimal. Silakan minta kode OTP baru.',
+          });
+        }
+        await saveLynkClaimOtpRecord(
+          cleanRefId,
+          { ...otpRec, attempts: nextAttempts },
+          Math.max(30, Math.ceil((Date.parse(otpRec.expiresAt) - Date.now()) / 1000))
+        );
+        return res.status(401).json({
+          ok: false,
+          reason: 'INVALID_OTP',
+          remainingAttempts: maxAttempts - nextAttempts,
+          message: `Kode OTP tidak sesuai. Sisa percobaan: ${maxAttempts - nextAttempts}.`,
+        });
+      }
+
+      // Single-use OTP: delete immediately upon verification
+      await deleteLynkClaimOtpRecord(cleanRefId);
+
+      const order = await getLynkOrderRecord(cleanRefId);
+      const runtimeEnv = resolveLicenseRuntimeEnvironment();
+      const orderEnv = String(order?.environment || 'production').toLowerCase();
+      const envMatches =
+        runtimeEnv === 'preview'
+          ? orderEnv === 'staging'
+          : runtimeEnv === 'production'
+          ? orderEnv === 'production'
+          : true;
+
+      if (
+        !order ||
+        order.status !== 'issued' ||
+        !order.licenseCode ||
+        !envMatches ||
+        (await isLicenseRevokedInRedis(order.licenseCode))
+      ) {
+        return res.status(404).json({
+          ok: false,
+          reason: 'ORDER_UNAVAILABLE',
+          message: 'Lisensi untuk pesanan ini tidak tersedia atau telah dicabut. Hubungi Admin.',
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      await saveLynkOrderRecord(cleanRefId, {
+        ...order,
+        lastClaimedAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      return res.status(200).json({
+        ok: true,
+        claimed: true,
+        refId: cleanRefId,
+        planId: order.planId,
+        environment: order.environment || 'production',
+        licenseCode: order.licenseCode,
+        message: 'Verifikasi OTP berhasil. Kode lisensi Anda siap diaktifkan.',
+      });
+    }
+
     // Action: create_payment_order — Server menetapkan paket, harga resmi, & invoiceId awal ('pending_payment')
     if (action === 'create_payment_order') {
       const requestedProvider = String(body.provider || '').trim().toLowerCase();
@@ -4186,7 +4426,11 @@ export default async function handler(req, res) {
         'Kode lisensi tidak ditemukan atau tidak terdaftar pada sistem AsesMerdeka. Silakan periksa kembali kode lisensi Anda atau hubungi Admin melalui WhatsApp.',
     });
   } catch (error) {
-    if (error instanceof RedisUnavailableError || error?.name === 'RedisUnavailableError') {
+    if (
+      error instanceof RedisUnavailableError ||
+      error?.name === 'RedisUnavailableError' ||
+      error?.name === 'LynkRedisError'
+    ) {
       return res.status(503).json({
         ok: false,
         valid: false,

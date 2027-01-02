@@ -44,6 +44,9 @@ import {
   ONE_TIME_PLANS,
   PUBLIC_VISIBLE_PLAN_IDS,
   buildAdminWhatsAppPurchaseUrl,
+  getLynkCheckoutUrl,
+  requestLynkOrderClaimOtp,
+  verifyLynkOrderClaimOtp,
   type OneTimePlanId,
 } from '../utils/paymentGateway';
 import {
@@ -197,6 +200,16 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   const [hasExportedGenBackup, setHasExportedGenBackup] = useState(false);
   const [genBackupAcknowledged, setGenBackupAcknowledged] = useState(false);
   const [genRecoveryFeedback, setGenRecoveryFeedback] = useState<{
+    text: string;
+    isError: boolean;
+  } | null>(null);
+  const [showLynkClaimPanel, setShowLynkClaimPanel] = useState(false);
+  const [claimRefId, setClaimRefId] = useState('');
+  const [claimEmail, setClaimEmail] = useState('');
+  const [claimOtp, setClaimOtp] = useState('');
+  const [claimOtpSent, setClaimOtpSent] = useState(false);
+  const [claimBusy, setClaimBusy] = useState(false);
+  const [claimFeedback, setClaimFeedback] = useState<{
     text: string;
     isError: boolean;
   } | null>(null);
@@ -355,6 +368,52 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   const whatsAppPurchaseUrl = whatsAppModalPlanId
     ? buildAdminWhatsAppPurchaseUrl(whatsAppModalPlanId)
     : '';
+  const lynkCheckoutUrl = whatsAppModalPlanId
+    ? getLynkCheckoutUrl(whatsAppModalPlanId)
+    : '';
+
+  const handleRequestClaimOtp = async () => {
+    setClaimBusy(true);
+    setClaimFeedback(null);
+    try {
+      const res = await requestLynkOrderClaimOtp(claimRefId, claimEmail);
+      if (res.ok) {
+        setClaimOtpSent(true);
+        setClaimOtp('');
+        setClaimFeedback({
+          text: res.recipientMasked
+            ? `Kode OTP 6 digit telah dikirim ke ${res.recipientMasked}. Berlaku 10 menit.`
+            : res.message,
+          isError: false,
+        });
+      } else {
+        setClaimFeedback({ text: res.message, isError: true });
+      }
+    } finally {
+      setClaimBusy(false);
+    }
+  };
+
+  const handleVerifyClaimOtp = async () => {
+    setClaimBusy(true);
+    setClaimFeedback(null);
+    try {
+      const res = await verifyLynkOrderClaimOtp(claimRefId, claimEmail, claimOtp);
+      if (res.ok && res.licenseCode) {
+        setLicenseInput(res.licenseCode);
+        setClaimOtpSent(false);
+        setClaimOtp('');
+        setClaimFeedback({
+          text: 'Verifikasi berhasil! Kode lisensi sudah dimasukkan ke kolom aktivasi di atas. Klik "Aktivasi & Sinkronkan".',
+          isError: false,
+        });
+      } else {
+        setClaimFeedback({ text: res.message, isError: true });
+      }
+    } finally {
+      setClaimBusy(false);
+    }
+  };
 
   const handleOpenPurchaseFlow = (planId: OneTimePlanId) => {
     setStatusMessage(null);
@@ -2231,6 +2290,134 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                       </div>
                     )}
                   </form>
+
+                  {/* Self-Service Klaim Pesanan Lynk.id (Ref ID + OTP Email) */}
+                  <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px dashed #cbd5e1' }}>
+                    <button
+                      type="button"
+                      data-testid="btn-toggle-lynk-claim"
+                      onClick={() => {
+                        setShowLynkClaimPanel((prev) => !prev);
+                        setClaimFeedback(null);
+                      }}
+                      style={{
+                        background: 'none',
+                        border: 'none',
+                        padding: 0,
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        color: '#1d4ed8',
+                        textDecoration: 'underline',
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      {showLynkClaimPanel
+                        ? 'Sembunyikan panel Klaim Pesanan Lynk.id'
+                        : 'Sudah bayar di Lynk.id tapi belum menerima email? Klaim Pesanan dengan Ref ID'}
+                    </button>
+
+                    {showLynkClaimPanel && (
+                      <div
+                        data-testid="lynk-claim-panel"
+                        style={{
+                          marginTop: 10,
+                          background: '#ffffff',
+                          border: '1px solid #bfdbfe',
+                          borderRadius: 8,
+                          padding: 12,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ fontSize: 12, fontWeight: 800, color: '#1e3a8a' }}>
+                          Klaim Mandiri Kode Lisensi Lynk.id
+                        </div>
+                        <div style={{ fontSize: 11.5, color: '#475569', lineHeight: 1.45 }}>
+                          Masukkan Nomor Pesanan (Ref ID) dari bukti pembayaran Lynk.id dan email pembelian Anda untuk menerima kode OTP 6 digit.
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          <input
+                            type="text"
+                            data-testid="input-lynk-claim-ref"
+                            className="form-input"
+                            placeholder="Nomor Pesanan / Ref ID"
+                            value={claimRefId}
+                            onChange={(e) => setClaimRefId(e.target.value)}
+                            disabled={claimBusy}
+                            style={{ fontSize: 12, flex: '1 1 170px', minWidth: 160, fontFamily: 'monospace' }}
+                          />
+                          <input
+                            type="email"
+                            data-testid="input-lynk-claim-email"
+                            className="form-input"
+                            placeholder="Email pembelian di Lynk.id"
+                            value={claimEmail}
+                            onChange={(e) => setClaimEmail(e.target.value)}
+                            disabled={claimBusy}
+                            style={{ fontSize: 12, flex: '1 1 190px', minWidth: 180 }}
+                          />
+                          <button
+                            type="button"
+                            data-testid="btn-request-lynk-otp"
+                            disabled={claimBusy || !claimRefId.trim() || !claimEmail.trim()}
+                            onClick={handleRequestClaimOtp}
+                            className="btn btn-primary btn-sm"
+                            style={{ fontSize: 11.5, whiteSpace: 'nowrap', minHeight: 38 }}
+                          >
+                            {claimBusy ? 'Memproses...' : 'Kirim Kode OTP ke Email'}
+                          </button>
+                        </div>
+
+                        {claimOtpSent && (
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              maxLength={6}
+                              data-testid="input-lynk-claim-otp"
+                              className="form-input"
+                              placeholder="OTP 6 digit"
+                              value={claimOtp}
+                              onChange={(e) => setClaimOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                              disabled={claimBusy}
+                              style={{ fontSize: 13, fontFamily: 'monospace', letterSpacing: 3, width: 140 }}
+                            />
+                            <button
+                              type="button"
+                              data-testid="btn-verify-lynk-otp"
+                              disabled={claimBusy || claimOtp.length !== 6}
+                              onClick={handleVerifyClaimOtp}
+                              className="btn btn-success btn-sm"
+                              style={{ fontSize: 11.5, whiteSpace: 'nowrap', minHeight: 38 }}
+                            >
+                              {claimBusy ? 'Memverifikasi...' : 'Verifikasi & Ambil Kode Lisensi'}
+                            </button>
+                          </div>
+                        )}
+
+                        {claimFeedback && (
+                          <div
+                            data-testid="lynk-claim-feedback"
+                            role={claimFeedback.isError ? 'alert' : 'status'}
+                            style={{
+                              padding: '7px 10px',
+                              borderRadius: 6,
+                              fontSize: 11.5,
+                              fontWeight: 600,
+                              lineHeight: 1.45,
+                              background: claimFeedback.isError ? '#fef2f2' : '#ecfdf5',
+                              border: `1px solid ${claimFeedback.isError ? '#fecaca' : '#a7f3d0'}`,
+                              color: claimFeedback.isError ? '#b91c1c' : '#065f46',
+                            }}
+                          >
+                            {claimFeedback.text}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </>
             )}
@@ -2340,10 +2527,14 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                 </div>
                 <div>
                   <h3 style={{ fontSize: 17, fontWeight: 800, color: '#0f172a', margin: 0, lineHeight: 1.3 }}>
-                    Pembelian Online Sementara Belum Tersedia
+                    {lynkCheckoutUrl
+                      ? 'Lanjutkan Pembayaran Resmi'
+                      : 'Pembelian Online Sementara Belum Tersedia'}
                   </h3>
                   <p style={{ fontSize: 12, color: '#64748b', margin: '3px 0 0' }}>
-                    Pemesanan &amp; aktivasi lisensi dibantu langsung oleh Admin resmi AsesMerdeka
+                    {lynkCheckoutUrl
+                      ? 'Checkout aman melalui Lynk.id — kode lisensi dikirim otomatis ke email pembelian'
+                      : 'Pemesanan & aktivasi lisensi dibantu langsung oleh Admin resmi AsesMerdeka'}
                   </p>
                 </div>
               </div>
@@ -2384,12 +2575,25 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               }}
             >
               <p style={{ margin: 0 }}>Terima kasih atas minat Anda menggunakan AsesMerdeka.</p>
-              <p style={{ margin: 0 }}>
-                Saat ini pembayaran otomatis melalui website belum tersedia. Namun, Bapak/Ibu tetap dapat membeli lisensi AsesMerdeka dengan menghubungi Admin melalui WhatsApp.
-              </p>
-              <p style={{ margin: 0 }}>
-                Admin akan membantu menjelaskan paket, proses pembelian, dan aktivasi lisensi.
-              </p>
+              {lynkCheckoutUrl ? (
+                <>
+                  <p style={{ margin: 0 }}>
+                    Klik tombol <strong>Bayar Otomatis via Lynk.id</strong> di bawah ini dan pastikan mengisi <strong>Nama, Email aktif, dan Nomor WhatsApp</strong> saat checkout.
+                  </p>
+                  <p style={{ margin: 0 }}>
+                    Kode lisensi akan dikirim otomatis ke email Anda setelah pembayaran terkonfirmasi, atau dapat diambil kembali lewat menu <strong>Klaim Pesanan Lynk.id</strong> di panel aktivasi.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p style={{ margin: 0 }}>
+                    Saat ini pembayaran otomatis melalui website belum tersedia. Namun, Bapak/Ibu tetap dapat membeli lisensi AsesMerdeka dengan menghubungi Admin melalui WhatsApp.
+                  </p>
+                  <p style={{ margin: 0 }}>
+                    Admin akan membantu menjelaskan paket, proses pembelian, dan aktivasi lisensi.
+                  </p>
+                </>
+              )}
             </div>
 
             {/* Rincian Paket Pilihan */}
@@ -2498,12 +2702,36 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
             )}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {lynkCheckoutUrl && (
+                <a
+                  href={lynkCheckoutUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="btn-lynk-checkout"
+                  className="btn btn-primary"
+                  style={{
+                    width: '100%',
+                    minHeight: 46,
+                    padding: '11px 16px',
+                    fontSize: 14,
+                    fontWeight: 800,
+                    whiteSpace: 'normal',
+                    lineHeight: 1.35,
+                    textAlign: 'center',
+                  }}
+                >
+                  <CreditCard size={17} style={{ flexShrink: 0 }} aria-hidden="true" />
+                  <span>Bayar Otomatis via Lynk.id</span>
+                  <ExternalLink size={14} style={{ flexShrink: 0 }} aria-hidden="true" />
+                </a>
+              )}
+
               {whatsAppPurchaseUrl ? (
                 <a
                   href={whatsAppPurchaseUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="btn btn-success"
+                  className={`btn ${lynkCheckoutUrl ? 'btn-outline' : 'btn-success'}`}
                   style={{
                     width: '100%',
                     minHeight: 46,
@@ -2516,7 +2744,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                   }}
                 >
                   <MessageCircle size={17} style={{ flexShrink: 0 }} aria-hidden="true" />
-                  <span>Hubungi Admin via WhatsApp</span>
+                  <span>{lynkCheckoutUrl ? 'Bantuan Admin via WhatsApp' : 'Hubungi Admin via WhatsApp'}</span>
                   <ExternalLink size={14} style={{ flexShrink: 0 }} aria-hidden="true" />
                 </a>
               ) : (
