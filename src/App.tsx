@@ -35,6 +35,10 @@ import {
   OPEN_ADMIN_PORTAL_EVENT,
   checkIsAdminUrl,
 } from './utils/adminPortalRouting';
+import {
+  OPEN_PARTNER_PORTAL_EVENT,
+  checkIsPartnerUrl,
+} from './utils/partnerPortalRouting';
 import { generateAsesmen, generateRangkumanMateri } from './services/aiGenerator';
 import { getBankSoal, saveToBankSoal, deleteFromBankSoal } from './utils/bankSoalStorage';
 import { saveToBankRangkuman } from './utils/bankRangkumanStorage';
@@ -70,6 +74,11 @@ import {
 
 const AdminPortal = lazy(() =>
   import('./components/admin/AdminPortal').then((m) => ({ default: m.AdminPortal }))
+);
+const PartnerOnboardingPage = lazy(() =>
+  import('./components/partner/PartnerOnboardingPage').then((m) => ({
+    default: m.PartnerOnboardingPage,
+  }))
 );
 const GeneratorForm = lazy(() =>
   import('./components/GeneratorForm').then((m) => ({ default: m.GeneratorForm }))
@@ -136,6 +145,7 @@ const checkIsPanduanUrl = (): boolean => {
 
 export function App() {
   const [isAdminPortalOpen, setIsAdminPortalOpen] = useState<boolean>(() => checkIsAdminUrl());
+  const [isPartnerPortalOpen, setIsPartnerPortalOpen] = useState<boolean>(() => checkIsPartnerUrl());
   const [isPanduanOpen, setIsPanduanOpen] = useState<boolean>(() => checkIsPanduanUrl());
   const [activeTab, setActiveTab] = useState<AppTab>('tp_list');
   const [bankList, setBankList] = useState<AsesmenDokumen[]>(() => loadAndUpgradeBankSoal());
@@ -245,12 +255,45 @@ export function App() {
   const handleOpenAdminPortal = () => {
     setIsLicenseModalOpen(false);
     setIsPanduanOpen(false);
+    setIsPartnerPortalOpen(false);
     setIsAdminPortalOpen(true);
     try {
       const url = new URL(window.location.href);
       url.searchParams.set('page', 'admin');
       url.searchParams.delete('admin');
+      url.searchParams.delete('mitra');
       window.history.pushState({}, '', url.toString());
+    } catch {
+      // fallback
+    }
+  };
+
+  const handleOpenPartnerPortal = () => {
+    setIsLicenseModalOpen(false);
+    setIsPanduanOpen(false);
+    setIsAdminPortalOpen(false);
+    setIsPartnerPortalOpen(true);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('page', 'mitra');
+      url.searchParams.delete('mitra');
+      url.searchParams.delete('admin');
+      window.history.pushState({}, '', url.toString());
+    } catch {
+      // fallback
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleClosePartnerPortal = () => {
+    setIsPartnerPortalOpen(false);
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get('page') === 'mitra' || url.searchParams.has('mitra')) {
+        url.searchParams.delete('page');
+        url.searchParams.delete('mitra');
+        window.history.replaceState({}, '', url.toString());
+      }
     } catch {
       // fallback
     }
@@ -298,18 +341,24 @@ export function App() {
   useEffect(() => {
     const handlePopState = () => {
       setIsAdminPortalOpen(checkIsAdminUrl());
+      setIsPartnerPortalOpen(checkIsPartnerUrl());
       setIsPanduanOpen(checkIsPanduanUrl());
     };
     const handleOpenPortalEvent = () => {
       handleOpenAdminPortal();
     };
+    const handleOpenPartnerEvent = () => {
+      handleOpenPartnerPortal();
+    };
 
     window.addEventListener('popstate', handlePopState);
     window.addEventListener(OPEN_ADMIN_PORTAL_EVENT, handleOpenPortalEvent);
+    window.addEventListener(OPEN_PARTNER_PORTAL_EVENT, handleOpenPartnerEvent);
 
     return () => {
       window.removeEventListener('popstate', handlePopState);
       window.removeEventListener(OPEN_ADMIN_PORTAL_EVENT, handleOpenPortalEvent);
+      window.removeEventListener(OPEN_PARTNER_PORTAL_EVENT, handleOpenPartnerEvent);
     };
   }, []);
 
@@ -777,6 +826,22 @@ export function App() {
     );
   }
 
+  if (isPartnerPortalOpen) {
+    return (
+      <MotionConfig reducedMotion="user">
+        <Suspense
+          fallback={
+            <div style={{ padding: 32, textAlign: 'center', fontSize: 13, color: '#64748b' }}>
+              Memuat Halaman Integrasi Mitra...
+            </div>
+          }
+        >
+          <PartnerOnboardingPage onBack={handleClosePartnerPortal} />
+        </Suspense>
+      </MotionConfig>
+    );
+  }
+
   if (isPanduanOpen) {
     return (
       <MotionConfig reducedMotion="user">
@@ -1124,6 +1189,7 @@ export function App() {
         }}
         onRestoredFromCloud={handleReloadFromCloudRestore}
         onOpenLegalModal={(tab) => setLegalModalState({ isOpen: true, tab })}
+        onOpenPartnerPortal={handleOpenPartnerPortal}
       />
 
       <LegalDocumentsModal
