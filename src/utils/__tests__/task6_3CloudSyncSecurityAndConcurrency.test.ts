@@ -247,6 +247,31 @@ function installPersistentUpstashMock(backingRedisKv: Map<string, string>) {
         const key = cmd[3] || '';
         const currentRaw = backingRedisKv.get(key) || null;
 
+        if (script.includes('ASESMERDEKA_ACQUIRE_MULTI_LOCK_V1')) {
+          const nK = Number(cmd[2] || 0);
+          const nLocks = Number(cmd[3 + nK] || 0);
+          const owner = String(cmd[3 + nK + 1] || '');
+          const fenceKey = String(cmd[3 + nLocks] || '');
+          for (let i = 0; i < nLocks; i += 1) {
+            if (backingRedisKv.has(String(cmd[3 + i]))) {
+              return { ok: true, status: 200, json: async () => ({ result: ['BUSY', String(cmd[3 + i])] }) } as Response;
+            }
+          }
+          for (let i = 0; i < nLocks; i += 1) backingRedisKv.set(String(cmd[3 + i]), owner);
+          const nf = (Number(backingRedisKv.get(fenceKey) || 0) || 0) + 1;
+          backingRedisKv.set(fenceKey, String(nf));
+          return { ok: true, status: 200, json: async () => ({ result: ['ACQUIRED', String(nf)] }) } as Response;
+        }
+        if (script.includes('ASESMERDEKA_RELEASE_MULTI_LOCK_V1')) {
+          const nK = Number(cmd[2] || 0);
+          const owner = String(cmd[3 + nK] || '');
+          let rel = 0;
+          for (let i = 0; i < nK; i += 1) {
+            const lk = String(cmd[3 + i]);
+            if (backingRedisKv.get(lk) === owner) { backingRedisKv.delete(lk); rel += 1; }
+          }
+          return { ok: true, status: 200, json: async () => ({ result: rel }) } as Response;
+        }
         if (script.includes('ASESMERDEKA_RATE_LIMIT_V1')) {
           const op = cmd[4] || 'CHECK';
           const windowMs = Number(cmd[5]) || 300000;

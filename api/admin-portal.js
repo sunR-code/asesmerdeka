@@ -7,7 +7,6 @@ import {
   FencedWriteConflictError,
   LockContentionError,
   evalRedisScript,
-  LUA_UPSERT_ADMIN_REGISTRY_SCRIPT,
   getSeatRecordFromRedis,
   saveSeatRecordToRedis,
   deleteSeatRecordFromRedis,
@@ -46,6 +45,20 @@ import {
   sanitizeDryRunReportForHttp,
   fetchWithTimeout,
 } from './_lib/workspaceRetention.js';
+import {
+  readMergedRegistryFromRedis,
+  upsertPartitionedRegistryEntry,
+  migrateLegacyRegistryV1ToV2,
+} from './_lib/licenseRegistryStore.js';
+import {
+  runWorkspaceRetentionBackfillDiff,
+  applyWorkspaceRetentionBackfill,
+} from './_lib/workspaceRetentionBackfill.js';
+import {
+  createUpstashRedisCleanupClient,
+  listActiveCleanupJournals,
+  resumeIncompleteCleanupJournals,
+} from './_lib/workspaceRetentionRedisCleanup.js';
 
 export { localLicenseRegistryStore };
 
@@ -157,8 +170,6 @@ async function clearAdminFailedAttempts(req) {
   }
 }
 
-const REGISTRY_REDIS_KEY = 'asesmerdeka:admin:license_registry:v1';
-
 function computeHash36(input) {
   let h1 = 0xdeadbeef ^ input.length;
   let h2 = 0x41c6ce57 ^ input.length;
@@ -199,52 +210,11 @@ function isStagingRegistryEntry(item) {
 }
 
 async function readRawRegistryFromRedis() {
-  const { url, token, configured } = assertRedisConfiguredForProduction(getRedisCredentials());
-  if (!configured) {
-    return [...localLicenseRegistryStore];
-  }
-
-  const endpoint = `${url.replace(/\/$/, '')}/get/${encodeURIComponent(REGISTRY_REDIS_KEY)}`;
-  let res;
-  try {
-    res = await fetchWithTimeout(endpoint, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-  } catch {
-    throw new RedisUnavailableError(
-      'Gagal membaca registri lisensi dari Redis.',
-      'REDIS_REGISTRY_READ_FAILED'
-    );
-  }
-  if (!res || !res.ok) {
-    throw new RedisUnavailableError(
-      'Gagal membaca registri lisensi dari Redis.',
-      'REDIS_REGISTRY_READ_FAILED'
-    );
-  }
-  const data = await res.json().catch(() => null);
-  if (!data || data.error) {
-    throw new RedisUnavailableError(
-      'Respons pembacaan registri lisensi dari Redis tidak valid.',
-      'REDIS_REGISTRY_READ_FAILED'
-    );
-  }
-  if (data.result === null || data.result === undefined || data.result === '') {
-    return [];
-  }
-  try {
-    const parsed = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
-    if (!Array.isArray(parsed)) {
-      throw new Error('Registry payload is not an array');
-    }
-    return parsed;
-  } catch {
-    throw new RedisUnavailableError(
-      'Format registri lisensi pada Redis tidak valid.',
-      'REDIS_REGISTRY_READ_FAILED'
-    );
-  }
+  const creds = assertRedisConfiguredForProduction(getRedisCredentials());
+  return await readMergedRegistryFromRedis({
+    creds,
+    localStore: localLicenseRegistryStore,
+  });
 }
 
 async function getRegistryFromRedis() {
@@ -304,39 +274,21 @@ async function upsertRegistryEntryAtomic(entry) {
   if (runtimeEnv === 'preview' && !itemIsStaging) return;
   if (runtimeEnv === 'production' && itemIsStaging) return;
 
-  const { configured } = assertRedisConfiguredForProduction(getRedisCredentials());
+  const creds = assertRedisConfiguredForProduction(getRedisCredentials());
   const normalizedEntry = { ...entry, updatedAt: entry.updatedAt || new Date().toISOString() };
-  if (!configured) {
-    const idx = localLicenseRegistryStore.findIndex((item) => item && item.code === normalizedEntry.code);
-    if (idx >= 0) {
-      localLicenseRegistryStore[idx] = normalizedEntry;
-    } else {
-      localLicenseRegistryStore.unshift(normalizedEntry);
-    }
-    return;
-  }
-
-  const evalRes = await evalRedisScript(
-    LUA_UPSERT_ADMIN_REGISTRY_SCRIPT,
-    [REGISTRY_REDIS_KEY],
-    [
-      JSON.stringify({
-        code: normalizedEntry.code,
-        updatedAt: normalizedEntry.updatedAt,
-        replaceEntry: normalizedEntry,
-      }),
-    ]
-  );
-  const tag = Array.isArray(evalRes.result) ? evalRes.result[0] : '';
-  if (tag !== 'OK') {
-    throw new RedisUnavailableError(
-      'Gagal memperbarui registri lisensi secara atomik di Redis.',
-      'REDIS_REGISTRY_WRITE_FAILED'
-    );
-  }
+  await upsertPartitionedRegistryEntry({
+    creds,
+    evalScriptFn: evalRedisScript,
+    patch: {
+      code: normalizedEntry.code,
+      updatedAt: normalizedEntry.updatedAt,
+      replaceEntry: normalizedEntry,
+    },
+    localStore: localLicenseRegistryStore,
+  });
 }
 
-// Mutasi registri menggunakan upsertRegistryEntryAtomic (LUA_UPSERT_ADMIN_REGISTRY_SCRIPT) — tidak lagi menimpa seluruh array.
+// Mutasi registri menggunakan upsertPartitionedRegistryEntry (HASH/ZSET/SET V2 atomik O(1)).
 
 function generateOfficialLicenseCode(prefix, seed) {
   const validPrefixes = ['RG26', 'RS26', 'RC26', 'GM26', 'SK26', 'GP26', 'SP26', 'SL26'];
@@ -423,7 +375,43 @@ export default async function handler(req, res) {
 
     // 2. Action: list_licenses
     if (action === 'list_licenses') {
-      const rawLicenses = await getRegistryFromRedis();
+      const hasPaginationRequest =
+        body.page !== undefined ||
+        body.pageSize !== undefined ||
+        body.resellerOwnerId !== undefined;
+      let rawLicenses = await getRegistryFromRedis();
+
+      if (body.resellerOwnerId) {
+        const cleanOwnerFilter = String(body.resellerOwnerId).trim().toUpperCase();
+        rawLicenses = rawLicenses.filter(
+          (item) => String(item?.resellerOwnerId || '').trim().toUpperCase() === cleanOwnerFilter
+        );
+      }
+
+      let paginationMeta = null;
+      if (hasPaginationRequest) {
+        rawLicenses.sort((a, b) => {
+          const aActive = Number(a?.usedSeats || 0) > 0 || a?.status === 'aktif';
+          const bActive = Number(b?.usedSeats || 0) > 0 || b?.status === 'aktif';
+          if (aActive && !bActive) return -1;
+          if (!aActive && bActive) return 1;
+          return (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '');
+        });
+        const safePage = Math.max(1, Math.floor(Number(body.page) || 1));
+        const safePageSize = Math.min(Math.max(1, Math.floor(Number(body.pageSize) || 50)), 200);
+        const totalCount = rawLicenses.length;
+        const totalPages = Math.max(1, Math.ceil(totalCount / safePageSize));
+        const offset = (safePage - 1) * safePageSize;
+        rawLicenses = rawLicenses.slice(offset, offset + safePageSize);
+        paginationMeta = {
+          page: safePage,
+          pageSize: safePageSize,
+          totalCount,
+          totalPages,
+          hasMore: offset + rawLicenses.length < totalCount,
+        };
+      }
+
       const licenses = await Promise.all(
         rawLicenses.map(async (item) => {
           const seatRecord = await getSeatRecordFromRedis(item.code);
@@ -557,6 +545,7 @@ export default async function handler(req, res) {
       return res.status(200).json({
         ok: true,
         licenses,
+        ...(paginationMeta ? { pagination: paginationMeta } : {}),
       });
     }
 
@@ -2238,6 +2227,77 @@ export default async function handler(req, res) {
         ok: true,
         ...simulation,
       });
+    }
+
+    // 8. Action: migrate_license_registry_v2 (Default dryRun=true; Non-Destructive V1 -> V2 Partitioned Index)
+    if (action === 'migrate_license_registry_v2') {
+      const creds = assertRedisConfiguredForProduction(getRedisCredentials());
+      const report = await migrateLegacyRegistryV1ToV2({
+        creds,
+        evalScriptFn: evalRedisScript,
+        localStore: localLicenseRegistryStore,
+        dryRun: body.dryRun !== false,
+        batchLimit: body.batchLimit,
+      });
+      return res.status(200).json(report);
+    }
+
+    // 9. Action: run_workspace_retention_backfill_diff (Read-Only L1-L4 Diff Report)
+    if (action === 'run_workspace_retention_backfill_diff') {
+      const diffReport = await runWorkspaceRetentionBackfillDiff({
+        maxScanLimit: body.maxScanLimit,
+        maxScanIterations: body.maxScanIterations,
+        candidateCodes: body.candidateCodes,
+        teacherSeatMapping: body.teacherSeatMapping,
+      });
+      return res.status(200).json({
+        ok: true,
+        ...diffReport,
+      });
+    }
+
+    // 10. Action: apply_workspace_retention_backfill (Non-Destructive L2 SET NX + ZADD; Blocked in Prod unless flag enabled)
+    if (action === 'apply_workspace_retention_backfill') {
+      const creds = assertRedisConfiguredForProduction(getRedisCredentials());
+      const applyReport = await applyWorkspaceRetentionBackfill({
+        creds,
+        withDistributedLockFn: withDistributedLock,
+        evalScriptFn: evalRedisScript,
+        confirmBackfill: body.confirmBackfill === true,
+        batchLimit: body.batchLimit,
+        maxScanLimit: body.maxScanLimit,
+        candidateCodes: body.candidateCodes,
+      });
+      return res.status(200).json(applyReport);
+    }
+
+    // 11. Action: list_cleanup_journals (Read-Only list of active in_progress cleanup journals)
+    if (action === 'list_cleanup_journals') {
+      const creds = assertRedisConfiguredForProduction(getRedisCredentials());
+      if (!creds.configured) {
+        return res.status(200).json({ ok: true, journals: [] });
+      }
+      const cleanupClient = createUpstashRedisCleanupClient({ creds, runId: 'admin_list_journals' });
+      const journals = await listActiveCleanupJournals({ client: cleanupClient });
+      return res.status(200).json({ ok: true, journals });
+    }
+
+    // 12. Action: resume_workspace_cleanup_journal (Respects WORKSPACE_CLEANUP_ENABLED & RISK-08 Production Gate)
+    if (action === 'resume_workspace_cleanup_journal') {
+      if (String(process.env.WORKSPACE_CLEANUP_ENABLED || '').trim() !== 'true') {
+        return res.status(200).json({
+          ok: true,
+          skipped: true,
+          reason: 'WORKSPACE_CLEANUP_DISABLED',
+          resumedCount: 0,
+        });
+      }
+      const creds = assertRedisConfiguredForProduction(getRedisCredentials());
+      const resumeReport = await resumeIncompleteCleanupJournals({
+        creds,
+        batchLimit: body.batchLimit,
+      });
+      return res.status(200).json(resumeReport);
     }
 
     return res.status(400).json({

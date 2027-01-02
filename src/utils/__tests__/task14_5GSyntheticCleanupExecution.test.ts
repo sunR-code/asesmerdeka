@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createPartitionedMockState, executePartitionedMockCommand } from './helpers/upstashPartitionedMock';
 
 class LocalStorageMock {
   private store = new Map<string, string>();
@@ -122,6 +123,7 @@ class NamespacedSyntheticRedisSim {
   kv = new Map<string, string>();
   zsets = new Map<string, Map<string, number>>();
   counters = new Map<string, number>();
+  partState = createPartitionedMockState();
   commands: RecordedCmd[] = [];
   onBeforeGet: ((logicalKey: string, sim: NamespacedSyntheticRedisSim) => Promise<void> | void) | null =
     null;
@@ -286,8 +288,17 @@ class NamespacedSyntheticRedisSim {
         return new Response(JSON.stringify({ result: flat }), { status: 200 });
       }
 
+      if (['HGET', 'HSET', 'HMGET', 'HGETALL', 'SADD', 'SREM', 'SMEMBERS', 'ZREVRANGE', 'ZCARD'].includes(opName)) {
+        const pRes = executePartitionedMockCommand(this.partState, cmd);
+        return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+      }
+
       if (opName === 'EVAL') {
         const script = String(cmd[1] || '');
+        if (script.includes('ASESMERDEKA_UPSERT_PARTITIONED_REGISTRY_V2')) {
+          const pRes = executePartitionedMockCommand(this.partState, cmd);
+          return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+        }
         const numKeys = Number(cmd[2] || 0);
         const logicalKeys = cmd.slice(3, 3 + numKeys).map((k) => String(k || ''));
         const args = cmd.slice(3 + numKeys).map((a) => String(a ?? ''));

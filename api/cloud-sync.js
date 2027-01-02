@@ -27,10 +27,13 @@ import {
   resolveLicenseRuntimeEnvironment,
   validateLicenseEnvironmentBoundary,
   verifyInternalSerialOrDeviceCode,
+  withDistributedLock,
+  LockContentionError,
 } from './activate-license.js';
 import {
   buildWorkspaceOwnedKeysRedisKey,
   deriveCustomerIdFromLicenseCode,
+  normalizeCleanCode,
   normalizeWorkspaceGeneration,
   registerPendingChunksBeforeWrite,
   applyOwnershipCommitInJs,
@@ -39,6 +42,7 @@ import {
   registerRetentionRuntimeDefaults,
   fetchWithTimeout,
 } from './_lib/workspaceRetention.js';
+import { logCloudSyncEvent } from './_lib/structuredLogger.js';
 
 // Fallback memori lokal saat dijalankan pada environment dev lokal tanpa Redis
 export const localDevMemoryStore = new Map();
@@ -1534,15 +1538,17 @@ async function prepareWorkspaceRecordForCas(baseKey, fullRecord, ownershipContex
 // Atomic Compare-And-Set via Redis Lua EVAL:
 // KEYS[1] = workspaceKey
 // KEYS[2] = optional ownedKeysKey (untuk ownership tracking atomik)
+// KEYS[3] = optional syncLockKey (distributed lock SYNC_WS:<CODE>)
 // ARGV[1] = expectedRevision ('-1' bila tidak dikirim klien)
 // ARGV[2] = nextRecordJson (revision sudah dihitung di JS sesuai expectedRevision + 1)
 // ARGV[3] = requestId (atau '')
 // ARGV[4] = contentHash
 // ARGV[5] = deviceId
 // ARGV[6] = optional ownershipCommitJson
+// ARGV[7] = optional syncLockOwner
 const LUA_ATOMIC_CAS_SCRIPT = `
 local function updateOwnedKeys(ownedKey, baseKey, commitRaw, oldRecord)
-  if not ownedKey or ownedKey == '' or not commitRaw or commitRaw == '' then
+  if not ownedKey or ownedKey == '' or ownedKey == 'asesmerdeka:noop:owned' or not commitRaw or commitRaw == '' then
     return
   end
   local okMeta, meta = pcall(cjson.decode, commitRaw)
@@ -1646,6 +1652,29 @@ local function updateOwnedKeys(ownedKey, baseKey, commitRaw, oldRecord)
     updatedAt = meta.updatedAt or '',
     activeChunkKeys = activeList
   }
+
+  -- Batasi pertumbuhan chunkCatalog untuk entri non-aktif (pertahankan 100% chunk aktif + 64 historis terbaru)
+  local maxHist = 64
+  local hist = {}
+  for ck, cv in pairs(doc.chunkCatalog) do
+    if not activeSet[ck] and (type(cv) ~= 'table' or cv.state ~= 'active') then
+      local sup = (type(cv) == 'table' and tonumber(cv.supersededByRevision)) or 0
+      local upd = (type(cv) == 'table' and tostring(cv.updatedAt or '')) or ''
+      table.insert(hist, { key = ck, sup = sup, upd = upd })
+    end
+  end
+  if #hist > maxHist then
+    table.sort(hist, function(a, b)
+      if a.sup ~= b.sup then return a.sup < b.sup end
+      if a.upd ~= b.upd then return a.upd < b.upd end
+      return a.key < b.key
+    end)
+    local removeCount = #hist - maxHist
+    for i = 1, removeCount do
+      doc.chunkCatalog[hist[i].key] = nil
+    end
+  end
+
   redis.call('SET', ownedKey, cjson.encode(doc))
 end
 
@@ -1656,6 +1685,14 @@ local reqHash = ARGV[4] or ''
 local reqDevice = ARGV[5] or ''
 local ownedKey = KEYS[2] or ''
 local ownershipCommitRaw = ARGV[6] or ''
+local syncLockKey = KEYS[3] or ''
+local syncLockOwner = ARGV[7] or ''
+
+if syncLockKey ~= '' and syncLockKey ~= 'asesmerdeka:noop:lock' and syncLockOwner ~= '' then
+  if redis.call('GET', syncLockKey) ~= syncLockOwner then
+    return {'LOCK_LOST', '0', ''}
+  end
+end
 
 if not currentRaw then
   if expectedRev ~= nil and expectedRev > 0 then
@@ -1767,6 +1804,8 @@ async function atomicWorkspaceCas({
   deviceId,
   ownedKeysKey = '',
   ownershipCommitMeta = null,
+  syncLockKey = '',
+  syncLockOwner = '',
 }) {
   const serialized = JSON.stringify(nextRecord);
   const serializedBytes = Buffer.byteLength(serialized, 'utf8');
@@ -1820,14 +1859,23 @@ async function atomicWorkspaceCas({
     return { configured: false, ...outcome };
   }
 
-  const luaKeys = ownedKeysKey && ownershipCommitMeta ? [key, ownedKeysKey] : [key];
+  const hasOwnership = Boolean(ownedKeysKey && ownershipCommitMeta);
+  const hasSyncLock = Boolean(syncLockKey && syncLockOwner);
+  const luaKeys = hasSyncLock
+    ? [key, hasOwnership ? ownedKeysKey : 'asesmerdeka:noop:owned', syncLockKey]
+    : hasOwnership
+    ? [key, ownedKeysKey]
+    : [key];
   const luaArgs = [
     expectedRev === null ? '-1' : String(expectedRev),
     serialized,
     reqId || '',
     contentHash || '',
     deviceId || '',
-    ...(ownedKeysKey && ownershipCommitMeta ? [JSON.stringify(ownershipCommitMeta)] : []),
+    ...(hasOwnership || hasSyncLock
+      ? [hasOwnership ? JSON.stringify(ownershipCommitMeta) : '']
+      : []),
+    ...(hasSyncLock ? [syncLockOwner] : []),
   ];
 
   let res;
@@ -1877,6 +1925,14 @@ async function atomicWorkspaceCas({
       status: 'IDEMPOTENT',
       serverRevision: Number(secondVal) || getEffectiveRecordRevision(parsed),
       record: parsed,
+    };
+  }
+  if (statusTag === 'LOCK_LOST') {
+    return {
+      configured: true,
+      status: 'LOCK_LOST',
+      serverRevision: 0,
+      record: null,
     };
   }
   if (statusTag === 'CONFLICT') {
@@ -2859,7 +2915,9 @@ async function executeWorkspaceWriteCas({
   ownershipContext = null,
   prepareEntriesFn,
 }) {
+  const cleanLockCode = normalizeCleanCode(ownershipContext?.cleanCode || rawCode || '');
   return withWorkspaceLock(primaryWorkspaceKey, async () => {
+    const runProtected = async (lockCtx = null) => {
     let targetKey = primaryWorkspaceKey;
     let preCheck = await redisGetJson(primaryWorkspaceKey);
     if (!preCheck.value && legacyIndividualKey && legacyIndividualKey !== primaryWorkspaceKey) {
@@ -3001,9 +3059,23 @@ async function executeWorkspaceWriteCas({
       deviceId: fullRecord.deviceId,
       ownedKeysKey: ownershipContext?.ownedKeysKey || '',
       ownershipCommitMeta,
+      syncLockKey: lockCtx?.primaryLockKey || '',
+      syncLockOwner: lockCtx?.ownerToken || '',
     });
 
-    if (outcome.status === 'OK') {
+    if (outcome.status === 'LOCK_LOST') {
+      logCloudSyncEvent('warn', 'sync_write_lock_contention', {
+        licenseCode: cleanLockCode,
+        storageFormat: storagePrep.storageFormat,
+        reason: 'SYNC_LOCK_LOST',
+      });
+    } else if (outcome.status === 'OK') {
+      logCloudSyncEvent('info', 'sync_write_cas_ok', {
+        licenseCode: cleanLockCode,
+        revision: nextRevision,
+        storageFormat: storagePrep.storageFormat,
+        chunkCount: storagePrep.chunkCount || 0,
+      });
       await copyMigratedRecordToDestination(
         pushDest.destinationKey,
         targetKey,
@@ -3032,6 +3104,16 @@ async function executeWorkspaceWriteCas({
       totalUncompressedBytes: storagePrep.totalUncompressedBytes,
       extraMeta: prep.extraMeta,
     };
+    };
+
+    if (cleanLockCode) {
+      return withDistributedLock(
+        [`SYNC_WS:${cleanLockCode}`],
+        (lockCtx) => runProtected(lockCtx),
+        { fenceNamespace: `SYNC_WS:${cleanLockCode}` }
+      );
+    }
+    return runProtected(null);
   });
 }
 
@@ -3079,6 +3161,16 @@ async function respondFromCasWriteResult({
       message:
         casResult.message ||
         'Sinkronisasi delta memerlukan sinkronisasi penuh karena status data server berbeda.',
+    });
+  }
+
+  if (casResult.status === 'LOCK_LOST') {
+    return res.status(409).json({
+      ok: false,
+      conflict: true,
+      lockContention: true,
+      reason: 'SYNC_LOCK_CONTENTION',
+      message: 'Workspace sedang ditulis atau dirawat oleh proses lain. Silakan coba lagi sebentar.',
     });
   }
 
@@ -3998,6 +4090,23 @@ export default async function handler(req, res) {
         ok: false,
         ...(error.extra || {}),
         message: error.message,
+      });
+    }
+
+    if (
+      error instanceof LockContentionError ||
+      error?.name === 'LockContentionError' ||
+      error?.statusCode === 409
+    ) {
+      logCloudSyncEvent('warn', 'sync_write_lock_contention', {
+        reason: error?.reason || 'SYNC_LOCK_CONTENTION',
+      });
+      return res.status(409).json({
+        ok: false,
+        conflict: true,
+        lockContention: true,
+        reason: error?.reason || 'SYNC_LOCK_CONTENTION',
+        message: 'Workspace sedang diakses oleh proses paralel lain. Silakan ulangi sinkronisasi sebentar lagi.',
       });
     }
 

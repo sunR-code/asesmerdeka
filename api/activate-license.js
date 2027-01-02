@@ -28,12 +28,24 @@ import {
   recordLynkClaimRateLimitAttempt,
 } from './_lib/lynkidWebhook.js';
 import { sendClaimOtpEmail } from './_lib/emailDelivery.js';
+import {
+  REGISTRY_V2_HASH_KEY,
+  REGISTRY_V2_INDEX_ZSET_KEY,
+  RESELLER_CUSTOMERS_IDX_PREFIX,
+  LUA_UPSERT_PARTITIONED_REGISTRY_SCRIPT,
+  upsertPartitionedRegistryEntry,
+  getRegistryEntryByCodeFromRedis,
+} from './_lib/licenseRegistryStore.js';
 
 export {
   RETENTION_CLEANUP_DUE_REDIS_KEY,
   localRetentionCleanupDueZset,
   localWorkspaceOwnedKeysStore,
   clearLocalRetentionStores,
+  REGISTRY_V2_HASH_KEY,
+  REGISTRY_V2_INDEX_ZSET_KEY,
+  RESELLER_CUSTOMERS_IDX_PREFIX,
+  LUA_UPSERT_PARTITIONED_REGISTRY_SCRIPT,
 };
 
 /**
@@ -1132,6 +1144,21 @@ for i = 1, #KEYS do
   end
 end
 return released
+`.trim();
+
+export const LUA_RENEW_MULTI_LOCK_SCRIPT = `
+-- ASESMERDEKA_RENEW_MULTI_LOCK_V1
+local owner = ARGV[1]
+local ttlMs = tonumber(ARGV[2]) or 15000
+for i = 1, #KEYS do
+  if redis.call('GET', KEYS[i]) ~= owner then
+    return {'LOCK_LOST', KEYS[i]}
+  end
+end
+for i = 1, #KEYS do
+  redis.call('PEXPIRE', KEYS[i], ttlMs)
+end
+return {'RENEWED', tostring(ttlMs)}
 `.trim();
 
 export const LUA_ATOMIC_SEAT_CAS_SCRIPT = `
@@ -2314,17 +2341,18 @@ export async function isLicenseRevokedInRedis(cleanCode) {
     return true;
   }
 
-  // 2. Cek registri Cloud Redis (REGISTRY_REDIS_KEY) jika ditandai deleted: true — fail closed on Redis outage
-  const regRes = await fetchRedisJson(REGISTRY_REDIS_KEY);
-  if (Array.isArray(regRes.value)) {
-    const item = regRes.value.find((l) => l && l.code === code);
-    if (
-      item &&
-      item.deleted &&
-      (!item.environment || item.environment === (scope.isStagingScope ? 'staging' : 'production'))
-    ) {
-      return true;
-    }
+  // 2. Cek registri terpartisi V2 secara O(1) dengan fallback Legacy V1 — fail closed on Redis outage
+  const item = await getRegistryEntryByCodeFromRedis({
+    creds: getRedisCredentials(),
+    code,
+    localStore: localLicenseRegistryStore,
+  });
+  if (
+    item &&
+    item.deleted &&
+    (!item.environment || item.environment === (scope.isStagingScope ? 'staging' : 'production'))
+  ) {
+    return true;
   }
 
   return false;
@@ -3157,7 +3185,12 @@ export async function autoRegisterLicenseInAdminRegistry({
     },
   };
 
-  await evalRedisScript(LUA_UPSERT_ADMIN_REGISTRY_SCRIPT, [REGISTRY_REDIS_KEY], [JSON.stringify(patchPayload)]);
+  await upsertPartitionedRegistryEntry({
+    creds: getRedisCredentials(),
+    evalScriptFn: evalRedisScript,
+    patch: patchPayload,
+    localStore: localLicenseRegistryStore,
+  });
 }
 
 export function verifyLegacyProductionSerialOrDeviceCode(cleanCode, deviceId) {

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createPartitionedMockState, executePartitionedMockCommand } from './helpers/upstashPartitionedMock';
 // @ts-expect-error serverless JS tested directly
 import activateLicenseHandler, {
   REGISTRY_REDIS_KEY,
@@ -378,6 +379,7 @@ describe('Task 12.4.4.2 — Staging Branch Detection Hardening & Registry Isolat
       lifecycleState: 'active',
     };
     stagingStore.set(REGISTRY_REDIS_KEY, JSON.stringify([preExistingProdRecord]));
+    const stagingPartState = createPartitionedMockState(stagingStore);
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -412,11 +414,20 @@ describe('Task 12.4.4.2 — Staging Branch Detection Hardening & Registry Isolat
       }
       if (suffix === '' || suffix === '/') {
         const cmd = JSON.parse(String(init?.body || '[]')) as unknown[];
-        if (String(cmd[0] || '').toUpperCase() === 'EVAL') {
+        const op = String(cmd[0] || '').toUpperCase();
+        if (['HGET', 'HSET', 'HMGET', 'HGETALL', 'SADD', 'SREM', 'SMEMBERS', 'ZREVRANGE', 'ZCARD'].includes(op)) {
+          const pRes = executePartitionedMockCommand(stagingPartState, cmd);
+          return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+        }
+        if (op === 'EVAL') {
           const script = String(cmd[1] || '');
           const numKeys = Number(cmd[2] || 1);
           const firstKey = String(cmd[3] || '');
           const firstArg = String(cmd[3 + numKeys] || '');
+          if (script.includes('ASESMERDEKA_UPSERT_PARTITIONED_REGISTRY_V2')) {
+            const pRes = executePartitionedMockCommand(stagingPartState, cmd);
+            return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+          }
           if (script.includes('ASESMERDEKA_UPSERT_ADMIN_REGISTRY_V1')) {
             const patch = JSON.parse(firstArg || '{}') as { code?: string; replaceEntry?: Record<string, unknown>; newEntry?: Record<string, unknown> };
             const curRaw = stagingStore.get(firstKey);
@@ -464,12 +475,13 @@ describe('Task 12.4.4.2 — Staging Branch Detection Hardening & Registry Isolat
     expect(prodCalls.length).toBe(0);
     expect(stagingCalls.length).toBeGreaterThan(0);
 
-    // Pastikan preExistingProdRecord TIDAK tertimpa / terhapus dari REGISTRY_REDIS_KEY
+    // Pastikan preExistingProdRecord di V1 TIDAK tertimpa & createdCode masuk ke HASH V2
+    const v2Hash = stagingPartState.hashes.get('asesmerdeka:admin:license_registry:v2:items');
+    expect(v2Hash?.has(createdCode)).toBe(true);
     const rawSavedRegistry = JSON.parse(stagingStore.get(REGISTRY_REDIS_KEY) || '[]') as Array<{
       code: string;
       environment?: string;
     }>;
-    expect(rawSavedRegistry.some((item) => item.code === createdCode)).toBe(true);
     expect(rawSavedRegistry.some((item) => item.code === preExistingProdRecord.code)).toBe(true);
 
     // Pastikan list_licenses di Preview hanya menampilkan staging

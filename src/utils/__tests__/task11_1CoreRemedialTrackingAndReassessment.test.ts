@@ -228,6 +228,30 @@ class UpstashSim111 {
       if (op === 'EVAL') {
         const script = String(cmd[1] || '');
         const key = String(cmd[3] || '');
+        if (script.includes('ASESMERDEKA_ACQUIRE_MULTI_LOCK_V1')) {
+          const nLocks = Number(cmd[3 + Number(cmd[2] || 0)] || 0);
+          const owner = String(cmd[3 + Number(cmd[2] || 0) + 1] || '');
+          const fenceKey = String(cmd[3 + nLocks] || '');
+          for (let i = 0; i < nLocks; i += 1) {
+            if (this.kv.has(String(cmd[3 + i]))) {
+              return new Response(JSON.stringify({ result: ['BUSY', String(cmd[3 + i])] }), { status: 200 });
+            }
+          }
+          for (let i = 0; i < nLocks; i += 1) this.kv.set(String(cmd[3 + i]), owner);
+          const nf = (Number(this.kv.get(fenceKey) || 0) || 0) + 1;
+          this.kv.set(fenceKey, String(nf));
+          return new Response(JSON.stringify({ result: ['ACQUIRED', String(nf)] }), { status: 200 });
+        }
+        if (script.includes('ASESMERDEKA_RELEASE_MULTI_LOCK_V1')) {
+          const nLocks = Number(cmd[2] || 0);
+          const owner = String(cmd[3 + nLocks] || '');
+          let rel = 0;
+          for (let i = 0; i < nLocks; i += 1) {
+            const lk = String(cmd[3 + i]);
+            if (this.kv.get(lk) === owner) { this.kv.delete(lk); rel += 1; }
+          }
+          return new Response(JSON.stringify({ result: rel }), { status: 200 });
+        }
         if (script.includes('ASESMERDEKA_RATE_LIMIT_V1')) {
           return new Response(JSON.stringify({ result: [0, -1] }), { status: 200 });
         }

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createPartitionedMockState, executePartitionedMockCommand } from './helpers/upstashPartitionedMock';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { pathToFileURL } from 'node:url';
@@ -127,6 +128,7 @@ async function invokeHandler(
 
 class AtomicRedisSimulator {
   kv = new Map<string, string>();
+  partState = createPartitionedMockState(this.kv);
   lockExpiry = new Map<string, { owner: string; fence: number; expiresAt: number }>();
   outageMode = false;
   delayedGetPattern: string | null = null;
@@ -416,8 +418,18 @@ class AtomicRedisSimulator {
       const pathPart = urlStr.slice(REDIS_URL.length);
       if ((pathPart === '' || pathPart === '/') && method.toUpperCase() === 'POST' && body) {
         const cmd = JSON.parse(body) as string[];
-        if (cmd[0] === 'EVAL') {
+        const op = String(cmd[0] || '').toUpperCase();
+        if (['HGET', 'HSET', 'HMGET', 'HGETALL', 'SADD', 'SREM', 'SMEMBERS', 'ZREVRANGE', 'ZCARD'].includes(op)) {
+          const pRes = executePartitionedMockCommand(this.partState, cmd);
+          return { ok: true, status: 200, jsonData: { result: pRes.result } };
+        }
+        if (op === 'EVAL') {
           const script = cmd[1];
+          if (script.includes('ASESMERDEKA_UPSERT_PARTITIONED_REGISTRY_V2')) {
+            const pRes = executePartitionedMockCommand(this.partState, cmd);
+            this.evalLog.push({ tag: 'REGISTRY_V2', result: pRes.result });
+            return { ok: true, status: 200, jsonData: { result: pRes.result } };
+          }
           const numKeys = Number(cmd[2] || 0);
           const keys = cmd.slice(3, 3 + numKeys);
           const args = cmd.slice(3 + numKeys);

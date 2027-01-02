@@ -19,6 +19,127 @@ export const SHARED_CURRICULUM_REDIS_PREFIX = 'asesmerdeka:shared:';
 export const DEFAULT_DRY_RUN_BATCH_LIMIT = 25;
 export const MAX_DRY_RUN_BATCH_LIMIT = 25;
 export const DEFAULT_UPSTASH_FETCH_TIMEOUT_MS = 6000;
+export const MAX_RETAINED_HISTORICAL_CHUNKS_PER_MANIFEST = 64;
+
+export async function executeUpstashPipeline(creds, commands, batchSize = 50) {
+  if (!creds || !creds.configured) return [];
+  if (!Array.isArray(commands) || commands.length === 0) return [];
+  const endpoint = `${String(creds.url || '').replace(/\/$/, '')}/pipeline`;
+  const safeBatch = Math.min(Math.max(1, Math.floor(Number(batchSize) || 50)), 100);
+  const allResults = [];
+  for (let i = 0; i < commands.length; i += safeBatch) {
+    const slice = commands.slice(i, i + safeBatch);
+    const res = await fetchWithTimeout(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${creds.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(slice),
+    });
+    if (!res || !res.ok) {
+      const err = new Error(`HTTP_${res?.status || 503}_PIPELINE_FAILED`);
+      err.code = 'REDIS_PIPELINE_FAILED';
+      err.statusCode = 503;
+      throw err;
+    }
+    const data = await res.json().catch(() => null);
+    if (!Array.isArray(data)) {
+      const err = new Error('REDIS_PIPELINE_INVALID_RESPONSE');
+      err.code = 'REDIS_PIPELINE_FAILED';
+      err.statusCode = 503;
+      throw err;
+    }
+    for (const item of data) {
+      if (item && item.error) {
+        const err = new Error('REDIS_PIPELINE_COMMAND_ERROR');
+        err.code = 'REDIS_PIPELINE_FAILED';
+        err.statusCode = 503;
+        throw err;
+      }
+      allResults.push(item ? item.result : null);
+    }
+  }
+  return allResults;
+}
+
+export async function executeUpstashMget(creds, keys, batchSize = 50) {
+  if (!Array.isArray(keys) || keys.length === 0) return [];
+  if (!creds || !creds.configured) return keys.map(() => null);
+  const endpoint = String(creds.url || '').replace(/\/$/, '');
+  const safeBatch = Math.min(Math.max(1, Math.floor(Number(batchSize) || 50)), 100);
+  const out = [];
+  for (let i = 0; i < keys.length; i += safeBatch) {
+    const slice = keys.slice(i, i + safeBatch);
+    const res = await fetchWithTimeout(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${creds.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(['MGET', ...slice]),
+    });
+    if (!res || !res.ok) {
+      const err = new Error(`HTTP_${res?.status || 503}_MGET_FAILED`);
+      err.code = 'REDIS_MGET_FAILED';
+      err.statusCode = 503;
+      throw err;
+    }
+    const data = await res.json().catch(() => null);
+    if (!data || data.error || !Array.isArray(data.result)) {
+      const err = new Error('REDIS_MGET_FAILED');
+      err.code = 'REDIS_MGET_FAILED';
+      err.statusCode = 503;
+      throw err;
+    }
+    for (const val of data.result) {
+      if (val === null || val === undefined) out.push(null);
+      else out.push(typeof val === 'string' ? val : JSON.stringify(val));
+    }
+  }
+  return out;
+}
+
+export async function executeUpstashScan(
+  creds,
+  { match = '*', count = 100, maxIterations = 20, maxKeys = 500 } = {}
+) {
+  if (!creds || !creds.configured) return [];
+  const endpoint = String(creds.url || '').replace(/\/$/, '');
+  const safeCount = Math.min(Math.max(10, Math.floor(Number(count) || 100)), 500);
+  const safeIter = Math.min(Math.max(1, Math.floor(Number(maxIterations) || 20)), 50);
+  const safeMaxKeys = Math.min(Math.max(1, Math.floor(Number(maxKeys) || 500)), 2000);
+  const collected = new Set();
+  let cursor = '0';
+
+  for (let iter = 0; iter < safeIter; iter += 1) {
+    const res = await fetchWithTimeout(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${creds.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(['SCAN', cursor, 'MATCH', String(match), 'COUNT', String(safeCount)]),
+    });
+    if (!res || !res.ok) {
+      break;
+    }
+    const data = await res.json().catch(() => null);
+    if (!data || data.error || !Array.isArray(data.result) || data.result.length < 2) {
+      break;
+    }
+    cursor = String(data.result[0] ?? '0');
+    const keysBatch = Array.isArray(data.result[1]) ? data.result[1] : [];
+    for (const k of keysBatch) {
+      if (k) {
+        collected.add(String(k));
+        if (collected.size >= safeMaxKeys) return Array.from(collected);
+      }
+    }
+    if (cursor === '0') break;
+  }
+  return Array.from(collected);
+}
 
 export async function fetchWithTimeout(url, options = {}, timeoutMs) {
   const envTimeout = Number(process.env.UPSTASH_FETCH_TIMEOUT_MS);
@@ -590,7 +711,71 @@ export function applyOwnershipCommitInJs(existingRawOrObj, commitMeta, oldManife
     activeChunkKeys: newActiveKeysList,
   };
 
-  return doc;
+  const pruned = pruneOwnedChunkCatalogInJs(doc, {
+    maxHistorical: MAX_RETAINED_HISTORICAL_CHUNKS_PER_MANIFEST,
+    cleanLicenseCode,
+    workspaceGeneration,
+  });
+  return pruned.doc;
+}
+
+export function pruneOwnedChunkCatalogInJs(doc, options = {}) {
+  const safeDoc = isPlainObject(doc) ? { ...doc } : { baseKeys: {}, chunkCatalog: {} };
+  const catalog = isPlainObject(safeDoc.chunkCatalog) ? { ...safeDoc.chunkCatalog } : {};
+  const maxHistorical = Math.max(
+    1,
+    Math.floor(Number(options.maxHistorical ?? MAX_RETAINED_HISTORICAL_CHUNKS_PER_MANIFEST))
+  );
+  const cleanCode = normalizeCleanCode(options.cleanLicenseCode || safeDoc.cleanLicenseCode || '');
+  const safeGen = normalizeWorkspaceGeneration(
+    options.workspaceGeneration ?? safeDoc.workspaceGeneration
+  );
+
+  const activeSet = new Set();
+  if (isPlainObject(safeDoc.baseKeys)) {
+    for (const meta of Object.values(safeDoc.baseKeys)) {
+      if (isPlainObject(meta) && Array.isArray(meta.activeChunkKeys)) {
+        for (const k of meta.activeChunkKeys) {
+          if (typeof k === 'string' && k) activeSet.add(k);
+        }
+      }
+    }
+  }
+
+  const historicalEntries = [];
+  for (const [key, entry] of Object.entries(catalog)) {
+    if (activeSet.has(key) || (isPlainObject(entry) && entry.state === 'active')) {
+      continue;
+    }
+    historicalEntries.push({
+      key,
+      supersededByRevision: Number(entry?.supersededByRevision) || 0,
+      updatedAt: String(entry?.updatedAt || ''),
+    });
+  }
+
+  if (historicalEntries.length <= maxHistorical) {
+    safeDoc.chunkCatalog = catalog;
+    return { doc: safeDoc, prunedCount: 0, prunedKeys: [] };
+  }
+
+  historicalEntries.sort(
+    (a, b) =>
+      a.supersededByRevision - b.supersededByRevision ||
+      a.updatedAt.localeCompare(b.updatedAt) ||
+      a.key.localeCompare(b.key)
+  );
+  const excessCount = historicalEntries.length - maxHistorical;
+  const prunedKeys = [];
+  for (let i = 0; i < excessCount; i += 1) {
+    const candidateKey = historicalEntries[i].key;
+    if (!cleanCode || isValidOwnedWorkspaceKey(candidateKey, cleanCode, safeGen)) {
+      delete catalog[candidateKey];
+      prunedKeys.push(candidateKey);
+    }
+  }
+  safeDoc.chunkCatalog = catalog;
+  return { doc: safeDoc, prunedCount: prunedKeys.length, prunedKeys };
 }
 
 export async function registerPendingChunksBeforeWrite({
@@ -819,8 +1004,89 @@ export function createReadOnlyRetentionClient(options = {}) {
       }
       return [];
     }
+    const endpoint = creds.url.replace(/\/$/, '');
+    const mergedMap = new Map();
+    try {
+      const idxRes = await fetchWithTimeout(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${creds.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(['ZREVRANGE', 'asesmerdeka:admin:license_registry:v2:idx', '0', '-1']),
+      });
+      if (idxRes && idxRes.ok) {
+        const idxData = await idxRes.json().catch(() => null);
+        const codes = Array.isArray(idxData?.result)
+          ? idxData.result.map((c) => normalizeCleanCode(c)).filter(Boolean)
+          : [];
+        for (let i = 0; i < codes.length; i += 50) {
+          const slice = codes.slice(i, i + 50);
+          const hmRes = await fetchWithTimeout(endpoint, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${creds.token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(['HMGET', 'asesmerdeka:admin:license_registry:v2:items', ...slice]),
+          });
+          if (hmRes && hmRes.ok) {
+            const hmData = await hmRes.json().catch(() => null);
+            const vals = Array.isArray(hmData?.result) ? hmData.result : [];
+            for (const rawItem of vals) {
+              if (!rawItem) continue;
+              try {
+                const parsed = typeof rawItem === 'string' ? JSON.parse(rawItem) : rawItem;
+                const clean = normalizeCleanCode(parsed?.code || '');
+                if (clean && !mergedMap.has(clean)) mergedMap.set(clean, { ...parsed, code: clean });
+              } catch {
+                // skip malformed entry
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore optional v2 read hiccup when legacy v1 fallback succeeds below
+    }
     const val = await getJson(registryRedisKey);
-    return Array.isArray(val) ? val : [];
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        const clean = normalizeCleanCode(item?.code || item?.licenseCode || '');
+        if (clean && !mergedMap.has(clean)) {
+          mergedMap.set(clean, { ...item, code: clean });
+        }
+      }
+    }
+    return Array.from(mergedMap.values());
+  }
+
+  async function mgetRawStrings(keys) {
+    if (!Array.isArray(keys) || keys.length === 0) return [];
+    if (!creds || !creds.configured) {
+      return keys.map((k) => lookupLocalRaw(k));
+    }
+    try {
+      return await executeUpstashMget(creds, keys);
+    } catch {
+      return await Promise.all(keys.map((k) => getRawString(k)));
+    }
+  }
+
+  async function scanKeys(match, scanOpts = {}) {
+    if (!creds || !creds.configured) {
+      const pattern = String(match || '*');
+      const prefix = pattern.endsWith('*') ? pattern.slice(0, -1) : pattern;
+      const matches = new Set();
+      for (const k of syncStore.keys()) {
+        if (String(k).startsWith(prefix)) matches.add(String(k));
+      }
+      for (const k of chunkStore.keys()) {
+        if (String(k).startsWith(prefix)) matches.add(String(k));
+      }
+      return Array.from(matches);
+    }
+    return await executeUpstashScan(creds, { match, ...scanOpts });
   }
 
   async function getSeat(cleanCode) {
@@ -885,6 +1151,8 @@ export function createReadOnlyRetentionClient(options = {}) {
   return Object.freeze({
     configured: Boolean(creds && creds.configured),
     getRawString,
+    mgetRawStrings,
+    scanKeys,
     getJson,
     getRegistry,
     getSeat,

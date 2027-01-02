@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createPartitionedMockState, executePartitionedMockCommand } from './helpers/upstashPartitionedMock';
 
 class LocalStorageMock {
   private store = new Map<string, string>();
@@ -113,6 +114,7 @@ function installMockProdRedisFetch() {
   process.env.UPSTASH_REDIS_REST_TOKEN = 'prod-mock-token';
 
   const kv = new Map<string, string>();
+  const partState1 = createPartitionedMockState(kv);
   globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes('/get/')) {
@@ -130,8 +132,17 @@ function installMockProdRedisFetch() {
     }
     if (init?.method === 'POST' && init.body) {
       const cmd = JSON.parse(String(init.body)) as unknown[];
-      if (Array.isArray(cmd) && String(cmd[0]).toUpperCase() === 'EVAL') {
+      const op = String(cmd[0] || '').toUpperCase();
+      if (['HGET', 'HSET', 'HMGET', 'HGETALL', 'SADD', 'SREM', 'SMEMBERS', 'ZREVRANGE', 'ZCARD'].includes(op)) {
+        const pRes = executePartitionedMockCommand(partState1, cmd);
+        return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+      }
+      if (Array.isArray(cmd) && op === 'EVAL') {
         const script = String(cmd[1] || '');
+        if (script.includes('ASESMERDEKA_UPSERT_PARTITIONED_REGISTRY_V2')) {
+          const pRes = executePartitionedMockCommand(partState1, cmd);
+          return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+        }
         const numKeys = Number(cmd[2] || 0);
         const firstKey = String(cmd[3] || '');
         const args = cmd.slice(3 + numKeys).map((v) => String(v ?? ''));
@@ -450,6 +461,7 @@ describe('Task 7.1.3B.2 — Environment-Bound License Signing & Staging Isolatio
     process.env.UPSTASH_REDIS_REST_TOKEN = 'prod-compat-token';
 
     const kv = new Map<string, string>();
+    const partState2 = createPartitionedMockState(kv);
     const origFetchLocal = globalThis.fetch;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -469,7 +481,16 @@ describe('Task 7.1.3B.2 — Environment-Bound License Signing & Staging Isolatio
       }
       if (init?.method === 'POST' && init.body) {
         const cmd = JSON.parse(String(init.body)) as unknown[];
+        const op = String(cmd[0] || '').toUpperCase();
+        if (['HGET', 'HSET', 'HMGET', 'HGETALL', 'SADD', 'SREM', 'SMEMBERS', 'ZREVRANGE', 'ZCARD'].includes(op)) {
+          const pRes = executePartitionedMockCommand(partState2, cmd);
+          return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+        }
         const script = String(cmd[1] || '');
+        if (script.includes('ASESMERDEKA_UPSERT_PARTITIONED_REGISTRY_V2')) {
+          const pRes = executePartitionedMockCommand(partState2, cmd);
+          return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+        }
         const numKeys = Number(cmd[2] || 0);
         const firstKey = String(cmd[3] || '');
         const args = cmd.slice(3 + numKeys).map((v) => String(v ?? ''));
@@ -695,6 +716,7 @@ describe('Task 7.1.3B.2 — Environment-Bound License Signing & Staging Isolatio
     const prodCode = generateOrderLicenseCodeServer('individu', 'PROD-ISO-KEEP');
 
     const redisKV = new Map<string, string>();
+    const partState3 = createPartitionedMockState(redisKV);
     process.env.UPSTASH_REDIS_REST_URL = 'https://mock-isolation.upstash.test';
     process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-isolation-token';
 
@@ -721,8 +743,17 @@ describe('Task 7.1.3B.2 — Environment-Bound License Signing & Staging Isolatio
         if (init?.method === 'POST' && init.body) {
           try {
             const cmd = JSON.parse(String(init.body)) as unknown[];
-            if (Array.isArray(cmd) && String(cmd[0]).toUpperCase() === 'EVAL') {
+            const op = String(cmd[0] || '').toUpperCase();
+            if (['HGET', 'HSET', 'HMGET', 'HGETALL', 'SADD', 'SREM', 'SMEMBERS', 'ZREVRANGE', 'ZCARD'].includes(op)) {
+              const pRes = executePartitionedMockCommand(partState3, cmd);
+              return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+            }
+            if (Array.isArray(cmd) && op === 'EVAL') {
               const script = String(cmd[1] || '');
+              if (script.includes('ASESMERDEKA_UPSERT_PARTITIONED_REGISTRY_V2')) {
+                const pRes = executePartitionedMockCommand(partState3, cmd);
+                return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+              }
               const numKeys = Number(cmd[2] || 0);
               const firstKey = String(cmd[3] || '');
               const args = cmd.slice(3 + numKeys).map((v) => String(v ?? ''));

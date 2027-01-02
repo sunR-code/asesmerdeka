@@ -618,6 +618,29 @@ describe('Task 6.2 — Cloud Sync Reliability, OCC & Conflict Resolution', () =>
             const numKeys = Number(cmd[2] || 1);
             const arg0 = 3 + numKeys;
             const key = cmd[3] as string;
+            if (script.includes('ASESMERDEKA_ACQUIRE_MULTI_LOCK_V1')) {
+              const nLocks = Number(cmd[arg0] || 0);
+              const owner = String(cmd[arg0 + 1] || '');
+              const fenceKey = String(cmd[3 + nLocks] || '');
+              for (let i = 0; i < nLocks; i += 1) {
+                if (mockRedisKv.has(String(cmd[3 + i]))) {
+                  return new Response(JSON.stringify({ result: ['BUSY', String(cmd[3 + i])] }), { status: 200 });
+                }
+              }
+              for (let i = 0; i < nLocks; i += 1) mockRedisKv.set(String(cmd[3 + i]), owner);
+              const nf = (Number(mockRedisKv.get(fenceKey) || 0) || 0) + 1;
+              mockRedisKv.set(fenceKey, String(nf));
+              return new Response(JSON.stringify({ result: ['ACQUIRED', String(nf)] }), { status: 200 });
+            }
+            if (script.includes('ASESMERDEKA_RELEASE_MULTI_LOCK_V1')) {
+              const owner = String(cmd[arg0] || '');
+              let rel = 0;
+              for (let i = 0; i < numKeys; i += 1) {
+                const lk = String(cmd[3 + i]);
+                if (mockRedisKv.get(lk) === owner) { mockRedisKv.delete(lk); rel += 1; }
+              }
+              return new Response(JSON.stringify({ result: rel }), { status: 200 });
+            }
             if (script.includes('ASESMERDEKA_REGISTER_PENDING_CHUNKS_V1')) {
               return new Response(JSON.stringify({ result: ['OK'] }), { status: 200 });
             }
