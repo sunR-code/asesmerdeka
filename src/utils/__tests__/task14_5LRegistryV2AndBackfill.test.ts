@@ -28,6 +28,13 @@ import {
 } from '../../../api/_lib/workspaceRetention.js';
 // @ts-expect-error serverless JS module tested directly
 import { sanitizeLogValue } from '../../../api/_lib/structuredLogger.js';
+import {
+  fetchAdminLicensesPaginated,
+  migrateLicenseRegistryV2,
+  runWorkspaceRetentionBackfillDiff as runWorkspaceRetentionBackfillDiffClient,
+  listCleanupJournals,
+  resumeWorkspaceCleanupJournal,
+} from '../adminService';
 // @ts-expect-error serverless JS module tested directly
 import {
   runWorkspaceRetentionBackfillDiff,
@@ -475,5 +482,91 @@ describe('Fase 5 / Task 14.5L — Partitioned License Registry V2, Bounded chunk
       `raw=${rawStg2} masked=${maskedStg2} half=ASM-STG2-RG26-****-F96D7E5449534609D181B6AB7193AC7B`
     );
     expect(diag).toBe(`raw=${expectedStg2} masked=${expectedStg2} half=${expectedStg2}`);
+  });
+
+  it('wires all 5 Fase 5 adminService helpers through adminPortalHandler and fails closed on empty PIN', async () => {
+    // 1. Fail-closed when PIN is empty
+    expect((await fetchAdminLicensesPaginated('')).errorKind).toBe('unauthorized');
+    expect((await migrateLicenseRegistryV2('', true)).errorKind).toBe('unauthorized');
+    expect((await runWorkspaceRetentionBackfillDiffClient('')).errorKind).toBe('unauthorized');
+    expect((await listCleanupJournals('')).errorKind).toBe('unauthorized');
+    expect((await resumeWorkspaceCleanupJournal('')).errorKind).toBe('unauthorized');
+
+    // 2. Seed Legacy V1 with 2 staging licenses (not yet in V2)
+    const legacyCodeA = 'ASM-STG2-RG26-1111AAAA-2222BBBB3333CCCC4444DDDD5555EEEE';
+    const legacyCodeB = 'ASM-STG2-RG26-6666AAAA-7777BBBB8888CCCC9999DDDD0000EEEE';
+    state.kv.set(
+      REGISTRY_LEGACY_V1_KEY,
+      JSON.stringify([
+        { code: legacyCodeA, label: 'Legacy A', environment: 'staging', maxSeats: 2, updatedAt: '2027-01-01T00:00:00.000Z' },
+        { code: legacyCodeB, label: 'Legacy B', environment: 'staging', maxSeats: 2, updatedAt: '2027-01-01T01:00:00.000Z' },
+      ])
+    );
+    delete process.env.WORKSPACE_CLEANUP_ENABLED;
+
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(input);
+      if (urlStr.endsWith('/api/admin-portal') || urlStr === '/api/admin-portal') {
+        const res = createMockRes();
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+        await adminPortalHandler(
+          { method: 'POST', headers: { 'x-forwarded-for': '127.0.0.1' }, body },
+          res
+        );
+        return new Response(JSON.stringify(res.body), {
+          status: res.statusCode,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
+    // 3. Paginated list
+    const paged = await fetchAdminLicensesPaginated(TEST_ADMIN_PIN, { page: 1, pageSize: 5 });
+    expect(paged.ok).toBe(true);
+    expect(paged.pagination?.page).toBe(1);
+    expect(paged.pagination?.pageSize).toBe(5);
+    expect(paged.pagination?.totalCount).toBe(2);
+    expect(paged.pagination?.hasMore).toBe(false);
+
+    // 4. Dry-run -> Apply #1 -> Apply #2 idempotent
+    const dryRun = await migrateLicenseRegistryV2(TEST_ADMIN_PIN, true);
+    expect(dryRun.ok).toBe(true);
+    expect(dryRun.dryRun).toBe(true);
+    expect(dryRun.mutated).toBe(false);
+    expect(dryRun.toMigrateCount).toBe(2);
+    expect(dryRun.migratedCount).toBe(0);
+
+    const apply1 = await migrateLicenseRegistryV2(TEST_ADMIN_PIN, false);
+    expect(apply1.ok).toBe(true);
+    expect(apply1.dryRun).toBe(false);
+    expect(apply1.mutated).toBe(true);
+    expect(apply1.migratedCount).toBe(2);
+    expect(state.kv.has(REGISTRY_LEGACY_V1_KEY)).toBe(true);
+
+    const apply2 = await migrateLicenseRegistryV2(TEST_ADMIN_PIN, false);
+    expect(apply2.ok).toBe(true);
+    expect(apply2.mutated).toBe(false);
+    expect(apply2.toMigrateCount).toBe(0);
+    expect(apply2.migratedCount).toBe(0);
+
+    // 5. Backfill diff read-only
+    const diff = await runWorkspaceRetentionBackfillDiffClient(TEST_ADMIN_PIN);
+    expect(diff.ok).toBe(true);
+    expect(diff.readOnly).toBe(true);
+    expect(diff.mutated).toBe(false);
+    expect(diff.errorsCount).toBe(0);
+
+    // 6. List cleanup journals (empty)
+    const journals = await listCleanupJournals(TEST_ADMIN_PIN);
+    expect(journals.ok).toBe(true);
+    expect(journals.journals).toEqual([]);
+
+    // 7. Resume cleanup respects kill-switch
+    const resume = await resumeWorkspaceCleanupJournal(TEST_ADMIN_PIN);
+    expect(resume.ok).toBe(true);
+    expect(resume.skipped).toBe(true);
+    expect(resume.reason).toBe('WORKSPACE_CLEANUP_DISABLED');
   });
 });

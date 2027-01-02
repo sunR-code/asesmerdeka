@@ -9,6 +9,14 @@ import {
   CheckCircle2,
   AlertCircle,
   FileCode,
+  Database,
+  Loader2,
+  RefreshCw,
+  Layers,
+  ListChecks,
+  PlayCircle,
+  GitCompare,
+  ShieldAlert,
 } from 'lucide-react';
 import {
   getConfiguredIndividuMaxDevices,
@@ -16,6 +24,19 @@ import {
   getCloudSeatTrackerUrl,
   saveCloudSeatTrackerUrl,
 } from '../../utils/licenseManager';
+import {
+  getAdminSessionPin,
+  fetchAdminLicensesPaginated,
+  migrateLicenseRegistryV2,
+  runWorkspaceRetentionBackfillDiff,
+  listCleanupJournals,
+  resumeWorkspaceCleanupJournal,
+  type AdminPaginatedLicensesResult,
+  type AdminRegistryMigrationReport,
+  type AdminBackfillDiffResult,
+  type AdminCleanupJournalsResult,
+  type AdminResumeCleanupResult,
+} from '../../utils/adminService';
 
 const GOOGLE_APPS_SCRIPT_TEMPLATE = `// Tempel kode ini di Google Sheet -> Extensions -> Apps Script -> Deploy as Web App (Anyone)
 function doPost(e) {
@@ -53,13 +74,67 @@ function doPost(e) {
   }
 }`;
 
-export const AdminSettingsTab: React.FC = () => {
+export interface AdminSettingsTabProps {
+  adminPin?: string;
+}
+
+type MaintenanceActionKey =
+  | 'pagination'
+  | 'migrate_dry_run'
+  | 'migrate_apply'
+  | 'backfill_diff'
+  | 'list_journals'
+  | 'resume_cleanup';
+
+export const AdminSettingsTab: React.FC<AdminSettingsTabProps> = ({ adminPin }) => {
   const [maxIndividuSeats, setMaxIndividuSeats] = useState(() => getConfiguredIndividuMaxDevices());
   const [cloudTrackerUrl, setCloudTrackerUrl] = useState(() => getCloudSeatTrackerUrl());
 
   const [copiedScript, setCopiedScript] = useState(false);
   const [showScriptModal, setShowScriptModal] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
+
+  // Fase 5 — Pemeliharaan & Skala Redis State
+  const [activeAction, setActiveAction] = useState<MaintenanceActionKey | null>(null);
+  const [confirmMigrateOpen, setConfirmMigrateOpen] = useState(false);
+  const [maintFeedback, setMaintFeedback] = useState<{ text: string; isError: boolean } | null>(null);
+  const [paginationResult, setPaginationResult] = useState<AdminPaginatedLicensesResult | null>(null);
+  const [migrationResult, setMigrationResult] = useState<AdminRegistryMigrationReport | null>(null);
+  const [backfillResult, setBackfillResult] = useState<AdminBackfillDiffResult | null>(null);
+  const [journalsResult, setJournalsResult] = useState<AdminCleanupJournalsResult | null>(null);
+  const [resumeResult, setResumeResult] = useState<AdminResumeCleanupResult | null>(null);
+
+  const resolvedPin = (adminPin || getAdminSessionPin()).trim();
+
+  const runMaintenanceAction = async (
+    actionKey: MaintenanceActionKey,
+    fn: (pin: string) => Promise<{ ok: boolean; message: string }>
+  ) => {
+    if (activeAction) return;
+    if (!resolvedPin) {
+      setMaintFeedback({
+        text: 'Sesi PIN Admin tidak ditemukan. Silakan login ulang ke Portal Admin.',
+        isError: true,
+      });
+      return;
+    }
+    setActiveAction(actionKey);
+    setMaintFeedback(null);
+    try {
+      const outcome = await fn(resolvedPin);
+      setMaintFeedback({
+        text: outcome.message,
+        isError: !outcome.ok,
+      });
+    } catch (err) {
+      setMaintFeedback({
+        text: err instanceof Error ? err.message : 'Gagal menjalankan pemeriksaan Redis.',
+        isError: true,
+      });
+    } finally {
+      setActiveAction(null);
+    }
+  };
 
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
@@ -371,6 +446,406 @@ export const AdminSettingsTab: React.FC = () => {
           </button>
         </div>
       </form>
+
+      {/* Card 4: Pemeliharaan & Skala Redis (Fase 5) — Mandiri di luar <form> */}
+      <div
+        style={{
+          background: '#ffffff',
+          borderRadius: 'var(--radius-lg)',
+          border: '1px solid var(--border-subtle)',
+          padding: '20px 24px',
+          boxShadow: 'var(--shadow-sm)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 16,
+          overflowX: 'hidden',
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            borderBottom: '1px solid #f1f5f9',
+            paddingBottom: 12,
+          }}
+        >
+          <div
+            style={{
+              width: 38,
+              height: 38,
+              borderRadius: 'var(--radius-md)',
+              background: '#eff6ff',
+              color: '#2563eb',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <Database size={20} />
+          </div>
+          <div style={{ minWidth: 0 }}>
+            <h3 style={{ fontSize: 16, fontWeight: 800, color: 'var(--text-main)', margin: 0 }}>
+              4. Pemeliharaan &amp; Skala Redis (Fase 5)
+            </h3>
+            <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '2px 0 0 0' }}>
+              Diagnostik pagination, migrasi non-destruktif Registry V1 → V2, analisis Backfill L1–L4 read-only, dan pemeriksaan jurnal cleanup.
+            </p>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            disabled={activeAction !== null}
+            onClick={() =>
+              runMaintenanceAction('pagination', async (pin) => {
+                const res = await fetchAdminLicensesPaginated(pin, { page: 1, pageSize: 5 });
+                setPaginationResult(res);
+                return res;
+              })
+            }
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+          >
+            {activeAction === 'pagination' ? (
+              <Loader2 size={14} className="spin" />
+            ) : (
+              <Layers size={14} />
+            )}
+            <span>Cek Pagination (5/hal)</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            disabled={activeAction !== null}
+            onClick={() =>
+              runMaintenanceAction('migrate_dry_run', async (pin) => {
+                const res = await migrateLicenseRegistryV2(pin, true);
+                setMigrationResult(res);
+                return res;
+              })
+            }
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+          >
+            {activeAction === 'migrate_dry_run' ? (
+              <Loader2 size={14} className="spin" />
+            ) : (
+              <RefreshCw size={14} />
+            )}
+            <span>Dry-Run Migrasi V1 → V2</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            disabled={activeAction !== null}
+            onClick={() => setConfirmMigrateOpen(true)}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              borderColor: '#2563eb',
+              color: '#1d4ed8',
+            }}
+          >
+            {activeAction === 'migrate_apply' ? (
+              <Loader2 size={14} className="spin" />
+            ) : (
+              <Database size={14} />
+            )}
+            <span>Terapkan Migrasi V1 → V2</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            disabled={activeAction !== null}
+            onClick={() =>
+              runMaintenanceAction('backfill_diff', async (pin) => {
+                const res = await runWorkspaceRetentionBackfillDiff(pin);
+                setBackfillResult(res);
+                return res;
+              })
+            }
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+          >
+            {activeAction === 'backfill_diff' ? (
+              <Loader2 size={14} className="spin" />
+            ) : (
+              <GitCompare size={14} />
+            )}
+            <span>Backfill Diff L1–L4 (Read-Only)</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            disabled={activeAction !== null}
+            onClick={() =>
+              runMaintenanceAction('list_journals', async (pin) => {
+                const res = await listCleanupJournals(pin);
+                setJournalsResult(res);
+                return res;
+              })
+            }
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+          >
+            {activeAction === 'list_journals' ? (
+              <Loader2 size={14} className="spin" />
+            ) : (
+              <ListChecks size={14} />
+            )}
+            <span>Cek Jurnal Cleanup</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            disabled={activeAction !== null}
+            onClick={() =>
+              runMaintenanceAction('resume_cleanup', async (pin) => {
+                const res = await resumeWorkspaceCleanupJournal(pin);
+                setResumeResult(res);
+                return res;
+              })
+            }
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+          >
+            {activeAction === 'resume_cleanup' ? (
+              <Loader2 size={14} className="spin" />
+            ) : (
+              <PlayCircle size={14} />
+            )}
+            <span>Cek Resume Cleanup</span>
+          </button>
+        </div>
+
+        {/* Konfirmasi Inline Eksplisit Migrasi V1 -> V2 */}
+        {confirmMigrateOpen && (
+          <div
+            role="alertdialog"
+            aria-label="Konfirmasi Migrasi Registry V2"
+            style={{
+              padding: '14px 16px',
+              borderRadius: 'var(--radius-md)',
+              background: '#eff6ff',
+              border: '1.5px solid #93c5fd',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+              fontSize: 12.5,
+              color: '#1e3a8a',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+              <ShieldAlert size={18} style={{ flexShrink: 0, marginTop: 1 }} />
+              <span>
+                Migrasi ini bersifat <strong>non-destruktif &amp; idempoten</strong>: entri Legacy V1 disalin ke indeks
+                HASH/ZSET/SET Registry V2 tanpa menimpa data V2 yang lebih baru dan <strong>tanpa menghapus key Legacy V1</strong>.
+              </span>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={activeAction !== null}
+                onClick={() => {
+                  setConfirmMigrateOpen(false);
+                  void runMaintenanceAction('migrate_apply', async (pin) => {
+                    const res = await migrateLicenseRegistryV2(pin, false);
+                    setMigrationResult(res);
+                    return res;
+                  });
+                }}
+              >
+                Ya, Terapkan Migrasi V2
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                disabled={activeAction !== null}
+                onClick={() => setConfirmMigrateOpen(false)}
+              >
+                Batal
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Status / Error Feedback Pemeliharaan */}
+        {maintFeedback && (
+          <div
+            role="status"
+            aria-live="polite"
+            style={{
+              padding: '10px 14px',
+              borderRadius: 'var(--radius-sm)',
+              background: maintFeedback.isError ? '#fef2f2' : '#f0fdf4',
+              border: `1px solid ${maintFeedback.isError ? '#fca5a5' : '#86efac'}`,
+              color: maintFeedback.isError ? '#b91c1c' : '#15803d',
+              fontSize: 12.5,
+              fontWeight: 700,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+            }}
+          >
+            {maintFeedback.isError ? (
+              <AlertCircle size={16} style={{ flexShrink: 0 }} />
+            ) : (
+              <CheckCircle2 size={16} style={{ flexShrink: 0 }} />
+            )}
+            <span style={{ wordBreak: 'break-word' }}>{maintFeedback.text}</span>
+          </div>
+        )}
+
+        {/* Ringkasan Pagination */}
+        {paginationResult && paginationResult.ok && paginationResult.pagination && (
+          <div
+            style={{
+              padding: '12px 14px',
+              borderRadius: 'var(--radius-sm)',
+              background: '#f8fafc',
+              border: '1px solid #e2e8f0',
+              fontSize: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ fontWeight: 800, color: 'var(--text-main)' }}>Hasil Cek Pagination (list_licenses)</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 8 }}>
+              <div>Halaman: <strong>{paginationResult.pagination.page}</strong></div>
+              <div>Ukuran Halaman: <strong>{paginationResult.pagination.pageSize}</strong></div>
+              <div>Total Lisensi: <strong>{paginationResult.pagination.totalCount}</strong></div>
+              <div>Total Halaman: <strong>{paginationResult.pagination.totalPages}</strong></div>
+              <div>hasMore: <strong>{String(paginationResult.pagination.hasMore)}</strong></div>
+              <div>Item Dimuat: <strong>{paginationResult.licenses.length}</strong></div>
+            </div>
+          </div>
+        )}
+
+        {/* Ringkasan Migrasi V1 -> V2 */}
+        {migrationResult && migrationResult.ok && (
+          <div
+            style={{
+              padding: '12px 14px',
+              borderRadius: 'var(--radius-sm)',
+              background: '#f8fafc',
+              border: '1px solid #e2e8f0',
+              fontSize: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ fontWeight: 800, color: 'var(--text-main)' }}>
+              Hasil Migrasi Registry V1 → V2 ({migrationResult.dryRun ? 'Dry-Run' : 'Apply'})
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 8 }}>
+              <div>dryRun: <strong>{String(migrationResult.dryRun)}</strong></div>
+              <div>mutated: <strong>{String(migrationResult.mutated)}</strong></div>
+              <div>legacyCount: <strong>{migrationResult.legacyCount ?? 0}</strong></div>
+              <div>alreadyInV2Count: <strong>{migrationResult.alreadyInV2Count ?? 0}</strong></div>
+              <div>toMigrateCount: <strong>{migrationResult.toMigrateCount ?? 0}</strong></div>
+              <div>migratedCount: <strong>{migrationResult.migratedCount ?? 0}</strong></div>
+              <div>skippedCorruptCount: <strong>{migrationResult.skippedCorruptCount ?? 0}</strong></div>
+              <div>resellerIndexedCount: <strong>{migrationResult.resellerIndexedCount ?? 0}</strong></div>
+            </div>
+          </div>
+        )}
+
+        {/* Ringkasan Backfill Diff L1–L4 */}
+        {backfillResult && backfillResult.ok && backfillResult.summary && (
+          <div
+            style={{
+              padding: '12px 14px',
+              borderRadius: 'var(--radius-sm)',
+              background: '#f8fafc',
+              border: '1px solid #e2e8f0',
+              fontSize: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ fontWeight: 800, color: 'var(--text-main)' }}>
+              Hasil Backfill Diff L1–L4 (readOnly: {String(backfillResult.readOnly)})
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 8 }}>
+              <div>totalScanned: <strong>{backfillResult.summary.totalScanned}</strong></div>
+              <div>L1 (exempt): <strong>{backfillResult.summary.l1ExemptCount}</strong></div>
+              <div>L2 (mappable): <strong>{backfillResult.summary.l2MappableCount}</strong></div>
+              <div>L2 (review): <strong>{backfillResult.summary.l2ReviewCount}</strong></div>
+              <div>L3 (school audit): <strong>{backfillResult.summary.l3SchoolAuditCount}</strong></div>
+              <div>L4 (legacy PIN): <strong>{backfillResult.summary.l4LegacyPinCount}</strong></div>
+              <div>L4 (orphan): <strong>{backfillResult.summary.l4UntrackedOrphanCount}</strong></div>
+              <div>sharedExcluded: <strong>{backfillResult.summary.sharedCurriculumExcludedCount}</strong></div>
+              <div>errorsCount: <strong>{backfillResult.errorsCount}</strong></div>
+            </div>
+          </div>
+        )}
+
+        {/* Ringkasan Jurnal Cleanup */}
+        {journalsResult && journalsResult.ok && (
+          <div
+            style={{
+              padding: '12px 14px',
+              borderRadius: 'var(--radius-sm)',
+              background: '#f8fafc',
+              border: '1px solid #e2e8f0',
+              fontSize: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+            }}
+          >
+            <div style={{ fontWeight: 800, color: 'var(--text-main)' }}>
+              Jurnal Cleanup Aktif: <strong>{journalsResult.journals.length}</strong>{' '}
+              {journalsResult.journals.length === 0 ? '(bersih)' : ''}
+            </div>
+            {journalsResult.journals.map((j, idx) => (
+              <div
+                key={`${j.runId || 'journal'}-${j.maskedCode}-${idx}`}
+                style={{
+                  fontFamily: 'monospace',
+                  fontSize: 11.5,
+                  color: 'var(--text-secondary)',
+                  wordBreak: 'break-all',
+                }}
+              >
+                runId={j.runId || '-'} | maskedCode={j.maskedCode} | state={j.state}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Ringkasan Resume Cleanup */}
+        {resumeResult && resumeResult.ok && (
+          <div
+            style={{
+              padding: '12px 14px',
+              borderRadius: 'var(--radius-sm)',
+              background: '#f8fafc',
+              border: '1px solid #e2e8f0',
+              fontSize: 12,
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
+              gap: 8,
+            }}
+          >
+            <div style={{ gridColumn: '1 / -1', fontWeight: 800, color: 'var(--text-main)' }}>
+              Status Resume Cleanup
+            </div>
+            <div>skipped: <strong>{String(Boolean(resumeResult.skipped))}</strong></div>
+            <div>reason: <strong>{resumeResult.reason || '-'}</strong></div>
+            <div>resumedCount: <strong>{resumeResult.resumedCount ?? 0}</strong></div>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

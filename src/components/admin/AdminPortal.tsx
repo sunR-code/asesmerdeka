@@ -1156,7 +1156,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onBack }) => {
         )}
 
         {/* Tab 3: Settings Content */}
-        {activeTab === 'settings' && <AdminSettingsTab />}
+        {activeTab === 'settings' && <AdminSettingsTab adminPin={adminPin} />}
       </main>
     </div>
   );
