@@ -12,7 +12,7 @@ const SENSITIVE_KEY_PATTERN =
 const EMAIL_PATTERN = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 const BEARER_PATTERN = /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi;
 const RESEND_KEY_PATTERN = /\bre_[A-Za-z0-9_-]{8,}\b/g;
-const FULL_LICENSE_CODE_PATTERN = /\bASM-[A-Z0-9-]{6,}\b/gi;
+const FULL_LICENSE_CODE_PATTERN = /\bASM-[A-Z0-9*-]{6,}/gi;
 const REDIS_URL_PATTERN = /https?:\/\/[^\s"'`]*upstash[^\s"'`]*/gi;
 
 export function sanitizeLogValue(val, keyName = '', depth = 0) {
@@ -37,7 +37,11 @@ export function sanitizeLogValue(val, keyName = '', depth = 0) {
       .replace(RESEND_KEY_PATTERN, '[REDACTED_RESEND_KEY]')
       .replace(REDIS_URL_PATTERN, '[REDACTED_REDIS_URL]')
       .replace(EMAIL_PATTERN, '[REDACTED_EMAIL]')
-      .replace(FULL_LICENSE_CODE_PATTERN, (match) => maskLicenseCodeForOutput(match))
+      .replace(FULL_LICENSE_CODE_PATTERN, (match) =>
+        match.includes('****')
+          ? match.replace(/-([A-Z0-9]{9,})$/i, (_, tail) => `-****${tail.slice(-4)}`)
+          : maskLicenseCodeForOutput(match)
+      )
       .slice(0, 512);
   }
   if (Array.isArray(val)) {

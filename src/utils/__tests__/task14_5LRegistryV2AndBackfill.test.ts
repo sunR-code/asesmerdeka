@@ -23,7 +23,11 @@ import {
   RETENTION_WINDOW_MS,
   applyOwnershipCommitInJs,
   buildWorkspaceOwnedKeysRedisKey,
+  maskLicenseCodeForOutput,
+  sanitizeDiagnosticText,
 } from '../../../api/_lib/workspaceRetention.js';
+// @ts-expect-error serverless JS module tested directly
+import { sanitizeLogValue } from '../../../api/_lib/structuredLogger.js';
 // @ts-expect-error serverless JS module tested directly
 import {
   runWorkspaceRetentionBackfillDiff,
@@ -444,5 +448,32 @@ describe('Fase 5 / Task 14.5L — Partitioned License Registry V2, Bounded chunk
     });
     expect(replay.appliedManifestCount).toBe(0);
     expect(replay.appliedZsetCount).toBe(0);
+  });
+
+  it('masks long 32-hex staging signatures to last 4 chars and avoids double-masking in structured logs', () => {
+    const rawStg2 = 'ASM-STG2-RG26-A27913BD-F96D7E5449534609D181B6AB7193AC7B';
+    const rawProd = 'ASM-RG26-A1B2-C3D4-E5F6';
+    const expectedStg2 = 'ASM-STG2-RG26-****-****AC7B';
+
+    const maskedStg2 = maskLicenseCodeForOutput(rawStg2);
+    expect(maskedStg2).toBe(expectedStg2);
+    expect(maskedStg2).not.toContain('F96D7E5449534609D181B6AB7193');
+    expect(maskLicenseCodeForOutput(rawProd)).toBe('ASM-RG26-A1B2-****-E5F6');
+
+    const sanitized = sanitizeLogValue({
+      licenseCode: rawStg2,
+      maskedCode: maskedStg2,
+      halfMasked: 'ASM-STG2-RG26-****-F96D7E5449534609D181B6AB7193AC7B',
+    });
+    expect(sanitized.licenseCode).toBe(expectedStg2);
+    expect(sanitized.maskedCode).toBe(expectedStg2);
+    expect(sanitized.halfMasked).toBe(expectedStg2);
+    expect(String(sanitized.maskedCode)).not.toContain('ASM-****-RG26');
+    expect(String(sanitized.halfMasked)).not.toContain('F96D7E5449534609D181B6AB7193');
+
+    const diag = sanitizeDiagnosticText(
+      `raw=${rawStg2} masked=${maskedStg2} half=ASM-STG2-RG26-****-F96D7E5449534609D181B6AB7193AC7B`
+    );
+    expect(diag).toBe(`raw=${expectedStg2} masked=${expectedStg2} half=${expectedStg2}`);
   });
 });

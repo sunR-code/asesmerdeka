@@ -249,10 +249,11 @@ export function deriveCustomerIdFromLicenseCode(cleanCode) {
 export function maskLicenseCodeForOutput(cleanCode) {
   const normalized = normalizeCleanCode(cleanCode);
   if (!normalized) return 'ASM-****';
-  const parts = normalized.split('-');
+  const parts = normalized.split('-').filter(Boolean);
   if (parts.length >= 3) {
-    const tail = parts[parts.length - 1];
-    return `${parts.slice(0, parts.length - 2).join('-')}-****-${tail}`;
+    const rawTail = parts[parts.length - 1];
+    const safeTail = rawTail.length > 4 ? `****${rawTail.slice(-4)}` : rawTail;
+    return `${parts.slice(0, parts.length - 2).join('-')}-****-${safeTail}`;
   }
   if (normalized.length <= 8) return `${normalized.slice(0, 2)}****`;
   return `${normalized.slice(0, 4)}****${normalized.slice(-4)}`;
@@ -265,7 +266,11 @@ export function sanitizeDiagnosticText(raw) {
     .replace(/https?:\/\/[^\s"'`]+/gi, '[REDACTED_URL]')
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
     .replace(/asesmerdeka:[A-Za-z0-9_:.*-]+/gi, '[REDACTED_REDIS_KEY]')
-    .replace(/\bASM-[A-Z0-9-]{4,}\b/gi, (match) => maskLicenseCodeForOutput(match));
+    .replace(/\bASM-[A-Z0-9*-]{4,}/gi, (match) =>
+      match.includes('****')
+        ? match.replace(/-([A-Z0-9]{9,})$/i, (_, tail) => `-****${tail.slice(-4)}`)
+        : maskLicenseCodeForOutput(match)
+    );
 }
 
 export function normalizeWorkspaceGeneration(rawGeneration) {
