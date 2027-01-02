@@ -81,6 +81,7 @@ import {
   isAdminShortcutInput,
   triggerAdminPortalShortcut,
 } from '../utils/adminPortalRouting';
+import { triggerOpenPartnerPortal } from '../utils/partnerPortalRouting';
 
 function formatLicenseDateWithTz(isoString: string): string {
   try {
@@ -134,6 +135,7 @@ interface LicenseModalProps {
   onRestoredFromCloud?: () => void;
   initialWhatsAppModalPlanId?: OneTimePlanId | null;
   onOpenLegalModal?: (tab: LegalDocumentTabId) => void;
+  onOpenPartnerPortal?: () => void;
 }
 
 export const LicenseModal: React.FC<LicenseModalProps> = ({
@@ -144,6 +146,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   onRestoredFromCloud,
   initialWhatsAppModalPlanId = null,
   onOpenLegalModal,
+  onOpenPartnerPortal,
 }) => {
   const [licenseInput, setLicenseInput] = useState('');
   const [teacherPinInput, setTeacherPinInput] = useState(() => getSavedTeacherSyncPin());
@@ -885,6 +888,30 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                               }}
                             >
                               Panduan &amp; Ketentuan Mitra
+                            </button>
+                            {' • '}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (onOpenPartnerPortal) {
+                                  onClose();
+                                  onOpenPartnerPortal();
+                                } else {
+                                  triggerOpenPartnerPortal(onClose);
+                                }
+                              }}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                padding: 0,
+                                color: '#047857',
+                                fontWeight: 800,
+                                textDecoration: 'underline',
+                                cursor: 'pointer',
+                                fontSize: 12,
+                              }}
+                            >
+                              Integrasi Lynk.id Mitra
                             </button>
                           </span>
                         ) : (

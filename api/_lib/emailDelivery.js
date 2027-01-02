@@ -130,23 +130,32 @@ export async function sendLicenseActivationEmail({
   licenseCode,
   refId,
   environment = 'production',
+  partnerDisplayName = '',
   config = {},
 }) {
   const isMitra = planId === 'reseller_one_time';
+  const isPartnerCustomer = planId === 'reseller_customer';
   const planTitle = isMitra ? 'AsesMerdeka Mitra' : 'AsesMerdeka Personal';
   const validitySummary = isMitra
     ? 'Bayar sekali tanpa perpanjangan keanggotaan mitra (termasuk lisensi pribadi maks. 2 perangkat).'
     : 'Masa aktif 365 hari sejak aktivasi pertama berhasil (maks. 2 perangkat pribadi).';
   const greetingName = String(customerName || '').trim() || 'Bapak/Ibu';
+  const cleanPartnerName = String(partnerDisplayName || '').trim();
+  const purchaseSourceLabel =
+    isPartnerCustomer && cleanPartnerName
+      ? `Mitra Resmi ${cleanPartnerName} (via Lynk.id)`
+      : 'Lynk.id';
   const appUrl = getSafePublicAppUrl(config);
+  const guideUrl = `${appUrl}/?page=panduan`;
+  const partnerSetupUrl = `${appUrl}/?page=mitra`;
   const envBadge = environment === 'staging' ? '[STAGING] ' : '';
 
   const subject = `${envBadge}Kode Lisensi ${planTitle} Anda (Pesanan ${refId})`;
 
-  const text = [
+  const textLines = [
     `Halo ${greetingName},`,
     '',
-    `Terima kasih telah membeli ${planTitle} melalui Lynk.id.`,
+    `Terima kasih telah membeli ${planTitle} ${isPartnerCustomer && cleanPartnerName ? 'dari' : 'melalui'} ${purchaseSourceLabel}.`,
     `Nomor Pesanan (Ref ID): ${refId}`,
     `Kode Lisensi Anda: ${licenseCode}`,
     `Ketentuan Paket: ${validitySummary}`,
@@ -156,18 +165,45 @@ export async function sendLicenseActivationEmail({
     '2. Klik menu "Lisensi" pada aplikasi AsesMerdeka.',
     '3. Masukkan kode lisensi di atas, lalu klik "Aktivasi & Sinkronkan".',
     '',
+    `Panduan Penggunaan Aplikasi: ${guideUrl}`,
+  ];
+
+  if (isMitra) {
+    textLines.push(
+      '',
+      'Langkah Onboarding Mitra (Sambungkan Toko Lynk.id Anda):',
+      `Buka halaman khusus Mitra: ${partnerSetupUrl}`,
+      'Di halaman tersebut Anda dapat menonton panduan koneksi, mengisi Merchant Key & judul produk Lynk.id agar lisensi pembeli terbit otomatis, serta mengunduh Surat Otorisasi Mitra Resmi.'
+    );
+  }
+
+  textLines.push(
+    '',
     'Simpan email ini sebagai bukti pembelian resmi Anda. Jangan membagikan kode lisensi ke pihak lain karena kuota perangkat terkunci otomatis.',
     '',
     'Salam hormat,',
-    'Tim AsesMerdeka',
-  ].join('\n');
+    'Tim AsesMerdeka'
+  );
+  const text = textLines.join('\n');
+
+  const mitraSectionHtml = isMitra
+    ? `
+      <div style="background: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 10px; padding: 14px 16px; margin: 0 0 16px;">
+        <div style="font-size: 12px; font-weight: 800; color: #065f46; margin-bottom: 6px;">LANGKAH ONBOARDING MITRA — SAMBUNGKAN LYNK.ID</div>
+        <p style="margin: 0 0 10px; font-size: 13px; color: #047857; line-height: 1.55;">
+          Siapkan integrasi otomatis 1× pasang agar setiap pembeli di halaman Lynk.id Anda langsung menerima kode lisensi unik otomatis, serta unduh Surat Otorisasi Mitra Resmi.
+        </p>
+        <a href="${escapeHtml(partnerSetupUrl)}" style="display: inline-block; background: #059669; color: #ffffff; text-decoration: none; font-size: 13px; font-weight: 700; padding: 9px 14px; border-radius: 8px;">Buka Halaman Integrasi Mitra</a>
+        <div style="margin-top: 6px; font-size: 11px; color: #065f46; word-break: break-all;">${escapeHtml(partnerSetupUrl)}</div>
+      </div>`
+    : '';
 
   const html = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a; max-width: 560px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px;">
       <h2 style="margin: 0 0 8px; color: #1d4ed8;">${escapeHtml(envBadge)}Aktivasi ${escapeHtml(planTitle)}</h2>
       <p style="margin: 0 0 14px; font-size: 14px; line-height: 1.55;">
         Halo <strong>${escapeHtml(greetingName)}</strong>,<br/>
-        Terima kasih atas pembelian Anda melalui Lynk.id. Berikut kode lisensi resmi Anda:
+        Terima kasih atas pembelian Anda ${isPartnerCustomer && cleanPartnerName ? 'dari' : 'melalui'} ${escapeHtml(purchaseSourceLabel)}. Berikut kode lisensi resmi Anda:
       </p>
       <div style="background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 10px; padding: 14px 16px; margin-bottom: 16px;">
         <div style="font-size: 11px; font-weight: 700; color: #475569; margin-bottom: 4px;">NOMOR PESANAN (REF ID)</div>
@@ -181,6 +217,11 @@ export async function sendLicenseActivationEmail({
         <li>Klik tombol <strong>Lisensi</strong> pada aplikasi AsesMerdeka.</li>
         <li>Tempel kode lisensi di atas, lalu tekan <strong>Aktivasi &amp; Sinkronkan</strong>.</li>
       </ol>
+      <div style="background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 12px 14px; margin: 0 0 16px;">
+        <div style="font-size: 12.5px; color: #1e3a8a; font-weight: 700; margin-bottom: 4px;">Panduan Penggunaan Aplikasi</div>
+        <a href="${escapeHtml(guideUrl)}" style="color: #1d4ed8; font-size: 13px; font-weight: 600; word-break: break-all;">${escapeHtml(guideUrl)}</a>
+      </div>
+      ${mitraSectionHtml}
       <p style="margin: 0; font-size: 12px; color: #64748b; line-height: 1.5;">
         Simpan email ini sebagai bukti pembelian resmi. Demi keamanan, kode lisensi hanya dapat digunakan pada batas perangkat yang tertera pada paket Anda.
       </p>
@@ -194,7 +235,7 @@ export async function sendLicenseActivationEmail({
     text,
     tags: [
       { name: 'category', value: 'license_activation' },
-      { name: 'plan', value: isMitra ? 'mitra' : 'personal' },
+      { name: 'plan', value: isMitra ? 'mitra' : isPartnerCustomer ? 'reseller_customer' : 'personal' },
     ],
     config,
   });

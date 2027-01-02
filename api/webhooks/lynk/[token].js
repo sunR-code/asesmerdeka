@@ -1,6 +1,7 @@
 import {
   getRedisCredentials,
   assertRedisConfiguredForProduction,
+  resolveLicenseRuntimeEnvironment,
   RedisUnavailableError,
   LockContentionError,
   FencedWriteConflictError,
@@ -18,13 +19,26 @@ import {
   saveLynkMessageRecord,
 } from '../../_lib/lynkidWebhook.js';
 import { provisionDirectLicenseForLynkOrder } from '../../_lib/licenseProvisioning.js';
+import {
+  decryptVaultSecret,
+  VaultConfigError,
+  VaultDecryptError,
+} from '../../_lib/cryptoVault.js';
+import {
+  getPartnerSellerByRouteToken,
+  savePartnerSellerRecord,
+  evaluatePartnerLynkOrderEligibility,
+  addPartnerOrderToIndex,
+  forwardLynkWebhookBestEffort,
+} from '../../_lib/partnerWebhookStore.js';
+import { provisionResellerCustomerForLynkOrder } from '../../_lib/resellerCustomerProvisioning.js';
 
 const MIN_WEBHOOK_TOKEN_LENGTH = 32;
 
-function logWebhookEvent(level, payload) {
+function logWebhookEvent(level, payload, eventName = 'lynkid_direct_webhook') {
   try {
     const line = JSON.stringify({
-      event: 'lynkid_direct_webhook',
+      event: eventName,
       ts: new Date().toISOString(),
       ...payload,
     });
@@ -56,6 +70,377 @@ function getHeaderCaseInsensitive(headers, targetName) {
   return '';
 }
 
+async function handlePartnerWebhookRequest({ req, res, seller, rawBody, parsed, startMs }) {
+  const eventName = 'lynkid_partner_webhook';
+  const runtimeEnv = resolveLicenseRuntimeEnvironment();
+  const sellerEnv = String(seller?.environment || 'production').trim().toLowerCase();
+
+  if (
+    (runtimeEnv === 'preview' && sellerEnv !== 'staging') ||
+    (runtimeEnv === 'production' && sellerEnv !== 'production')
+  ) {
+    logWebhookEvent('error', { stage: 'env_boundary', reason: 'ENVIRONMENT_MISMATCH', resellerId: seller.resellerId }, eventName);
+    return res.status(403).json({
+      ok: false,
+      reason: 'ENVIRONMENT_MISMATCH',
+      message: 'Webhook mitra tidak cocok dengan environment server.',
+    });
+  }
+
+  // Fast-path: test_event from Partner's Lynk.id Dashboard "Test URL" (sent without signature)
+  if (parsed.event === 'test_event') {
+    const nowIso = new Date().toISOString();
+    await savePartnerSellerRecord(seller.resellerId, {
+      ...seller,
+      lastTestEventAt: nowIso,
+      updatedAt: nowIso,
+    });
+    logWebhookEvent('info', {
+      stage: 'test_event',
+      resellerId: seller.resellerId,
+      httpStatus: 200,
+      elapsedMs: Date.now() - startMs,
+    }, eventName);
+    return res.status(200).json({
+      ok: true,
+      event: 'test_event',
+      channel: 'partner_webhook',
+      received: true,
+      licenseIssued: false,
+      message: 'Koneksi webhook Lynk.id Mitra AsesMerdeka aktif.',
+    });
+  }
+
+  if (!seller.merchantKeyEncrypted) {
+    logWebhookEvent('error', { stage: 'merchant_key_config', resellerId: seller.resellerId, reason: 'PARTNER_MERCHANT_KEY_NOT_CONFIGURED' }, eventName);
+    return res.status(503).json({
+      ok: false,
+      reason: 'PARTNER_MERCHANT_KEY_NOT_CONFIGURED',
+      message: 'Merchant Key Mitra belum disimpan pada halaman Integrasi Mitra AsesMerdeka.',
+    });
+  }
+
+  const decryptedMerchant = decryptVaultSecret(seller.merchantKeyEncrypted, {
+    aad: `${seller.resellerId}:lynk_merchant_key`,
+  });
+  const sigHeader = getHeaderCaseInsensitive(req.headers, 'x-lynk-signature');
+  const isSigValid = verifyLynkWebhookSignature({
+    signatureHeader: sigHeader,
+    grandTotal: parsed.totals.grandTotalRaw,
+    refId: parsed.rawRefId,
+    messageId: parsed.rawMessageId,
+    merchantKey: decryptedMerchant.plaintext,
+  });
+
+  if (!isSigValid) {
+    logWebhookEvent('error', {
+      stage: 'signature_auth',
+      resellerId: seller.resellerId,
+      reason: 'INVALID_SIGNATURE',
+      receivedEvent: parsed.event || null,
+    }, eventName);
+    return res.status(401).json({
+      ok: false,
+      reason: 'INVALID_SIGNATURE',
+      message: 'Tanda tangan X-Lynk-Signature Mitra tidak valid.',
+    });
+  }
+
+  if (parsed.event !== 'payment.received') {
+    return res.status(200).json({
+      ok: true,
+      ignored: true,
+      channel: 'partner_webhook',
+      reason: 'UNHANDLED_EVENT',
+      event: parsed.event,
+      licenseIssued: false,
+    });
+  }
+
+  if (parsed.messageAction !== 'SUCCESS') {
+    return res.status(200).json({
+      ok: true,
+      ignored: true,
+      channel: 'partner_webhook',
+      reason: 'NON_SUCCESS_ACTION',
+      licenseIssued: false,
+    });
+  }
+
+  if (!parsed.messageId || !parsed.refId) {
+    return res.status(400).json({
+      ok: false,
+      reason: 'MISSING_EVENT_IDENTIFIERS',
+      message: 'Field message_id atau refId tidak lengkap atau tidak valid.',
+    });
+  }
+
+  assertRedisConfiguredForProduction(getRedisCredentials());
+
+  const existingMsg = await getLynkMessageRecord(parsed.messageId);
+  const existingOrder = await getLynkOrderRecord(parsed.refId);
+  if (existingOrder?.status === 'revoked') {
+    return res.status(200).json({
+      ok: true,
+      idempotentReplay: true,
+      channel: 'partner_webhook',
+      status: 'revoked',
+      refId: parsed.refId,
+      licenseIssued: false,
+    });
+  }
+
+  if (existingOrder?.status === 'issued' || (existingMsg && existingMsg.status === 'issued')) {
+    const replayTargetRef = existingOrder?.refId || existingMsg?.refId || parsed.refId;
+    if (
+      existingOrder?.resellerOwnerId &&
+      String(existingOrder.resellerOwnerId).toUpperCase() !== String(seller.resellerId).toUpperCase()
+    ) {
+      return res.status(403).json({
+        ok: false,
+        reason: 'FORBIDDEN_TENANT',
+        licenseIssued: false,
+      });
+    }
+    const replayRes = await provisionResellerCustomerForLynkOrder({
+      resellerId: seller.resellerId,
+      resellerCode: seller.resellerCode,
+      refId: replayTargetRef,
+      messageId: parsed.messageId,
+      customerName: parsed.customer.name,
+      customerEmail: parsed.customer.email,
+      partnerDisplayName: seller.partnerDisplayName || '',
+    });
+    if (!replayRes.ok) {
+      return res.status(replayRes.status || 500).json({
+        ok: false,
+        reason: replayRes.reason || 'PROVISION_REPLAY_FAILED',
+        licenseIssued: false,
+      });
+    }
+    return res.status(200).json({
+      ok: true,
+      idempotentReplay: true,
+      channel: 'partner_webhook',
+      status: replayRes.orderStatus || 'issued',
+      planId: 'reseller_customer',
+      refId: replayTargetRef,
+      environment: replayRes.environment,
+      licenseIssued: false,
+      deliveryStatus: replayRes.deliveryProof?.status || 'unknown',
+      emailRetried: Boolean(replayRes.emailRetried),
+    });
+  }
+
+  if (existingOrder?.status === 'quarantined') {
+    return res.status(200).json({
+      ok: true,
+      idempotentReplay: true,
+      channel: 'partner_webhook',
+      quarantined: true,
+      reason: existingOrder.quarantineReason || 'QUARANTINED',
+      refId: parsed.refId,
+      licenseIssued: false,
+    });
+  }
+
+  const eligibility = evaluatePartnerLynkOrderEligibility(parsed, seller);
+  if (eligibility.outcome === 'ignore') {
+    await saveLynkMessageRecord(parsed.messageId, {
+      messageId: parsed.messageId,
+      refId: parsed.refId,
+      status: 'ignored',
+      reason: eligibility.reason,
+      processedAt: new Date().toISOString(),
+    });
+    return res.status(200).json({
+      ok: true,
+      ignored: true,
+      channel: 'partner_webhook',
+      reason: eligibility.reason,
+      licenseIssued: false,
+    });
+  }
+
+  if (eligibility.outcome === 'quarantine') {
+    const nowIso = new Date().toISOString();
+    await saveLynkOrderRecord(parsed.refId, {
+      refId: parsed.refId,
+      provider: 'lynkid',
+      channel: 'partner_webhook',
+      resellerOwnerId: seller.resellerId,
+      resellerOwnerCode: seller.resellerCode,
+      messageId: parsed.messageId,
+      status: 'quarantined',
+      quarantineReason: eligibility.reason,
+      grandTotal: Number(parsed.totals.grandTotal) || 0,
+      customerPay: Number(parsed.totals.customerPay) || 0,
+      itemCount: parsed.items.length,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    await addPartnerOrderToIndex(seller.resellerId, parsed.refId, Date.now());
+    await saveLynkMessageRecord(parsed.messageId, {
+      messageId: parsed.messageId,
+      refId: parsed.refId,
+      status: 'quarantined',
+      reason: eligibility.reason,
+      processedAt: nowIso,
+    });
+    logWebhookEvent('info', {
+      stage: 'quarantined',
+      resellerId: seller.resellerId,
+      refId: parsed.refId,
+      reason: eligibility.reason,
+      elapsedMs: Date.now() - startMs,
+    }, eventName);
+    return res.status(200).json({
+      ok: true,
+      channel: 'partner_webhook',
+      quarantined: true,
+      reason: eligibility.reason,
+      refId: parsed.refId,
+      licenseIssued: false,
+    });
+  }
+
+  // Optional Mode 2 Open API Enrichment when partner stored an encrypted lynk_sk_*
+  let openApiCheck = { performed: false, status: 'skipped_webhook_first', ok: true };
+  if (seller.openApiKeyEncrypted) {
+    const decryptedApiKey = decryptVaultSecret(seller.openApiKeyEncrypted, {
+      aad: `${seller.resellerId}:lynk_api_key`,
+    });
+    openApiCheck = await verifyLynkOrderViaOpenApi(parsed.refId, {
+      apiKey: decryptedApiKey.plaintext,
+    });
+    if (openApiCheck.performed && !openApiCheck.ok) {
+      if (openApiCheck.quarantine) {
+        const nowIso = new Date().toISOString();
+        await saveLynkOrderRecord(parsed.refId, {
+          refId: parsed.refId,
+          provider: 'lynkid',
+          channel: 'partner_webhook',
+          resellerOwnerId: seller.resellerId,
+          resellerOwnerCode: seller.resellerCode,
+          messageId: parsed.messageId,
+          status: 'quarantined',
+          quarantineReason: openApiCheck.reason,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        await addPartnerOrderToIndex(seller.resellerId, parsed.refId, Date.now());
+        return res.status(200).json({
+          ok: true,
+          channel: 'partner_webhook',
+          quarantined: true,
+          reason: openApiCheck.reason,
+          refId: parsed.refId,
+          licenseIssued: false,
+        });
+      }
+      if (openApiCheck.ignore) {
+        return res.status(200).json({
+          ok: true,
+          ignored: true,
+          channel: 'partner_webhook',
+          reason: openApiCheck.reason,
+          licenseIssued: false,
+        });
+      }
+      return res.status(openApiCheck.statusCode || 503).json({
+        ok: false,
+        reason: openApiCheck.reason || 'OPEN_API_VERIFICATION_FAILED',
+        licenseIssued: false,
+      });
+    }
+  }
+
+  const provisionRes = await provisionResellerCustomerForLynkOrder({
+    resellerId: seller.resellerId,
+    resellerCode: seller.resellerCode,
+    refId: parsed.refId,
+    messageId: parsed.messageId,
+    customerName: parsed.customer.name,
+    customerEmail: parsed.customer.email,
+    customerPhone: parsed.customer.phone,
+    grandTotal: eligibility.grandTotal,
+    customerPay: eligibility.customerPay,
+    itemTitle: eligibility.itemTitle,
+    itemUuid: eligibility.itemUuid,
+    partnerDisplayName: seller.partnerDisplayName || '',
+    openApiVerification: openApiCheck,
+  });
+
+  if (!provisionRes.ok) {
+    return res.status(provisionRes.status || 500).json({
+      ok: false,
+      reason: provisionRes.reason || 'PROVISION_FAILED',
+      licenseIssued: false,
+    });
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextSeller = {
+    ...seller,
+    lastOrderAt: nowIso,
+    updatedAt: nowIso,
+  };
+  if (eligibility.shouldCaptureUuid && eligibility.itemUuid && !provisionRes.quarantined) {
+    nextSeller.capturedItemUuid = eligibility.itemUuid;
+    nextSeller.capturedSnapshot = {
+      uuid: eligibility.itemUuid,
+      title: eligibility.itemTitle,
+      price: Number(parsed.items?.[0]?.price) || eligibility.grandTotal,
+      capturedAt: nowIso,
+      capturedBy: eligibility.matchedBy,
+    };
+    nextSeller.captureModeActive = false;
+  }
+  await savePartnerSellerRecord(seller.resellerId, nextSeller);
+
+  let forwardResult = null;
+  if (seller.secondaryForwardEnabled && seller.secondaryForwardUrl) {
+    forwardResult = await forwardLynkWebhookBestEffort({
+      url: seller.secondaryForwardUrl,
+      rawBody,
+      signatureHeader: sigHeader,
+      timeoutMs: 2500,
+    });
+  }
+
+  logWebhookEvent('info', {
+    stage: provisionRes.quarantined
+      ? 'quarantined_suspended'
+      : provisionRes.idempotentReplay
+      ? 'idempotent_replay'
+      : 'issued',
+    resellerId: seller.resellerId,
+    refId: parsed.refId,
+    planId: 'reseller_customer',
+    environment: provisionRes.environment || seller.environment,
+    deliveryStatus: provisionRes.deliveryProof?.status || null,
+    forwarded: forwardResult ? forwardResult.forwarded : undefined,
+    elapsedMs: Date.now() - startMs,
+  }, eventName);
+
+  // NEVER return raw licenseCode, buyer email, merchantKey, or openApiKey.
+  return res.status(200).json({
+    ok: true,
+    channel: 'partner_webhook',
+    idempotentReplay: Boolean(provisionRes.idempotentReplay),
+    quarantined: Boolean(provisionRes.quarantined),
+    ...(provisionRes.quarantineReason ? { reason: provisionRes.quarantineReason } : {}),
+    status: provisionRes.orderStatus || 'issued',
+    planId: 'reseller_customer',
+    refId: parsed.refId,
+    environment: provisionRes.environment || seller.environment,
+    licenseIssued: !provisionRes.idempotentReplay && !provisionRes.quarantined,
+    deliveryStatus: provisionRes.deliveryProof?.status || 'unknown',
+    emailRetried: Boolean(provisionRes.emailRetried),
+    ...(forwardResult ? { forwarded: forwardResult.forwarded } : {}),
+  });
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
@@ -69,17 +454,38 @@ export default async function handler(req, res) {
   const startMs = Date.now();
   try {
     const configuredToken = String(process.env.LYNK_OFFICIAL_WEBHOOK_TOKEN || '').trim();
-    if (!configuredToken || configuredToken.length < MIN_WEBHOOK_TOKEN_LENGTH) {
-      logWebhookEvent('error', { stage: 'token_config', reason: 'WEBHOOK_NOT_CONFIGURED' });
-      return res.status(503).json({
-        ok: false,
-        reason: 'WEBHOOK_NOT_CONFIGURED',
-        message: 'Token rute webhook Lynk.id belum dikonfigurasi pada server.',
-      });
+    const hasOfficialToken = configuredToken.length >= MIN_WEBHOOK_TOKEN_LENGTH;
+    const receivedToken = extractRouteToken(req);
+
+    const isOfficialMatch =
+      hasOfficialToken && timingSafeEqualHexOrString(receivedToken, configuredToken);
+
+    let partnerSeller = null;
+    if (!isOfficialMatch && receivedToken.length >= MIN_WEBHOOK_TOKEN_LENGTH) {
+      try {
+        partnerSeller = await getPartnerSellerByRouteToken(receivedToken);
+      } catch (err) {
+        if (!hasOfficialToken) {
+          logWebhookEvent('error', { stage: 'token_config', reason: 'WEBHOOK_NOT_CONFIGURED' });
+          return res.status(503).json({
+            ok: false,
+            reason: 'WEBHOOK_NOT_CONFIGURED',
+            message: 'Token rute webhook Lynk.id belum dikonfigurasi pada server.',
+          });
+        }
+        throw err;
+      }
     }
 
-    const receivedToken = extractRouteToken(req);
-    if (!timingSafeEqualHexOrString(receivedToken, configuredToken)) {
+    if (!isOfficialMatch && !partnerSeller) {
+      if (!hasOfficialToken) {
+        logWebhookEvent('error', { stage: 'token_config', reason: 'WEBHOOK_NOT_CONFIGURED' });
+        return res.status(503).json({
+          ok: false,
+          reason: 'WEBHOOK_NOT_CONFIGURED',
+          message: 'Token rute webhook Lynk.id belum dikonfigurasi pada server.',
+        });
+      }
       logWebhookEvent('error', { stage: 'token_auth', reason: 'INVALID_WEBHOOK_TOKEN' });
       return res.status(401).json({
         ok: false,
@@ -104,7 +510,18 @@ export default async function handler(req, res) {
 
     const parsed = parseLynkWebhookPayload(rawBody);
 
-    // Fast-path: test_event from Lynk.id Dashboard "Test URL" (sent without signature)
+    if (partnerSeller) {
+      return await handlePartnerWebhookRequest({
+        req,
+        res,
+        seller: partnerSeller,
+        rawBody,
+        parsed,
+        startMs,
+      });
+    }
+
+    // --- Direct Official Sales Path (Fase 4B, unchanged contract) ---
     if (parsed.event === 'test_event') {
       logWebhookEvent('info', {
         stage: 'test_event',
@@ -138,6 +555,7 @@ export default async function handler(req, res) {
       messageId: parsed.rawMessageId,
       merchantKey,
     });
+
     if (!isSigValid) {
       logWebhookEvent('error', {
         stage: 'signature_auth',
@@ -178,7 +596,6 @@ export default async function handler(req, res) {
       });
     }
 
-    // Fail-closed Redis check in Production so Lynk marks event Failed for manual Resend
     assertRedisConfiguredForProduction(getRedisCredentials());
 
     const existingMsg = await getLynkMessageRecord(parsed.messageId);
@@ -293,7 +710,6 @@ export default async function handler(req, res) {
       });
     }
 
-    // Optional Mode 2 Open API Enrichment (non-blocker when LYNK_OFFICIAL_API_KEY is unset)
     const openApiCheck = await verifyLynkOrderViaOpenApi(parsed.refId);
     if (openApiCheck.performed && !openApiCheck.ok) {
       if (openApiCheck.quarantine) {
@@ -370,7 +786,6 @@ export default async function handler(req, res) {
       elapsedMs: Date.now() - startMs,
     });
 
-    // NEVER return raw licenseCode, raw buyer email, or secrets in webhook HTTP response.
     return res.status(200).json({
       ok: true,
       idempotentReplay: Boolean(provisionRes.idempotentReplay),
@@ -383,6 +798,28 @@ export default async function handler(req, res) {
       emailRetried: Boolean(provisionRes.emailRetried),
     });
   } catch (error) {
+    if (
+      error instanceof VaultConfigError ||
+      error?.name === 'VaultConfigError'
+    ) {
+      logWebhookEvent('error', { stage: 'vault_config', reason: error.reason || 'PARTNER_VAULT_NOT_CONFIGURED' }, 'lynkid_partner_webhook');
+      return res.status(503).json({
+        ok: false,
+        reason: error.reason || 'PARTNER_VAULT_NOT_CONFIGURED',
+        message: error.message || 'Konfigurasi enkripsi server mitra belum tersedia.',
+      });
+    }
+    if (
+      error instanceof VaultDecryptError ||
+      error?.name === 'VaultDecryptError'
+    ) {
+      logWebhookEvent('error', { stage: 'vault_decrypt', reason: error.reason || 'PARTNER_VAULT_DECRYPT_FAILED' }, 'lynkid_partner_webhook');
+      return res.status(500).json({
+        ok: false,
+        reason: error.reason || 'PARTNER_VAULT_DECRYPT_FAILED',
+        message: 'Kredensial terenkripsi mitra tidak dapat diverifikasi.',
+      });
+    }
     if (
       error instanceof RedisUnavailableError ||
       error instanceof LynkRedisError ||
