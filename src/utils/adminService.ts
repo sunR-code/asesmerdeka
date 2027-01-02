@@ -1104,3 +1104,363 @@ export async function renewResellerCustomerAdmin(
     message: res.data.message || 'Masa aktif pelanggan reseller berhasil diperpanjang 365 hari.',
   };
 }
+
+export interface AdminLicensesPagination {
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  totalPages: number;
+  hasMore: boolean;
+}
+
+export interface AdminPaginatedLicensesResult {
+  ok: boolean;
+  licenses: AdminLicenseItem[];
+  pagination?: AdminLicensesPagination;
+  errorKind?: AdminApiErrorKind;
+  message: string;
+}
+
+export interface AdminRegistryMigrationReport {
+  ok: boolean;
+  configured?: boolean;
+  dryRun?: boolean;
+  mutated?: boolean;
+  legacyCount?: number;
+  alreadyInV2Count?: number;
+  toMigrateCount?: number;
+  migratedCount?: number;
+  skippedCorruptCount?: number;
+  resellerIndexedCount?: number;
+  evaluatedAt?: string;
+  errorKind?: AdminApiErrorKind;
+  message: string;
+}
+
+export interface AdminBackfillDiffSummary {
+  totalScanned: number;
+  l1ExemptCount: number;
+  l2MappableCount: number;
+  l2ReviewCount: number;
+  l3SchoolAuditCount: number;
+  l4LegacyPinCount: number;
+  l4UntrackedOrphanCount: number;
+  sharedCurriculumExcludedCount: number;
+}
+
+export interface AdminBackfillDiffResult {
+  ok: boolean;
+  readOnly?: boolean;
+  dryRun?: boolean;
+  mutated?: boolean;
+  evaluatedAt?: string;
+  summary?: AdminBackfillDiffSummary;
+  errorsCount: number;
+  errorKind?: AdminApiErrorKind;
+  message: string;
+}
+
+export interface AdminCleanupJournalSummary {
+  maskedCode: string;
+  customerId?: string;
+  workspaceGeneration?: number;
+  state: string;
+  runId: string | null;
+  startedAt: string | null;
+  chunkCount?: number;
+  baseKeyCount?: number;
+}
+
+export interface AdminCleanupJournalsResult {
+  ok: boolean;
+  journals: AdminCleanupJournalSummary[];
+  errorKind?: AdminApiErrorKind;
+  message: string;
+}
+
+export interface AdminResumeCleanupResult {
+  ok: boolean;
+  skipped?: boolean;
+  reason?: string;
+  resumedCount?: number;
+  completedCount?: number;
+  remainingCount?: number;
+  errorKind?: AdminApiErrorKind;
+  message: string;
+}
+
+/**
+ * Mengambil daftar lisensi secara terpaginasi melalui endpoint server /api/admin-portal.
+ */
+export async function fetchAdminLicensesPaginated(
+  pin: string,
+  params: { page?: number; pageSize?: number; resellerOwnerId?: string } = {},
+  options?: AdminRequestOptions
+): Promise<AdminPaginatedLicensesResult> {
+  const cleanPin = (pin || '').trim();
+  if (!cleanPin) {
+    return {
+      ok: false,
+      licenses: [],
+      errorKind: 'unauthorized',
+      message: 'PIN Admin wajib diisi.',
+    };
+  }
+
+  const page = Math.max(1, Math.floor(Number(params.page) || 1));
+  const pageSize = Math.min(Math.max(1, Math.floor(Number(params.pageSize) || 5)), 200);
+  const res = await postAdminPortal<{
+    ok: boolean;
+    licenses?: AdminLicenseItem[];
+    pagination?: AdminLicensesPagination;
+    message?: string;
+  }>(
+    cleanPin,
+    {
+      action: 'list_licenses',
+      page,
+      pageSize,
+      ...(params.resellerOwnerId ? { resellerOwnerId: params.resellerOwnerId.trim().toUpperCase() } : {}),
+    },
+    options
+  );
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      licenses: [],
+      errorKind: res.errorKind,
+      message: res.message,
+    };
+  }
+
+  return {
+    ok: true,
+    licenses: Array.isArray(res.data.licenses) ? res.data.licenses : [],
+    pagination: res.data.pagination,
+    message: res.data.message || 'Daftar lisensi terpaginasi berhasil dimuat.',
+  };
+}
+
+/**
+ * Menjalankan dry-run atau penerapan migrasi non-destruktif Legacy V1 -> Partitioned Registry V2.
+ */
+export async function migrateLicenseRegistryV2(
+  pin: string,
+  dryRun = true,
+  batchLimit?: number,
+  options?: AdminRequestOptions
+): Promise<AdminRegistryMigrationReport> {
+  const cleanPin = (pin || '').trim();
+  if (!cleanPin) {
+    return {
+      ok: false,
+      errorKind: 'unauthorized',
+      message: 'PIN Admin wajib diisi.',
+    };
+  }
+
+  const res = await postAdminPortal<{
+    ok: boolean;
+    configured?: boolean;
+    dryRun?: boolean;
+    mutated?: boolean;
+    legacyCount?: number;
+    alreadyInV2Count?: number;
+    toMigrateCount?: number;
+    migratedCount?: number;
+    skippedCorruptCount?: number;
+    resellerIndexedCount?: number;
+    evaluatedAt?: string;
+    message?: string;
+  }>(
+    cleanPin,
+    {
+      action: 'migrate_license_registry_v2',
+      dryRun: Boolean(dryRun),
+      ...(batchLimit ? { batchLimit } : {}),
+    },
+    options
+  );
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      errorKind: res.errorKind,
+      message: res.message,
+    };
+  }
+
+  return {
+    ok: true,
+    configured: res.data.configured,
+    dryRun: res.data.dryRun,
+    mutated: res.data.mutated,
+    legacyCount: res.data.legacyCount,
+    alreadyInV2Count: res.data.alreadyInV2Count,
+    toMigrateCount: res.data.toMigrateCount,
+    migratedCount: res.data.migratedCount,
+    skippedCorruptCount: res.data.skippedCorruptCount,
+    resellerIndexedCount: res.data.resellerIndexedCount,
+    evaluatedAt: res.data.evaluatedAt,
+    message:
+      res.data.message ||
+      (dryRun
+        ? 'Simulasi (dry-run) migrasi Registry V2 selesai.'
+        : 'Penerapan migrasi Registry V2 selesai.'),
+  };
+}
+
+/**
+ * Menjalankan analisis backfill diff L1–L4 secara read-only pada Redis.
+ */
+export async function runWorkspaceRetentionBackfillDiff(
+  pin: string,
+  params: { maxScanLimit?: number; maxScanIterations?: number } = {},
+  options?: AdminRequestOptions
+): Promise<AdminBackfillDiffResult> {
+  const cleanPin = (pin || '').trim();
+  if (!cleanPin) {
+    return {
+      ok: false,
+      errorsCount: 0,
+      errorKind: 'unauthorized',
+      message: 'PIN Admin wajib diisi.',
+    };
+  }
+
+  const res = await postAdminPortal<{
+    ok: boolean;
+    readOnly?: boolean;
+    dryRun?: boolean;
+    mutated?: boolean;
+    evaluatedAt?: string;
+    summary?: AdminBackfillDiffSummary;
+    errors?: unknown[];
+    message?: string;
+  }>(
+    cleanPin,
+    {
+      action: 'run_workspace_retention_backfill_diff',
+      ...(params.maxScanLimit ? { maxScanLimit: params.maxScanLimit } : {}),
+      ...(params.maxScanIterations ? { maxScanIterations: params.maxScanIterations } : {}),
+    },
+    options
+  );
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      errorsCount: 0,
+      errorKind: res.errorKind,
+      message: res.message,
+    };
+  }
+
+  return {
+    ok: true,
+    readOnly: res.data.readOnly,
+    dryRun: res.data.dryRun,
+    mutated: res.data.mutated,
+    evaluatedAt: res.data.evaluatedAt,
+    summary: res.data.summary,
+    errorsCount: Array.isArray(res.data.errors) ? res.data.errors.length : 0,
+    message: res.data.message || 'Analisis Backfill Diff L1–L4 (read-only) selesai.',
+  };
+}
+
+/**
+ * Membaca daftar jurnal pembersihan workspace yang masih berstatus in_progress.
+ */
+export async function listCleanupJournals(
+  pin: string,
+  options?: AdminRequestOptions
+): Promise<AdminCleanupJournalsResult> {
+  const cleanPin = (pin || '').trim();
+  if (!cleanPin) {
+    return {
+      ok: false,
+      journals: [],
+      errorKind: 'unauthorized',
+      message: 'PIN Admin wajib diisi.',
+    };
+  }
+
+  const res = await postAdminPortal<{
+    ok: boolean;
+    journals?: AdminCleanupJournalSummary[];
+    message?: string;
+  }>(cleanPin, { action: 'list_cleanup_journals' }, options);
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      journals: [],
+      errorKind: res.errorKind,
+      message: res.message,
+    };
+  }
+
+  return {
+    ok: true,
+    journals: Array.isArray(res.data.journals) ? res.data.journals : [],
+    message: res.data.message || 'Daftar jurnal cleanup berhasil dimuat.',
+  };
+}
+
+/**
+ * Memeriksa/melanjutkan jurnal cleanup tertunda (patuh terhadap kill-switch WORKSPACE_CLEANUP_ENABLED).
+ */
+export async function resumeWorkspaceCleanupJournal(
+  pin: string,
+  batchLimit?: number,
+  options?: AdminRequestOptions
+): Promise<AdminResumeCleanupResult> {
+  const cleanPin = (pin || '').trim();
+  if (!cleanPin) {
+    return {
+      ok: false,
+      errorKind: 'unauthorized',
+      message: 'PIN Admin wajib diisi.',
+    };
+  }
+
+  const res = await postAdminPortal<{
+    ok: boolean;
+    skipped?: boolean;
+    reason?: string;
+    resumedCount?: number;
+    completedCount?: number;
+    remainingCount?: number;
+    message?: string;
+  }>(
+    cleanPin,
+    {
+      action: 'resume_workspace_cleanup_journal',
+      ...(batchLimit ? { batchLimit } : {}),
+    },
+    options
+  );
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      errorKind: res.errorKind,
+      message: res.message,
+    };
+  }
+
+  return {
+    ok: true,
+    skipped: res.data.skipped,
+    reason: res.data.reason,
+    resumedCount: res.data.resumedCount,
+    completedCount: res.data.completedCount,
+    remainingCount: res.data.remainingCount,
+    message:
+      res.data.message ||
+      (res.data.skipped
+        ? `Resume cleanup dilewati dengan aman (${res.data.reason || 'DISABLED'}).`
+        : 'Pemeriksaan resume cleanup selesai.'),
+  };
+}

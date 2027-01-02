@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createPartitionedMockState, executePartitionedMockCommand } from './helpers/upstashPartitionedMock';
 
 // @ts-expect-error serverless JS module
 import activateLicenseHandler, {
@@ -96,6 +97,7 @@ async function invokeHandler(
 class Task145IUpstashSim {
   kv = new Map<string, string>();
   zsets = new Map<string, Map<string, number>>();
+  partState = createPartitionedMockState(this.kv, this.zsets);
   fenceKeysSeen: string[] = [];
   lockKeysSeen: string[] = [];
   fencedWritesSeen = 0;
@@ -151,8 +153,20 @@ class Task145IUpstashSim {
     if (init?.method === 'POST' && init.body) {
       const cmd = JSON.parse(String(init.body)) as unknown[];
       const op = String(cmd[0] || '').toUpperCase();
+      if (['HGET', 'HSET', 'HMGET', 'HGETALL', 'SADD', 'SREM', 'SMEMBERS', 'ZREVRANGE', 'ZCARD'].includes(op)) {
+        if (this.forceFailOnGetRegistry && (op === 'HGET' || op === 'HMGET' || op === 'HGETALL' || op === 'ZREVRANGE')) {
+          return new Response(JSON.stringify({ error: 'simulated redis get outage' }), { status: 503 });
+        }
+        const pRes = executePartitionedMockCommand(this.partState, cmd);
+        return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+      }
       if (op === 'EVAL') {
         const script = String(cmd[1] || '');
+        if (script.includes('ASESMERDEKA_UPSERT_PARTITIONED_REGISTRY_V2')) {
+          this.registryLuaCalls += 1;
+          const pRes = executePartitionedMockCommand(this.partState, cmd);
+          return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+        }
         const numKeys = Number(cmd[2] || 0);
         const keys = cmd.slice(3, 3 + numKeys).map(String);
         const args = cmd.slice(3 + numKeys).map((v) => String(v ?? ''));
@@ -421,11 +435,12 @@ describe('Task 14.5I — Data Integrity, Fail-Closed Redis, Atomic Seat Fencing 
     const createdCode = createdList[0].code;
     expect(sim.registryLuaCalls).toBeGreaterThanOrEqual(1);
 
+    const v2Hash = sim.partState.hashes.get('asesmerdeka:admin:license_registry:v2:items');
+    expect(v2Hash?.has(createdCode)).toBe(true);
     const regAfterCreate = JSON.parse(sim.kv.get(REGISTRY_REDIS_KEY) || '[]') as Array<{
       code: string;
     }>;
     expect(regAfterCreate.some((r) => r.code === unrelatedCode)).toBe(true);
-    expect(regAfterCreate.some((r) => r.code === createdCode)).toBe(true);
 
     // Activate seat first
     const actRes = await invokeHandler(activateLicenseHandler, {

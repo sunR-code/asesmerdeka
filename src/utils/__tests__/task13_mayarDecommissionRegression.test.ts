@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createPartitionedMockState, executePartitionedMockCommand } from './helpers/upstashPartitionedMock';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import fs from 'node:fs';
@@ -148,6 +149,7 @@ async function invokeHandler(
 
 class SimpleRedisKV {
   kv = new Map<string, string>();
+  partState = createPartitionedMockState(this.kv);
   writes: string[] = [];
 
   async handleFetch(url: string, init?: RequestInit): Promise<Response> {
@@ -204,8 +206,16 @@ class SimpleRedisKV {
       const deleted = this.kv.delete(String(cmd[1] || '')) ? 1 : 0;
       return new Response(JSON.stringify({ result: deleted }), { status: 200 });
     }
+    if (['HGET', 'HSET', 'HMGET', 'HGETALL', 'SADD', 'SREM', 'SMEMBERS', 'ZREVRANGE', 'ZCARD'].includes(op)) {
+      const pRes = executePartitionedMockCommand(this.partState, cmd);
+      return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+    }
     if (op === 'EVAL') {
       const script = String(cmd[1] || '');
+      if (script.includes('ASESMERDEKA_UPSERT_PARTITIONED_REGISTRY_V2')) {
+        const pRes = executePartitionedMockCommand(this.partState, cmd);
+        return new Response(JSON.stringify({ result: pRes.result }), { status: 200 });
+      }
       const numKeys = Number(cmd[2] || 0);
       const keys = cmd.slice(3, 3 + numKeys).map(String);
       const args = cmd.slice(3 + numKeys).map(String);

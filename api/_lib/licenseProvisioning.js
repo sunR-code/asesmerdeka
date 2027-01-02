@@ -2,9 +2,7 @@ import crypto from 'node:crypto';
 import {
   getRedisCredentials,
   assertRedisConfiguredForProduction,
-  RedisUnavailableError,
   evalRedisScript,
-  LUA_UPSERT_ADMIN_REGISTRY_SCRIPT,
   saveSeatRecordToRedis,
   saveResellerPaymentRefRecord,
   localLicenseRegistryStore,
@@ -29,8 +27,7 @@ import {
   saveLynkMessageRecord,
 } from './lynkidWebhook.js';
 import { sendLicenseActivationEmail } from './emailDelivery.js';
-
-const REGISTRY_REDIS_KEY = 'asesmerdeka:admin:license_registry:v1';
+import { upsertPartitionedRegistryEntry } from './licenseRegistryStore.js';
 
 export function validateProvisioningEnvironmentContext() {
   const runtimeEnv = resolveLicenseRuntimeEnvironment();
@@ -99,24 +96,16 @@ export async function upsertAdminRegistryEntryForWebhook(entry) {
     return;
   }
 
-  const evalRes = await evalRedisScript(
-    LUA_UPSERT_ADMIN_REGISTRY_SCRIPT,
-    [REGISTRY_REDIS_KEY],
-    [
-      JSON.stringify({
-        code: normalizedEntry.code,
-        updatedAt: normalizedEntry.updatedAt,
-        replaceEntry: normalizedEntry,
-      }),
-    ]
-  );
-  const tag = Array.isArray(evalRes.result) ? evalRes.result[0] : '';
-  if (tag !== 'OK') {
-    throw new RedisUnavailableError(
-      'Gagal memperbarui registri lisensi secara atomik di Redis.',
-      'REDIS_REGISTRY_WRITE_FAILED'
-    );
-  }
+  await upsertPartitionedRegistryEntry({
+    creds: getRedisCredentials(),
+    evalScriptFn: evalRedisScript,
+    patch: {
+      code: normalizedEntry.code,
+      updatedAt: normalizedEntry.updatedAt,
+      replaceEntry: normalizedEntry,
+    },
+    localStore: localLicenseRegistryStore,
+  });
 }
 
 export async function provisionDirectLicenseForLynkOrder({

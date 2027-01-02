@@ -207,6 +207,29 @@ function installFakeRedisBackedByLocalStore(store: Map<string, unknown>, delegat
           const numKeys = Number(cmd[2] || 1);
           const key = String(cmd[3] || '');
           const args = cmd.slice(3 + numKeys).map((v) => String(v ?? ''));
+          if (script.includes('ASESMERDEKA_ACQUIRE_MULTI_LOCK_V1')) {
+            const nLocks = Number(args[0] || 0);
+            const owner = String(args[1] || '');
+            const fenceKey = String(cmd[3 + nLocks] || '');
+            for (let i = 0; i < nLocks; i += 1) {
+              if (store.has(String(cmd[3 + i]))) {
+                return { ok: true, status: 200, json: async () => ({ result: ['BUSY', String(cmd[3 + i])] }) } as Response;
+              }
+            }
+            for (let i = 0; i < nLocks; i += 1) store.set(String(cmd[3 + i]), owner);
+            const nf = (Number(store.get(fenceKey) || 0) || 0) + 1;
+            store.set(fenceKey, String(nf));
+            return { ok: true, status: 200, json: async () => ({ result: ['ACQUIRED', String(nf)] }) } as Response;
+          }
+          if (script.includes('ASESMERDEKA_RELEASE_MULTI_LOCK_V1')) {
+            const owner = String(args[0] || '');
+            let rel = 0;
+            for (let i = 0; i < numKeys; i += 1) {
+              const lk = String(cmd[3 + i]);
+              if (store.get(lk) === owner) { store.delete(lk); rel += 1; }
+            }
+            return { ok: true, status: 200, json: async () => ({ result: rel }) } as Response;
+          }
           if (script.includes('ASESMERDEKA_RATE_LIMIT_V1')) {
             return { ok: true, status: 200, json: async () => ({ result: [0, -1] }) } as Response;
           }

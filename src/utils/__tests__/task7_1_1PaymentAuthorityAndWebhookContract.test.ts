@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createPartitionedMockState, executePartitionedMockCommand } from './helpers/upstashPartitionedMock';
 
 class LocalStorageMock {
   private store = new Map<string, string>();
@@ -341,6 +342,7 @@ function executeAtomicLuaMock(
 
 function createIsolatedRedisAndApiFetchMock(redisKV: Map<string, string>) {
   const lockExpiry = new Map<string, { owner: string; fence: number; expiresAt: number }>();
+  const partState = createPartitionedMockState(redisKV);
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const urlStr = String(input);
     if (urlStr.startsWith(REDIS_URL)) {
@@ -356,8 +358,17 @@ function createIsolatedRedisAndApiFetchMock(redisKV: Map<string, string>) {
       const pathPart = urlStr.slice(REDIS_URL.length);
       if ((pathPart === '' || pathPart === '/') && init?.method === 'POST' && init?.body) {
         const cmd = JSON.parse(String(init.body)) as string[];
-        if (cmd[0] === 'EVAL') {
+        const op = String(cmd[0] || '').toUpperCase();
+        if (['HGET', 'HSET', 'HMGET', 'HGETALL', 'SADD', 'SREM', 'SMEMBERS', 'ZREVRANGE', 'ZCARD'].includes(op)) {
+          const pRes = executePartitionedMockCommand(partState, cmd);
+          return { ok: true, status: 200, json: async () => ({ result: pRes.result }) } as Response;
+        }
+        if (op === 'EVAL') {
           const script = cmd[1];
+          if (script.includes('ASESMERDEKA_UPSERT_PARTITIONED_REGISTRY_V2')) {
+            const pRes = executePartitionedMockCommand(partState, cmd);
+            return { ok: true, status: 200, json: async () => ({ result: pRes.result }) } as Response;
+          }
           const numKeys = Number(cmd[2] || 0);
           const keys = cmd.slice(3, 3 + numKeys);
           const args = cmd.slice(3 + numKeys);
