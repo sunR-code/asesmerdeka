@@ -691,19 +691,29 @@ describe('Task 14.5 — Two-Package Reset & One-Time Unlimited Reseller Entitlem
         onUpdateQuota: () => {},
       })
     );
-    expect((pricingHtml.match(/data-testid="license-plan-card-/g) || [])).toHaveLength(2);
-    expect(pricingHtml).toContain('AsesMerdeka Personal');
-    expect(pricingHtml).toContain('Rp149.000');
-    expect(pricingHtml).toContain('Lisensi Pribadi Guru');
-    expect(pricingHtml).toContain('AsesMerdeka Mitra');
-    expect(pricingHtml).toContain('Rp999.000');
-    expect(pricingHtml).toContain('Program Mitra');
-    expect(pricingHtml).toContain('bukan deposit atau saldo');
+    expect((pricingHtml.match(/data-testid="license-plan-card-/g) || [])).toHaveLength(0);
     expect(pricingHtml).not.toContain('Rp 99.000');
     expect(pricingHtml).not.toContain('Rp 749.000');
     expect(pricingHtml).not.toContain('Rp 199.000');
     expect(pricingHtml).not.toContain('Rp 1.499.000');
     expect(pricingHtml.toLowerCase()).not.toContain('mayar');
+
+    const mitraUpgradeHtml = renderToStaticMarkup(
+      React.createElement(LicenseModal, {
+        isOpen: true,
+        onClose: () => {},
+        quota: makeQuota(),
+        onUpdateQuota: () => {},
+        initialWhatsAppModalPlanId: 'reseller_one_time',
+      })
+    );
+    expect(mitraUpgradeHtml).toContain('AsesMerdeka Mitra');
+    expect(mitraUpgradeHtml).toContain('Rp999.000');
+    expect(mitraUpgradeHtml).toContain('Program Mitra');
+    expect(mitraUpgradeHtml).toContain('bukan deposit atau saldo');
+    expect(mitraUpgradeHtml).not.toContain('Rp 99.000');
+    expect(mitraUpgradeHtml).not.toContain('Rp 749.000');
+    expect(mitraUpgradeHtml.toLowerCase()).not.toContain('mayar');
 
     // panduan.html tidak menampilkan harga paket lama di luar Rp149.000 / Rp999.000
     const panduanHtml = fs.readFileSync(path.join(process.cwd(), 'public', 'panduan.html'), 'utf8');

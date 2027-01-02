@@ -44,6 +44,7 @@ if (typeof (globalThis as unknown as { dispatchEvent?: unknown }).dispatchEvent 
 }
 
 import { LicenseModal } from '../../components/LicenseModal';
+import { LicenseLoginGate } from '../../components/LicenseLoginGate';
 import { AdminSettingsTab } from '../../components/admin/AdminSettingsTab';
 import type { UserQuota } from '../../types/assessment';
 import {
@@ -544,19 +545,18 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
     expect(waRegular).toMatch(/^https:\/\/wa\.me\/6282114625243\?text=/);
     expect(waReseller).toMatch(/^https:\/\/wa\.me\/6282114625243\?text=/);
 
-    const listHtml = renderToStaticMarkup(
-      React.createElement(LicenseModal, {
-        isOpen: true,
-        onClose: () => {},
+    const loginGateHtml = renderToStaticMarkup(
+      React.createElement(LicenseLoginGate, {
         quota: makeQuota(),
-        onUpdateQuota: () => {},
+        onAuthenticated: () => {},
+        onOpenPanduan: () => {},
+        onOpenPartnerPortal: () => {},
+        onOpenLegalModal: () => {},
       })
     );
-    expect(listHtml).toContain('AsesMerdeka Personal');
-    expect(listHtml).toContain('Rp149.000');
-    expect(listHtml).toContain('AsesMerdeka Mitra');
-    expect(listHtml).toContain('Rp999.000');
-    expect(listHtml).toContain('WhatsApp Admin resmi');
+    expect(loginGateHtml).toContain('data-testid="login-buy-personal-link"');
+    expect(loginGateHtml).toContain('data-testid="login-buy-mitra-link"');
+    expect(loginGateHtml.toLowerCase()).not.toContain('mayar');
 
     const waModalHtml = renderToStaticMarkup(
       React.createElement(LicenseModal, {
@@ -567,8 +567,11 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
         initialWhatsAppModalPlanId: 'reseller_one_time',
       })
     );
+    expect(waModalHtml).toContain('AsesMerdeka Mitra');
+    expect(waModalHtml).toContain('Rp999.000');
     expect(waModalHtml).toContain('Pembelian Online Sementara Belum Tersedia');
     expect(waModalHtml).toContain('Hubungi Admin via WhatsApp');
+    expect(waModalHtml.toLowerCase()).not.toContain('mayar');
   });
 
   it('5. Aktivasi lisensi Guru/Sekolah, generic Payment Order, & isolasi environment Staging/Production tetap berjalan normal', async () => {

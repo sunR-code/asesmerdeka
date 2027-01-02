@@ -40,6 +40,7 @@ if (typeof (globalThis as unknown as { window?: unknown }).window === 'undefined
 }
 
 import { LicenseModal } from '../../components/LicenseModal';
+import { LicenseLoginGate } from '../../components/LicenseLoginGate';
 import { TopHeader } from '../../components/layout/TopHeader';
 import { HelpFeedbackModal } from '../../components/HelpFeedbackModal';
 import { TeacherGuideView } from '../../components/TeacherGuideView';
@@ -117,18 +118,11 @@ describe('Task 9.3 — Pre-Launch UX Refinement (License Packages, WhatsApp Purc
       })
     );
 
-    // Tepat dua paket utama tampil dengan harga dan label final
-    expect(html).toContain('AsesMerdeka Personal');
-    expect(html).toContain('Rp149.000');
-    expect(html).toContain('Lisensi Pribadi Guru');
-    expect(html).toContain('AsesMerdeka Mitra');
-    expect(html).toContain('Rp999.000');
-    expect(html).toContain('Program Mitra');
-    expect(html).toContain('bukan deposit atau saldo');
-
-    // Harga lama dan paket lama tidak tampil di UI publik
-    expect(html).toContain('aria-label="Pilih Paket &amp; Aktivasi Lisensi AsesMerdeka"');
+    // Fase 7: 2 kartu paket besar dihapus dari LicenseModal; form aktivasi tetap bersih
+    expect((html.match(/data-testid="license-plan-card-/g) || [])).toHaveLength(0);
+    expect(html).toContain('aria-label="Aktivasi Lisensi AsesMerdeka"');
     expect(html).toContain('aria-label="Tutup jendela lisensi"');
+    expect(html).not.toContain('Pilih Paket &amp; Aktivasi Lisensi AsesMerdeka');
     expect(html).not.toContain('Pembelian Sekali Beli &amp; Aktivasi Lisensi Guru PRO');
     expect(html).not.toContain('Lisensi Guru Mandiri');
     expect(html).not.toContain('Lisensi Kolektif Sekolah');
@@ -137,6 +131,29 @@ describe('Task 9.3 — Pre-Launch UX Refinement (License Packages, WhatsApp Purc
     expect(html).not.toContain('Rp 199.000');
     expect(html).not.toContain('Rp 1.499.000');
     expect(html).not.toContain('Gemini Pro Enterprise');
+
+    const activePersonalHtml = renderToStaticMarkup(
+      React.createElement(LicenseModal, {
+        isOpen: true,
+        onClose: () => {},
+        quota: makeQuota({ tier: 'guru', licenseKey: 'ASM-RG26-TEST-9300-AAAA' }),
+        onUpdateQuota: () => {},
+      })
+    );
+    expect(activePersonalHtml).toContain('data-testid="btn-license-modal-upgrade-mitra"');
+    expect(activePersonalHtml).toContain('Upgrade ke Mitra');
+
+    const loginGateHtml = renderToStaticMarkup(
+      React.createElement(LicenseLoginGate, {
+        quota: makeQuota(),
+        onAuthenticated: () => {},
+        onOpenPanduan: () => {},
+        onOpenPartnerPortal: () => {},
+        onOpenLegalModal: () => {},
+      })
+    );
+    expect(loginGateHtml).toContain('data-testid="login-buy-personal-link"');
+    expect(loginGateHtml).toContain('data-testid="login-buy-mitra-link"');
 
     // Arsip & kompatibilitas lisensi terdahulu tetap dipertahankan read-only
     expect(ONE_TIME_PLANS.regular_annual.price).toBe(149000);

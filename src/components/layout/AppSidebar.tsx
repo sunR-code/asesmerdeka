@@ -62,6 +62,7 @@ interface AppSidebarProps {
   onOpenClassModal: () => void;
   onOpenSchoolModal: () => void;
   onOpenLicenseModal: () => void;
+  onOpenUpgradeMitra?: () => void;
   onOpenGuideModal?: () => void;
   onOpenHelpModal?: () => void;
   isMobileOpen?: boolean;
@@ -78,6 +79,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
   onOpenClassModal,
   onOpenSchoolModal,
   onOpenLicenseModal,
+  onOpenUpgradeMitra,
   onOpenGuideModal,
   onOpenHelpModal,
   isMobileOpen = false,
@@ -214,6 +216,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
   };
 
   const isUnlocked = isLicensed(quota.tier);
+  const canUpgradeToMitra = isUnlocked && !quota.resellerRights && quota.tier !== 'reseller';
   const badgeLabel = getTierBadgeLabel(quota.tier);
   const tierTitle = getTierDisplayName(quota.tier);
   const semesterNum = schoolProfile.semester.startsWith('2') ? '2' : '1';
@@ -502,7 +505,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
               }}
             >
               <span style={{ fontSize: 12, fontWeight: 600, color: '#172033' }}>
-                {isUnlocked ? tierTitle : 'Mode Pratinjau'}
+                {isUnlocked ? tierTitle : 'Belum Aktivasi'}
               </span>
               <span
                 style={{
@@ -527,7 +530,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
                 ? quota.maxCredits >= 999999 || quota.remainingCredits >= 999999
                   ? 'Akses Fitur & Ekspor Penuh Aktif'
                   : `Kuota AI: ${quota.remainingCredits} / ${quota.maxCredits}`
-                : 'Ekspor Word & ZIP terkunci'}
+                : 'Masuk dengan kode lisensi aktif'}
             </div>
 
             <button
@@ -548,6 +551,36 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
               <Key size={12} />
               <span>{isUnlocked ? 'Kelola lisensi' : 'Aktivasi lisensi'}</span>
             </button>
+
+            {canUpgradeToMitra && onOpenUpgradeMitra && (
+              <button
+                type="button"
+                data-testid="sidebar-upgrade-mitra-btn"
+                onClick={() => {
+                  onOpenUpgradeMitra();
+                  if (onCloseMobile) onCloseMobile();
+                }}
+                style={{
+                  width: '100%',
+                  marginTop: 6,
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  padding: '5px 10px',
+                  borderRadius: 7,
+                  border: '1px solid #a7f3d0',
+                  background: '#ecfdf5',
+                  color: '#047857',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 5,
+                }}
+              >
+                <Sparkles size={12} aria-hidden="true" />
+                <span>Upgrade ke Mitra</span>
+              </button>
+            )}
           </div>
 
           <button

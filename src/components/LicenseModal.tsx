@@ -12,7 +12,6 @@ import {
   ExternalLink,
   Lock,
   MessageCircle,
-  Users,
   ArrowLeft,
   Info,
   LogOut,
@@ -24,15 +23,11 @@ import { LegalDocumentsModal } from './LegalDocumentsModal';
 import type { LegalDocumentTabId } from '../data/legalDocuments';
 import { exportBackupDataJson } from '../utils/schoolProfileStorage';
 import {
-  activateLicense,
   deactivateLicenseOnThisDevice,
   saveGeminiKey,
   getSavedGeminiKey,
   getConfiguredIndividuMaxDevices,
   getLicenseSeatStatus,
-  getCloudSeatTrackerUrl,
-  verifyAndClaimSeatOnline,
-  verifyLicenseOnline,
   isLicensed,
   getTierDisplayName,
   getTierBadgeLabel,
@@ -42,13 +37,13 @@ import {
 } from '../utils/licenseManager';
 import {
   ONE_TIME_PLANS,
-  PUBLIC_VISIBLE_PLAN_IDS,
   buildAdminWhatsAppPurchaseUrl,
   getLynkCheckoutUrl,
   requestLynkOrderClaimOtp,
   verifyLynkOrderClaimOtp,
   type OneTimePlanId,
 } from '../utils/paymentGateway';
+import { executeLicenseActivationFlow } from '../utils/licenseActivationFlow';
 import {
   getSavedTeacherSyncPin,
   saveTeacherSyncPin,
@@ -136,6 +131,7 @@ interface LicenseModalProps {
   initialWhatsAppModalPlanId?: OneTimePlanId | null;
   onOpenLegalModal?: (tab: LegalDocumentTabId) => void;
   onOpenPartnerPortal?: () => void;
+  onLoggedOut?: (message: string) => void;
 }
 
 export const LicenseModal: React.FC<LicenseModalProps> = ({
@@ -147,6 +143,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   initialWhatsAppModalPlanId = null,
   onOpenLegalModal,
   onOpenPartnerPortal,
+  onLoggedOut,
 }) => {
   const [licenseInput, setLicenseInput] = useState('');
   const [teacherPinInput, setTeacherPinInput] = useState(() => getSavedTeacherSyncPin());
@@ -191,7 +188,6 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   const [confirmLogoutDevice, setConfirmLogoutDevice] = useState(false);
   const [showOptionalIndividualPinInput, setShowOptionalIndividualPinInput] = useState(false);
 
-  const [selectedPlanId, setSelectedPlanId] = useState<OneTimePlanId>('regular_annual');
   const [whatsAppModalPlanId, setWhatsAppModalPlanId] = useState<OneTimePlanId | null>(
     initialWhatsAppModalPlanId
   );
@@ -306,6 +302,12 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   }, [isOpen, quota.licenseKey]);
 
   useEffect(() => {
+    if (isOpen) {
+      setWhatsAppModalPlanId(initialWhatsAppModalPlanId);
+    }
+  }, [isOpen, initialWhatsAppModalPlanId]);
+
+  useEffect(() => {
     if (!isOpen) {
       setWhatsAppModalPlanId(null);
       setConfirmLogoutDevice(false);
@@ -357,9 +359,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
 
   const isUnlocked = isLicensed(quota.tier);
   const isPro = isUnlocked;
-  const safeSelectedPlanId: OneTimePlanId = PUBLIC_VISIBLE_PLAN_IDS.includes(selectedPlanId)
-    ? selectedPlanId
-    : 'regular_annual';
+  const canUpgradeToMitra = isUnlocked && !quota.resellerRights && quota.tier !== 'reseller';
   const activeSeatInfo = isUnlocked && quota.licenseKey ? getLicenseSeatStatus(quota.licenseKey) : null;
   const lastLicenseStatus = !isUnlocked ? getLastLicenseStatusMetadata() : null;
   const tierName = getTierDisplayName(quota.tier);
@@ -418,13 +418,6 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
     }
   };
 
-  const handleOpenPurchaseFlow = (planId: OneTimePlanId) => {
-    setStatusMessage(null);
-    setSelectedPlanId(planId);
-    // Arahkan calon pembeli ke modal informasi pembelian manual via WhatsApp Admin.
-    setWhatsAppModalPlanId(planId);
-  };
-
   const handleActivate = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = licenseInput.trim();
@@ -441,128 +434,42 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
 
     setIsActivating(true);
     try {
-      const isSchoolLicenseKey = isSchoolCollectiveLicenseCode(trimmed);
-      const cleanTeacherPin = teacherPinInput.trim();
-      if (isSchoolLicenseKey && cleanTeacherPin.length < 2) {
-        setStatusMessage({
-          text: 'Lisensi Kolektif Sekolah (25 Guru) mewajibkan Nama Singkat / PIN Pribadi Guru minimal 2 karakter agar kursi (maks. 2 perangkat per guru) tidak bentrok dengan guru lain.',
-          isError: true,
-        });
-        return;
-      }
-
-      // 1. Verifikasi kode lisensi ke server Registry AsesMerdeka & klaim seat (Biasa/Reseller/Pelanggan 2 perangkat / Sekolah 25 Guru)
-      const licenseVerify = await verifyLicenseOnline(
-        trimmed,
-        quota.deviceId,
-        isSchoolLicenseKey ? cleanTeacherPin : undefined
-      );
-      if (!licenseVerify.valid) {
-        setStatusMessage({
-          text:
-            licenseVerify.message ||
-            'Kode lisensi tidak valid. Pastikan Anda memasukkan kode lisensi resmi dari Admin AsesMerdeka.',
-          isError: true,
-        });
-        return;
-      }
-
-      // 2. Jika Cloud Seat Tracker URL diaktifkan, verifikasi kuota kursi perangkat lintas internet terlebih dahulu
-      if (getCloudSeatTrackerUrl()) {
-        const onlineCheck = await verifyAndClaimSeatOnline(trimmed, quota.deviceId);
-        if (!onlineCheck.allowed) {
-          setStatusMessage({
-            text:
-              onlineCheck.message ||
-              `Aktivasi Ditolak! Kode lisensi ini sudah mencapai batas maksimal perangkat (${onlineCheck.usedSeats}/${onlineCheck.maxSeats}).`,
-            isError: true,
-          });
-          return;
-        }
-      }
-
-      const res = activateLicense(trimmed, {
-        teacherPin: isSchoolLicenseKey ? cleanTeacherPin : undefined,
-        expiresAt: licenseVerify.expiresAt,
-        tier: licenseVerify.tier,
-        entitlementType: licenseVerify.entitlementType,
-        resellerRights: licenseVerify.resellerRights,
-        resellerId: licenseVerify.resellerId,
-        resellerStatus: licenseVerify.resellerStatus,
-        resellerOwnerId: licenseVerify.resellerOwnerId,
+      const flowRes = await executeLicenseActivationFlow({
+        licenseCode: trimmed,
+        teacherPin: teacherPinInput,
+        deviceId: quota.deviceId,
+        onAdminShortcut: onClose,
       });
-      if (res.success) {
-        onUpdateQuota(res.quota);
-        setLicenseInput('');
-        setShowChangeLicense(false);
-        setConfirmLogoutDevice(false);
-        if (teacherPinInput.trim()) {
-          saveTeacherSyncPin(teacherPinInput.trim());
-        }
 
-        // 3. Otomatis cek apakah ada riwayat pengisian dari perangkat sebelumnya (misal dari HP ke Laptop)
-        const pullRes = await pullWorkspaceFromCloud(trimmed, teacherPinInput.trim());
-        refreshCloudSyncSnapshot();
-        if (pullRes.ok && pullRes.found && pullRes.restoredCount > 0) {
-          setStatusMessage({
-            text: `${res.message} ${pullRes.message}`,
-            isError: false,
-          });
-          if (onRestoredFromCloud) {
-            onRestoredFromCloud();
-          }
-        } else if (pullRes.pinReverificationRequired) {
-          setStatusMessage({
-            text: `${res.message} ${pullRes.message} Selesaikan verifikasi PIN pada panel pemulihan di bawah (lisensi Anda tetap aktif).`,
-            isError: true,
-          });
-        } else if (!pullRes.ok) {
-          if (pullRes.statusCode === 403) {
-            setShowOptionalIndividualPinInput(true);
-          }
-          setStatusMessage({
-            text: `${res.message} (${pullRes.message})`,
-            isError: true,
-          });
-        } else {
-          // Hanya unggah data awal jika Cloud memang belum memiliki riwayat (pullRes.ok && !pullRes.found)
-          const pushRes = await pushWorkspaceToCloud(trimmed, teacherPinInput.trim());
-          refreshCloudSyncSnapshot();
-          if (pushRes.statusCode === 403) {
-            setShowOptionalIndividualPinInput(true);
-          }
-          if (pushRes.conflict) {
-            setStatusMessage({
-              text: `${res.message} Konflik sinkronisasi terdeteksi! Silakan pilih strategi penggabungan pada Panel Resolusi Konflik di bawah.`,
-              isError: true,
-            });
-          } else if (pushRes.pinReverificationRequired) {
-            setStatusMessage({
-              text: `${res.message} ${pushRes.message} Selesaikan verifikasi PIN pada panel pemulihan di bawah (lisensi Anda tetap aktif).`,
-              isError: true,
-            });
-          } else if (pushRes.ok && pushRes.cloudConfigured === false) {
-            setStatusMessage({
-              text: `${res.message} Catatan: Layanan sinkronisasi cloud belum aktif pada server ini, sehingga data tersimpan aman di perangkat Anda.`,
-              isError: false,
-            });
-          } else if (pushRes.ok && pushRes.cloudConfigured) {
-            setStatusMessage({
-              text: `${res.message} Sinkronisasi Cloud antar perangkat (HP ↔ Laptop) kini aktif (Revisi #${pushRes.revision || 1})!`,
-              isError: false,
-            });
-          } else {
-            setStatusMessage({
-              text: `${res.message} (${pushRes.message})`,
-              isError: !pushRes.ok,
-            });
-          }
-        }
-      } else {
+      if (flowRes.handledAsAdminShortcut) {
+        setLicenseInput('');
+        setStatusMessage(null);
+        setWhatsAppModalPlanId(null);
+        return;
+      }
+
+      if (!flowRes.ok || !flowRes.quota) {
         setStatusMessage({
-          text: res.message,
+          text: flowRes.statusText,
           isError: true,
         });
+        return;
+      }
+
+      onUpdateQuota(flowRes.quota);
+      setLicenseInput('');
+      setShowChangeLicense(false);
+      setConfirmLogoutDevice(false);
+      refreshCloudSyncSnapshot();
+      if (flowRes.requiresPinInput) {
+        setShowOptionalIndividualPinInput(true);
+      }
+      setStatusMessage({
+        text: flowRes.statusText,
+        isError: flowRes.isError,
+      });
+      if (flowRes.restoredFromCloud && onRestoredFromCloud) {
+        onRestoredFromCloud();
       }
     } finally {
       setIsActivating(false);
@@ -639,7 +546,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
           ? quota.resellerRights
             ? 'Program AsesMerdeka Mitra Aktif'
             : `Lisensi ${tierName} Aktif`
-          : 'Pilih Paket & Aktivasi Lisensi AsesMerdeka'
+          : 'Aktivasi Lisensi AsesMerdeka'
       }
       className="modal-overlay"
       onClick={onClose}
@@ -681,14 +588,14 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                   ? quota.resellerRights
                     ? 'Program AsesMerdeka Mitra Aktif'
                     : `Lisensi ${tierName} Aktif`
-                  : 'Pilih Paket & Aktivasi Lisensi AsesMerdeka'}
+                  : 'Aktivasi Lisensi AsesMerdeka'}
               </h2>
               <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                 {isUnlocked
                   ? `Status: LISENSI ${badgeName} AKTIF • Kode: ${quota.licenseKey || 'RESMI'} (${
                       activeSeatInfo ? `${Math.max(1, activeSeatInfo.usedSeats)}/${activeSeatInfo.maxSeats}` : '1/1'
                     } ${quota.tier === 'sekolah' || quota.tier === 'sekolah_pro' ? 'Guru' : 'Perangkat'})`
-                  : 'Mode Pratinjau — Pilih paket AsesMerdeka Personal atau AsesMerdeka Mitra, atau masukkan kode lisensi aktif Anda'}
+                  : 'Masukkan kode lisensi resmi Anda untuk mengaktifkan akses penuh dan Sinkronisasi Cloud.'}
               </p>
             </div>
           </div>
@@ -751,7 +658,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               </div>
               <div>
                 {lastLicenseStatus.message ||
-                  'Aplikasi beralih ke Mode Pratinjau. Silakan aktivasi ulang atau perpanjang lisensi Anda.'}
+                  'Sesi lisensi telah berakhir. Silakan aktivasi ulang atau perpanjang lisensi Anda.'}
               </div>
               <div style={{ marginTop: 6, fontWeight: 700, color: '#065f46' }}>
                 Data lokal di perangkat ini tetap utuh 100%; cadangan Cloud disimpan maksimal 90 hari setelah masa aktif berakhir. Hubungi Admin atau mitra Anda untuk memperpanjang akses.
@@ -777,7 +684,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
           <div>
             <div style={{ fontSize: 10, color: 'var(--text-dim)', textTransform: 'uppercase', fontWeight: 700 }}>
               ID Perangkat Lisensi • Status:{' '}
-              {isUnlocked ? `LISENSI ${badgeName} AKTIF` : 'MODE PRATINJAU (BELUM AKTIVASI)'}
+              {isUnlocked ? `LISENSI ${badgeName} AKTIF` : 'BELUM AKTIVASI'}
             </div>
             <div style={{ fontSize: 12, fontWeight: 700, color: '#2563eb', fontFamily: 'monospace' }}>
               {quota.deviceId}
@@ -919,6 +826,31 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                         )}
                       </div>
                     </div>
+
+                    {canUpgradeToMitra && (
+                      <button
+                        type="button"
+                        data-testid="btn-license-modal-upgrade-mitra"
+                        onClick={() => setWhatsAppModalPlanId('reseller_one_time')}
+                        style={{
+                          background: '#ffffff',
+                          border: '1.5px solid #059669',
+                          color: '#047857',
+                          borderRadius: 9,
+                          padding: '7px 12px',
+                          fontSize: 12,
+                          fontWeight: 800,
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          flexShrink: 0,
+                        }}
+                      >
+                        <Sparkles size={13} aria-hidden="true" />
+                        <span>Upgrade ke Mitra</span>
+                      </button>
+                    )}
                   </div>
 
                   {/* Ringkasan Kode Lisensi & Kuota Perangkat */}
@@ -1901,8 +1833,8 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                     >
                       <Key size={13} />
                       {showChangeLicense
-                        ? 'Sembunyikan Opsi Ganti Kode / Lihat Paket'
-                        : 'Ganti Kode Lisensi / Lihat Paket'}
+                        ? 'Sembunyikan Form Ganti Kode'
+                        : 'Ganti Kode Lisensi'}
                     </button>
 
                     <button
@@ -1960,12 +1892,12 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                         lineHeight: 1.5,
                       }}
                     >
-                      <li>Peramban ini akan kembali ke <strong>Mode Pratinjau</strong>.</li>
+                      <li>Peramban ini akan keluar ke <strong>halaman login</strong> AsesMerdeka.</li>
                       <li>
                         Data sekolah, siswa, presensi, jurnal, nilai, dan bank soal lokal <strong>tetap aman</strong> (tidak dihapus).
                       </li>
                       <li>
-                        Demi kebijakan anti-berbagi, kuota perangkat pada server tetap tercatat; kode lisensi yang sama dapat diaktifkan kembali di perangkat ini kapan saja.
+                        Demi kebijakan anti-berbagi, kuota perangkat pada server tetap tercatat; kode lisensi yang sama dapat digunakan masuk kembali di perangkat ini kapan saja.
                       </li>
                     </ul>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
@@ -1984,14 +1916,19 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                           saveTeacherSyncPin('');
                           setTeacherPinInput('');
                           const previewQuota = deactivateLicenseOnThisDevice();
+                          const logoutMsg =
+                            'Anda telah keluar dari sesi lisensi di peramban ini. Data akademik lokal tetap aman dan tidak dihapus.';
                           onUpdateQuota(previewQuota);
                           setShowChangeLicense(false);
                           setConfirmLogoutDevice(false);
                           refreshCloudSyncSnapshot();
                           setStatusMessage({
-                            text: 'Lisensi berhasil dinonaktifkan pada peramban ini (Mode Pratinjau). Data akademik lokal tetap aman dan tidak dihapus.',
+                            text: logoutMsg,
                             isError: false,
                           });
+                          if (onLoggedOut) {
+                            onLoggedOut(logoutMsg);
+                          }
                         }}
                         className="btn btn-sm"
                         style={{
@@ -2002,7 +1939,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                           border: '1px solid #9f1239',
                         }}
                       >
-                        Ya, Keluar ke Mode Pratinjau
+                        Ya, Keluar ke Halaman Login
                       </button>
                     </div>
                   </div>
@@ -2010,216 +1947,9 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               </>
             )}
 
-            {/* TAMPILKAN PILIHAN 2 PAKET RESMI & FORM INPUT KODE HANYA JIKA BELUM AKTIVASI ATAU KLIK "GANTI KODE" */}
+            {/* FORM INPUT / GANTI KODE LISENSI (TANPA KARTU 2 PAKET BESAR) */}
             {(!isUnlocked || showChangeLicense) && (
               <>
-                {/* 1. Pilihan 2 Paket Resmi (AsesMerdeka Personal & AsesMerdeka Mitra) */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
-                  {PUBLIC_VISIBLE_PLAN_IDS.map((planKey) => {
-                    const plan = ONE_TIME_PLANS[planKey];
-                    const isSelected = safeSelectedPlanId === planKey;
-                    const isResellerPlan = planKey === 'reseller_one_time';
-
-                    let cardBorder = '1px solid var(--border-subtle)';
-                    let cardBg = '#ffffff';
-                    if (isSelected) {
-                      cardBorder = isResellerPlan ? '2px solid #059669' : '2px solid #2563eb';
-                      cardBg = isResellerPlan ? '#ecfdf5' : '#eff6ff';
-                    }
-
-                    return (
-                      <div
-                        key={plan.id}
-                        data-testid={`license-plan-card-${plan.id}`}
-                        onClick={() => setSelectedPlanId(plan.id)}
-                        style={{
-                          border: cardBorder,
-                          background: cardBg,
-                          padding: '16px',
-                          borderRadius: 'var(--radius-md)',
-                          cursor: 'pointer',
-                          position: 'relative',
-                          transition: 'all 0.15s ease',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          justifyContent: 'space-between',
-                          gap: 12,
-                        }}
-                      >
-                        <div>
-                          <span
-                            style={{
-                              fontSize: 10.5,
-                              fontWeight: 800,
-                              padding: '3px 9px',
-                              borderRadius: 99,
-                              background: isResellerPlan ? '#d1fae5' : '#dbeafe',
-                              color: isResellerPlan ? '#065f46' : '#1e40af',
-                              display: 'inline-block',
-                              marginBottom: 8,
-                            }}
-                          >
-                            {plan.label}
-                          </span>
-
-                          <div style={{ fontSize: 15, fontWeight: 800, color: 'var(--text-main)' }}>{plan.name}</div>
-
-                          <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, margin: '6px 0 4px', flexWrap: 'wrap' }}>
-                            <span
-                              style={{
-                                fontSize: 21,
-                                fontWeight: 900,
-                                color: isResellerPlan ? '#059669' : '#2563eb',
-                              }}
-                            >
-                              {plan.priceFormatted}
-                            </span>
-                            <span style={{ fontSize: 11, color: '#0f172a', fontWeight: 700 }}>
-                              • {isResellerPlan ? 'Sekali Bayar' : '12 Bulan (365 Hari)'}
-                            </span>
-                          </div>
-
-                          <p style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 8, lineHeight: 1.45 }}>
-                            {plan.subtitle}
-                          </p>
-
-                          <div
-                            style={{
-                              fontSize: 11.5,
-                              fontWeight: 700,
-                              color: isResellerPlan ? '#065f46' : '#1e3a8a',
-                              background: isResellerPlan ? '#ecfdf5' : '#f8fafc',
-                              border: `1px solid ${isResellerPlan ? '#a7f3d0' : '#e2e8f0'}`,
-                              borderRadius: 8,
-                              padding: '6px 10px',
-                              marginBottom: 10,
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: 6,
-                            }}
-                          >
-                            <Users size={13} style={{ flexShrink: 0 }} aria-hidden="true" />
-                            <span>{plan.targetAudience}</span>
-                          </div>
-
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11.5, color: '#334155' }}>
-                            {plan.features.map((feat, idx) => (
-                              <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
-                                <CheckCircle2
-                                  size={13}
-                                  color={isResellerPlan ? '#059669' : '#2563eb'}
-                                  style={{ marginTop: 2, flexShrink: 0 }}
-                                />
-                                <span>{feat}</span>
-                              </div>
-                            ))}
-                          </div>
-
-                          {plan.clarificationNote && (
-                            <div
-                              data-testid="reseller-non-deposit-clarification"
-                              style={{
-                                marginTop: 10,
-                                padding: '8px 10px',
-                                borderRadius: 8,
-                                background: '#ffffff',
-                                border: '1px solid #6ee7b7',
-                                color: '#065f46',
-                                fontSize: 11,
-                                fontWeight: 600,
-                                lineHeight: 1.45,
-                              }}
-                            >
-                              {plan.clarificationNote}{' '}
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  openLegalDocument('partner');
-                                }}
-                                style={{
-                                  background: 'none',
-                                  border: 'none',
-                                  padding: 0,
-                                  color: '#047857',
-                                  fontWeight: 800,
-                                  textDecoration: 'underline',
-                                  cursor: 'pointer',
-                                  fontSize: 11,
-                                }}
-                              >
-                                Lihat Ketentuan Program Mitra
-                              </button>
-                            </div>
-                          )}
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleOpenPurchaseFlow(plan.id);
-                          }}
-                          className={`btn ${isResellerPlan ? 'btn-success' : 'btn-primary'}`}
-                          style={{
-                            width: '100%',
-                            minHeight: 44,
-                            padding: '10px 14px',
-                            fontSize: 13,
-                            fontWeight: 800,
-                            whiteSpace: 'normal',
-                            lineHeight: 1.35,
-                            textAlign: 'center',
-                          }}
-                        >
-                          <MessageCircle size={15} style={{ flexShrink: 0 }} aria-hidden="true" />
-                          <span>
-                            {isResellerPlan
-                              ? `Gabung Program Mitra (${plan.priceFormatted})`
-                              : `Pilih ${plan.name} (${plan.priceFormatted})`}
-                          </span>
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {/* 2. Info Kanal Pemesanan & Tautan Dokumen Ketentuan */}
-                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', textAlign: 'center', lineHeight: 1.55 }}>
-                  <div>
-                    Pemesanan saat ini dilayani melalui WhatsApp Admin resmi. Dengan memesan atau mengaktifkan kode lisensi, Anda menyetujui ketentuan berikut:
-                  </div>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 10, flexWrap: 'wrap', marginTop: 4 }}>
-                    <button
-                      type="button"
-                      data-testid="license-legal-link-terms"
-                      onClick={() => openLegalDocument('terms')}
-                      style={{ background: 'none', border: 'none', padding: 0, color: '#1d4ed8', fontWeight: 700, textDecoration: 'underline', cursor: 'pointer', fontSize: 11.5 }}
-                    >
-                      Syarat &amp; Ketentuan
-                    </button>
-                    <span style={{ color: '#cbd5e1' }}>·</span>
-                    <button
-                      type="button"
-                      data-testid="license-legal-link-privacy"
-                      onClick={() => openLegalDocument('privacy')}
-                      style={{ background: 'none', border: 'none', padding: 0, color: '#1d4ed8', fontWeight: 700, textDecoration: 'underline', cursor: 'pointer', fontSize: 11.5 }}
-                    >
-                      Kebijakan Privasi
-                    </button>
-                    <span style={{ color: '#cbd5e1' }}>·</span>
-                    <button
-                      type="button"
-                      data-testid="license-legal-link-partner"
-                      onClick={() => openLegalDocument('partner')}
-                      style={{ background: 'none', border: 'none', padding: 0, color: '#047857', fontWeight: 700, textDecoration: 'underline', cursor: 'pointer', fontSize: 11.5 }}
-                    >
-                      Ketentuan Program Mitra
-                    </button>
-                  </div>
-                </div>
-
-                {/* 3. Kolom Aktivasi Kode Lisensi */}
                 <div
                   style={{
                     background: '#f8fafc',
@@ -2234,7 +1964,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                       <h3 style={{ fontSize: 13.5, fontWeight: 800, color: 'var(--text-main)' }}>
                         {isUnlocked
                           ? 'Ganti Kode Lisensi Resmi:'
-                          : 'Sudah Membayar / Punya Kode Lisensi? Masukkan Kode Lisensi:'}
+                          : 'Masukkan Kode Lisensi Resmi:'}
                       </h3>
                     </div>
                     <span
@@ -2446,6 +2176,47 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                     )}
                   </div>
                 </div>
+
+                {/* Tautan Dokumen Ketentuan */}
+                <div
+                  style={{
+                    fontSize: 11.5,
+                    color: 'var(--text-muted)',
+                    textAlign: 'center',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <button
+                    type="button"
+                    data-testid="license-legal-link-terms"
+                    onClick={() => openLegalDocument('terms')}
+                    style={{ background: 'none', border: 'none', padding: 0, color: '#1d4ed8', fontWeight: 700, textDecoration: 'underline', cursor: 'pointer', fontSize: 11.5 }}
+                  >
+                    Syarat &amp; Ketentuan
+                  </button>
+                  <span style={{ color: '#cbd5e1' }}>·</span>
+                  <button
+                    type="button"
+                    data-testid="license-legal-link-privacy"
+                    onClick={() => openLegalDocument('privacy')}
+                    style={{ background: 'none', border: 'none', padding: 0, color: '#1d4ed8', fontWeight: 700, textDecoration: 'underline', cursor: 'pointer', fontSize: 11.5 }}
+                  >
+                    Kebijakan Privasi
+                  </button>
+                  <span style={{ color: '#cbd5e1' }}>·</span>
+                  <button
+                    type="button"
+                    data-testid="license-legal-link-partner"
+                    onClick={() => openLegalDocument('partner')}
+                    style={{ background: 'none', border: 'none', padding: 0, color: '#047857', fontWeight: 700, textDecoration: 'underline', cursor: 'pointer', fontSize: 11.5 }}
+                  >
+                    Ketentuan Program Mitra
+                  </button>
+                </div>
               </>
             )}
           </div>
@@ -2501,7 +2272,13 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Pembelian Online Sementara Belum Tersedia"
+          aria-label={
+            whatsAppModalPlan.id === 'reseller_one_time' && isUnlocked
+              ? 'Upgrade ke AsesMerdeka Mitra'
+              : lynkCheckoutUrl
+              ? 'Lanjutkan Pembayaran Resmi'
+              : 'Pembelian Online Sementara Belum Tersedia'
+          }
           data-testid="whatsapp-purchase-modal"
           onClick={() => setWhatsAppModalPlanId(null)}
           style={{
@@ -2554,12 +2331,18 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                 </div>
                 <div>
                   <h3 style={{ fontSize: 17, fontWeight: 800, color: '#0f172a', margin: 0, lineHeight: 1.3 }}>
-                    {lynkCheckoutUrl
+                    {whatsAppModalPlan.id === 'reseller_one_time' && isUnlocked
+                      ? 'Upgrade ke AsesMerdeka Mitra'
+                      : lynkCheckoutUrl
                       ? 'Lanjutkan Pembayaran Resmi'
                       : 'Pembelian Online Sementara Belum Tersedia'}
                   </h3>
                   <p style={{ fontSize: 12, color: '#64748b', margin: '3px 0 0' }}>
-                    {lynkCheckoutUrl
+                    {whatsAppModalPlan.id === 'reseller_one_time' && isUnlocked
+                      ? lynkCheckoutUrl
+                        ? 'Aktivasi hak kemitraan sekali bayar melalui Lynk.id — data akademik lokal Anda tetap aman'
+                        : 'Pembayaran otomatis belum aktif — peningkatan status Mitra dibantu Admin resmi via WhatsApp'
+                      : lynkCheckoutUrl
                       ? 'Checkout aman melalui Lynk.id — kode lisensi dikirim otomatis ke email pembelian'
                       : 'Pemesanan & aktivasi lisensi dibantu langsung oleh Admin resmi AsesMerdeka'}
                   </p>
@@ -2601,24 +2384,41 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                 gap: 8,
               }}
             >
-              <p style={{ margin: 0 }}>Terima kasih atas minat Anda menggunakan AsesMerdeka.</p>
-              {lynkCheckoutUrl ? (
+              {whatsAppModalPlan.id === 'reseller_one_time' && isUnlocked ? (
                 <>
                   <p style={{ margin: 0 }}>
-                    Klik tombol <strong>Bayar Otomatis via Lynk.id</strong> di bawah ini dan pastikan mengisi <strong>Nama, Email aktif, dan Nomor WhatsApp</strong> saat checkout.
+                    Dengan <strong>AsesMerdeka Mitra</strong>, Anda memperoleh hak distribusi mandiri
+                    seumur hidup (sekali bayar, tanpa iuran bulanan) sekaligus integrasi webhook
+                    Lynk.id otomatis untuk pelanggan Anda.
                   </p>
                   <p style={{ margin: 0 }}>
-                    Kode lisensi akan dikirim otomatis ke email Anda setelah pembayaran terkonfirmasi, atau dapat diambil kembali lewat menu <strong>Klaim Pesanan Lynk.id</strong> di panel aktivasi.
+                    Setelah pembayaran selesai, kode Mitra (<code>ASM-RS26-...</code>) akan dikirim
+                    ke email Anda. Masuk ke menu <strong>Lisensi → Ganti Kode Lisensi</strong> untuk
+                    mengaktifkan status Mitra — data akademik lokal Anda tetap aman.
                   </p>
                 </>
               ) : (
                 <>
-                  <p style={{ margin: 0 }}>
-                    Saat ini pembayaran otomatis melalui website belum tersedia. Namun, Bapak/Ibu tetap dapat membeli lisensi AsesMerdeka dengan menghubungi Admin melalui WhatsApp.
-                  </p>
-                  <p style={{ margin: 0 }}>
-                    Admin akan membantu menjelaskan paket, proses pembelian, dan aktivasi lisensi.
-                  </p>
+                  <p style={{ margin: 0 }}>Terima kasih atas minat Anda menggunakan AsesMerdeka.</p>
+                  {lynkCheckoutUrl ? (
+                    <>
+                      <p style={{ margin: 0 }}>
+                        Klik tombol <strong>Bayar Otomatis via Lynk.id</strong> di bawah ini dan pastikan mengisi <strong>Nama, Email aktif, dan Nomor WhatsApp</strong> saat checkout.
+                      </p>
+                      <p style={{ margin: 0 }}>
+                        Kode lisensi akan dikirim otomatis ke email Anda setelah pembayaran terkonfirmasi, atau dapat diambil kembali lewat menu <strong>Klaim Pesanan Lynk.id</strong> di panel aktivasi.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p style={{ margin: 0 }}>
+                        Saat ini pembayaran otomatis melalui website belum tersedia. Namun, Bapak/Ibu tetap dapat membeli lisensi AsesMerdeka dengan menghubungi Admin melalui WhatsApp.
+                      </p>
+                      <p style={{ margin: 0 }}>
+                        Admin akan membantu menjelaskan paket, proses pembelian, dan aktivasi lisensi.
+                      </p>
+                    </>
+                  )}
                 </>
               )}
             </div>

@@ -10,12 +10,12 @@ import {
   AppErrorBanner,
   BackToHubButton,
   AppFooter,
-  FloatingProPromoBar,
   AppToastBanner,
   MobileBottomNav,
 } from './components/layout/AppChrome';
 import { ClassSemesterHub } from './components/ClassSemesterHub';
 import { LicenseModal } from './components/LicenseModal';
+import { LicenseLoginGate } from './components/LicenseLoginGate';
 import { SchoolProfileModal } from './components/SchoolProfileModal';
 import { HelpFeedbackModal } from './components/HelpFeedbackModal';
 import { TeacherGuideView } from './components/TeacherGuideView';
@@ -182,7 +182,8 @@ export function App() {
   const [currentLKPD, setCurrentLKPD] = useState<LKPDDokumen | null>(null);
   const [activeLKPDTP, setActiveLKPDTP] = useState<CustomTPItem | null>(null);
   const [activeSelectedTP, setActiveTP] = useState<CustomTPItem | null>(null);
-  const [dismissPromoBar, setDismissPromoBar] = useState(false);
+  const [loginNotice, setLoginNotice] = useState<{ text: string; isError: boolean } | null>(null);
+  const [openLicenseInUpgradeMode, setOpenLicenseInUpgradeMode] = useState(false);
   const [appToast, setAppToast] = useState<string | null>(null);
   const [, setKelasHarianRev] = useState(0);
   const [draftSyncTick, setDraftSyncTick] = useState(0);
@@ -227,18 +228,21 @@ export function App() {
     const handleKelasHarianUpdated = () => setKelasHarianRev((prev) => prev + 1);
     const handleRequireLicense = (e: Event) => {
       const customEvt = e as CustomEvent<{ message?: string }>;
-      setErrorMessage(
-        customEvt.detail?.message ||
-          'Mode Pratinjau: Silakan aktifkan Lisensi AsesMerdeka terlebih dahulu.'
-      );
-      setIsLicenseModalOpen(true);
+      setLoginNotice({
+        text:
+          customEvt.detail?.message ||
+          'Silakan masuk menggunakan Kode Lisensi AsesMerdeka terlebih dahulu.',
+        isError: true,
+      });
+      setQuota(getUserQuota());
+      setIsLicenseModalOpen(false);
     };
 
     window.addEventListener('focus', handleFocus);
     window.addEventListener('asesmerdeka:kelas-harian-updated', handleKelasHarianUpdated);
     window.addEventListener('asesmerdeka:require-license', handleRequireLicense);
 
-    if (bankList.length === 0) {
+    if (isLicensed(quota.tier) && bankList.length === 0) {
       createDefaultInitialAssessment(schoolProfile).then((doc) => {
         setCurrentAssessment(doc);
         setBankList([doc]);
@@ -250,7 +254,7 @@ export function App() {
       window.removeEventListener('asesmerdeka:kelas-harian-updated', handleKelasHarianUpdated);
       window.removeEventListener('asesmerdeka:require-license', handleRequireLicense);
     };
-  }, [bankList.length, schoolProfile]);
+  }, [bankList.length, schoolProfile, quota.tier]);
 
   const handleOpenAdminPortal = () => {
     setIsLicenseModalOpen(false);
@@ -381,7 +385,7 @@ export function App() {
 
   // Verifikasi status keabsahan lisensi ke Cloud Serverless/Redis saat aplikasi dibuka:
   // Jika lisensi telah dihapus/dicabut oleh Admin, atau perangkat telah di-unbind,
-  // otomatis nonaktifkan ke Mode Pratinjau
+  // otomatis nonaktifkan dan arahkan kembali ke halaman login
   useEffect(() => {
     if (!isLicensed(quota.tier) || !quota.licenseKey) return;
     let active = true;
@@ -393,11 +397,13 @@ export function App() {
           setQuota(reset);
           setSchoolProfile(getSchoolProfile());
           setIsClassConfirmed(hasConfirmedClassSetup());
-          setErrorMessage(
-            res.message ||
-              'Lisensi pada perangkat ini telah dinonaktifkan atau dihapus oleh Administrator.'
-          );
-          setIsLicenseModalOpen(true);
+          setLoginNotice({
+            text:
+              res.message ||
+              'Lisensi pada perangkat ini telah dinonaktifkan atau dihapus oleh Administrator.',
+            isError: true,
+          });
+          setIsLicenseModalOpen(false);
         }
       })
       .catch(() => {});
@@ -412,10 +418,11 @@ export function App() {
       setQuota(getUserQuota());
       setSchoolProfile(getSchoolProfile());
       setIsClassConfirmed(hasConfirmedClassSetup());
-      setErrorMessage(
-        'Lisensi pada perangkat ini telah dicabut atau dihapus oleh Administrator. Aplikasi kembali ke Mode Pratinjau.'
-      );
-      setIsLicenseModalOpen(true);
+      setLoginNotice({
+        text: 'Lisensi pada perangkat ini telah dicabut atau dihapus oleh Administrator. Silakan masuk kembali dengan kode lisensi aktif.',
+        isError: true,
+      });
+      setIsLicenseModalOpen(false);
     };
     window.addEventListener('asesmerdeka:license-revoked', handleLicenseRevoked);
     return () => window.removeEventListener('asesmerdeka:license-revoked', handleLicenseRevoked);
@@ -850,6 +857,43 @@ export function App() {
     );
   }
 
+  if (!isLicensed(quota.tier)) {
+    return (
+      <MotionConfig reducedMotion="user">
+        <LicenseLoginGate
+          quota={quota}
+          initialNotice={loginNotice}
+          onAuthenticated={({
+            quota: nextQuota,
+            restoredFromCloud,
+            openLicenseModalForAttention,
+            statusText,
+          }) => {
+            setQuota(nextQuota);
+            setLoginNotice(null);
+            setErrorMessage(null);
+            if (restoredFromCloud) {
+              handleReloadFromCloudRestore();
+            } else if (statusText) {
+              triggerAppToast(statusText);
+            }
+            if (openLicenseModalForAttention) {
+              setIsLicenseModalOpen(true);
+            }
+          }}
+          onOpenPanduan={handleOpenPanduanPage}
+          onOpenPartnerPortal={handleOpenPartnerPortal}
+          onOpenLegalModal={(tab) => setLegalModalState({ isOpen: true, tab })}
+        />
+        <LegalDocumentsModal
+          isOpen={legalModalState.isOpen}
+          initialTab={legalModalState.tab}
+          onClose={() => setLegalModalState((prev) => ({ ...prev, isOpen: false }))}
+        />
+      </MotionConfig>
+    );
+  }
+
   return (
     <MotionConfig reducedMotion="user">
       <div className="app-shell" style={{ minHeight: '100vh', display: 'flex', background: '#f7f8fa' }}>
@@ -865,7 +909,14 @@ export function App() {
           bankCount={bankList.length}
           onOpenClassModal={() => setIsClassModalOpen(true)}
           onOpenSchoolModal={() => setIsSchoolModalOpen(true)}
-          onOpenLicenseModal={() => setIsLicenseModalOpen(true)}
+          onOpenLicenseModal={() => {
+            setOpenLicenseInUpgradeMode(false);
+            setIsLicenseModalOpen(true);
+          }}
+          onOpenUpgradeMitra={() => {
+            setOpenLicenseInUpgradeMode(true);
+            setIsLicenseModalOpen(true);
+          }}
           onOpenGuideModal={handleOpenPanduanPage}
           onOpenHelpModal={() => setIsHelpModalOpen(true)}
           isMobileOpen={isMobileSidebarOpen}
@@ -1143,12 +1194,6 @@ export function App() {
         />
       </div>
 
-      <FloatingProPromoBar
-        visible={quota.tier === 'free' && isViewingDoc && !dismissPromoBar}
-        onOpenLicenseModal={() => setIsLicenseModalOpen(true)}
-        onDismiss={() => setDismissPromoBar(true)}
-      />
-
       <MobileBottomNav
         activeTab={activeTab}
         onSelectTab={(tab) => {
@@ -1179,13 +1224,22 @@ export function App() {
 
       <LicenseModal
         isOpen={isLicenseModalOpen}
-        onClose={() => setIsLicenseModalOpen(false)}
+        onClose={() => {
+          setIsLicenseModalOpen(false);
+          setOpenLicenseInUpgradeMode(false);
+        }}
         quota={quota}
+        initialWhatsAppModalPlanId={openLicenseInUpgradeMode ? 'reseller_one_time' : null}
         onUpdateQuota={(newQ) => {
           setQuota(newQ);
           if (isLicensed(newQ.tier)) {
             setErrorMessage(null);
           }
+        }}
+        onLoggedOut={(msg) => {
+          setLoginNotice({ text: msg, isError: false });
+          setIsLicenseModalOpen(false);
+          setOpenLicenseInUpgradeMode(false);
         }}
         onRestoredFromCloud={handleReloadFromCloudRestore}
         onOpenLegalModal={(tab) => setLegalModalState({ isOpen: true, tab })}

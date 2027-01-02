@@ -38,6 +38,7 @@ if (typeof (globalThis as unknown as { window?: unknown }).window === 'undefined
 }
 
 import { LicenseModal } from '../../components/LicenseModal';
+import { LicenseLoginGate } from '../../components/LicenseLoginGate';
 import type { UserQuota } from '../../types/assessment';
 import * as paymentGateway from '../paymentGateway';
 import {
@@ -137,18 +138,31 @@ describe('Task 9.0 — Production Readiness & Release Candidate Gate', () => {
         onUpdateQuota: () => {},
       })
     );
-    expect(htmlPublic).toContain('AsesMerdeka Personal');
-    expect(htmlPublic).toContain('Rp149.000');
-    expect(htmlPublic).toContain('AsesMerdeka Mitra');
-    expect(htmlPublic).toContain('Rp999.000');
+    expect((htmlPublic.match(/data-testid="license-plan-card-/g) || [])).toHaveLength(0);
     expect(htmlPublic).not.toContain('Rp 99.000');
     expect(htmlPublic).not.toContain('Rp 749.000');
     expect(htmlPublic).not.toContain('Lisensi Guru Mandiri PRO');
     expect(htmlPublic).not.toContain('Lisensi Kolektif Sekolah PRO');
     expect(htmlPublic).not.toContain('via Payment Gateway');
-    expect(htmlPublic).toContain('WhatsApp Admin resmi');
     expect(htmlPublic).toContain('Aktivasi &amp; Sinkronkan');
     expect(htmlPublic).not.toContain('@admin');
+
+    const loginGateHtml = renderToStaticMarkup(
+      React.createElement(LicenseLoginGate, {
+        quota: makeQuota(),
+        onAuthenticated: () => {},
+        onOpenPanduan: () => {},
+        onOpenPartnerPortal: () => {},
+        onOpenLegalModal: () => {},
+      })
+    );
+    expect(loginGateHtml).toContain('data-testid="license-login-form"');
+    expect(loginGateHtml).toContain('data-testid="btn-toggle-lynk-claim"');
+    expect(loginGateHtml).toContain('data-testid="login-buy-personal-link"');
+    expect(loginGateHtml).toContain('data-testid="login-buy-mitra-link"');
+    expect(loginGateHtml).not.toContain('license-plan-card-');
+    expect(loginGateHtml).not.toContain('@admin');
+    expect(loginGateHtml.toLowerCase()).not.toContain('mayar');
 
     const htmlWhatsAppModal = renderToStaticMarkup(
       React.createElement(LicenseModal, {
@@ -159,6 +173,8 @@ describe('Task 9.0 — Production Readiness & Release Candidate Gate', () => {
         initialWhatsAppModalPlanId: 'reseller_one_time',
       })
     );
+    expect(htmlWhatsAppModal).toContain('AsesMerdeka Mitra');
+    expect(htmlWhatsAppModal).toContain('Rp999.000');
     expect(htmlWhatsAppModal).toContain('Pembelian Online Sementara Belum Tersedia');
     expect(htmlWhatsAppModal).toContain('Hubungi Admin via WhatsApp');
     expect(htmlWhatsAppModal).toContain('Kembali / Tutup');
