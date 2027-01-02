@@ -186,7 +186,7 @@ export const TEACHER_GUIDE_CHAPTERS: GuideChapter[] = [
       {
         action: 'Cek status lisensi melalui tombol "Lisensi" di kanan atas atau "Aktivasi lisensi" di menu kiri bawah',
         detail:
-          'Tanpa kode lisensi, aplikasi berjalan pada "Mode Pratinjau" (ekspor Word dan arsip ZIP terkunci). Jika Bapak/Ibu sudah memiliki kode lisensi dari Admin, masukkan kode pada kolom aktivasi lalu klik "Aktivasi & Sinkronkan". Jika belum membeli, pilih salah satu dari dua paket resmi dan klik tombol beli untuk menghubungi Admin via WhatsApp.',
+          'Tanpa kode lisensi, aplikasi akan meminta masuk dengan kode resmi terlebih dahulu. Jika Bapak/Ibu sudah memiliki kode lisensi, masukkan pada kolom aktivasi lalu klik "Masuk & Sinkronkan". Jika belum membeli, gunakan tautan checkout resmi Lynk.id atau hubungi bantuan resmi melalui email bantuan@efnef.com.',
       },
       {
         action: 'Mulai workspace melalui layar "Pengaturan ruang kerja" dan klik "Buka ruang kerja"',
@@ -891,7 +891,7 @@ export const TEACHER_GUIDE_CHAPTERS: GuideChapter[] = [
       {
         action: '5. Cara melapor kendala teknis atau memberi masukan melalui tombol "Bantuan"',
         detail:
-          'Klik tombol "Bantuan" di bilah atas (ikon tanda tanya). Pilih kategori kendala, ketik keluhan Bapak/Ibu secara singkat, dan isi kontak WhatsApp/nama secara opsional bila bersedia dihubungi balik. Halaman aktif, jenjang, kelas, dan mapel otomatis terlampir agar tim cepat memahami kendalanya. Lalu klik "Kirim Laporan Kendala".',
+          'Klik tombol "Bantuan" di bilah atas (ikon tanda tanya). Pilih kategori kendala, ketik keluhan Bapak/Ibu secara singkat, dan isi kontak email/nama secara opsional bila bersedia dihubungi balik (atau kirim email langsung ke bantuan@efnef.com). Halaman aktif, jenjang, kelas, dan mapel otomatis terlampir agar tim cepat memahami kendalanya. Lalu klik "Kirim Laporan Kendala".',
       },
     ],
     hasilDiharapkan: [
@@ -931,9 +931,9 @@ export const TEACHER_GUIDE_CHAPTERS: GuideChapter[] = [
           'Ya. Satu lisensi AsesMerdeka mendukung maksimal 2 perangkat pribadi aktif (misalnya 1 Laptop dan 1 HP pribadi).',
       },
       {
-        question: 'Bagaimana cara membeli paket AsesMerdeka melalui tombol "Hubungi Admin via WhatsApp"?',
+        question: 'Bagaimana cara membeli paket AsesMerdeka melalui Lynk.id atau bantuan email resmi?',
         answer:
-          'Pembelian online otomatis website sementara belum aktif. Klik tombol "Lisensi" di bilah atas, pilih paket "AsesMerdeka Personal" (Rp149.000 / 12 bulan) atau "AsesMerdeka Mitra" (Rp999.000 / bayar sekali), lalu klik tombol beli untuk melihat rincian dan menekan "Hubungi Admin via WhatsApp".',
+          'Gunakan tautan checkout resmi Lynk.id untuk paket AsesMerdeka Personal (Rp149.000 / 12 bulan) atau AsesMerdeka Mitra (Rp999.000 / sekali bayar) di halaman masuk atau menu Upgrade ke Mitra. Kode lisensi dikirim otomatis ke email pembelian. Bila membutuhkan bantuan, hubungi email resmi bantuan@efnef.com.',
       },
       {
         question: 'Apa yang terjadi pada data jika masa aktif lisensi berakhir?',

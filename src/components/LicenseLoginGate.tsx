@@ -26,7 +26,9 @@ import {
   saveTeacherSyncPin,
 } from '../utils/cloudSyncManager';
 import {
-  buildAdminWhatsAppPurchaseUrl,
+  buildAdminEmailSupportUrl,
+  buildGeneralAdminEmailUrl,
+  getAdminSupportEmail,
   getLynkCheckoutUrl,
   requestLynkOrderClaimOtp,
   verifyLynkOrderClaimOtp,
@@ -83,8 +85,10 @@ export const LicenseLoginGate: React.FC<LicenseLoginGateProps> = ({
 
   const personalLynkUrl = getLynkCheckoutUrl('regular_annual');
   const mitraLynkUrl = getLynkCheckoutUrl('reseller_one_time');
-  const personalPurchaseUrl = personalLynkUrl || buildAdminWhatsAppPurchaseUrl('regular_annual');
-  const mitraPurchaseUrl = mitraLynkUrl || buildAdminWhatsAppPurchaseUrl('reseller_one_time');
+  const personalPurchaseUrl = personalLynkUrl || buildAdminEmailSupportUrl('regular_annual');
+  const mitraPurchaseUrl = mitraLynkUrl || buildAdminEmailSupportUrl('reseller_one_time');
+  const supportEmail = getAdminSupportEmail();
+  const supportEmailUrl = buildGeneralAdminEmailUrl('Bantuan AsesMerdeka');
 
   const handleCopyDeviceId = () => {
     navigator.clipboard?.writeText(quota.deviceId).catch(() => {});
@@ -820,8 +824,8 @@ export const LicenseLoginGate: React.FC<LicenseLoginGateProps> = ({
               {personalPurchaseUrl && (
                 <a
                   href={personalPurchaseUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                  target={personalLynkUrl ? '_blank' : undefined}
+                  rel={personalLynkUrl ? 'noopener noreferrer' : undefined}
                   data-testid="login-buy-personal-link"
                   style={{
                     color: '#2563eb',
@@ -835,9 +839,9 @@ export const LicenseLoginGate: React.FC<LicenseLoginGateProps> = ({
                   <span>
                     {personalLynkUrl
                       ? 'Beli Personal via Lynk.id'
-                      : 'Pesan Personal via WhatsApp Admin'}
+                      : 'Pesan Personal via Email Admin'}
                   </span>
-                  <ExternalLink size={11} aria-hidden="true" />
+                  {personalLynkUrl && <ExternalLink size={11} aria-hidden="true" />}
                 </a>
               )}
               {personalPurchaseUrl && mitraPurchaseUrl && (
@@ -848,8 +852,8 @@ export const LicenseLoginGate: React.FC<LicenseLoginGateProps> = ({
               {mitraPurchaseUrl && (
                 <a
                   href={mitraPurchaseUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                  target={mitraLynkUrl ? '_blank' : undefined}
+                  rel={mitraLynkUrl ? 'noopener noreferrer' : undefined}
                   data-testid="login-buy-mitra-link"
                   style={{
                     color: '#047857',
@@ -861,9 +865,9 @@ export const LicenseLoginGate: React.FC<LicenseLoginGateProps> = ({
                   }}
                 >
                   <span>
-                    {mitraLynkUrl ? 'Gabung Mitra via Lynk.id' : 'Gabung Mitra via WhatsApp Admin'}
+                    {mitraLynkUrl ? 'Gabung Mitra via Lynk.id' : 'Gabung Mitra via Email Admin'}
                   </span>
-                  <ExternalLink size={11} aria-hidden="true" />
+                  {mitraLynkUrl && <ExternalLink size={11} aria-hidden="true" />}
                 </a>
               )}
             </div>
@@ -894,6 +898,23 @@ export const LicenseLoginGate: React.FC<LicenseLoginGateProps> = ({
         >
           <span>© 2026 AsesMerdeka · Administrasi Guru Kurikulum Merdeka</span>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            {supportEmail && supportEmailUrl && (
+              <>
+                <a
+                  href={supportEmailUrl}
+                  data-testid="login-support-email-link"
+                  style={{
+                    color: '#1d4ed8',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    textDecoration: 'underline',
+                  }}
+                >
+                  {supportEmail}
+                </a>
+                <span style={{ color: '#cbd5e1' }}>·</span>
+              </>
+            )}
             <button
               type="button"
               onClick={() => onOpenLegalModal('terms')}

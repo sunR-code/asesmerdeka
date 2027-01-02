@@ -49,9 +49,13 @@ import {
   LEGACY_ARCHIVED_PLANS,
   ONE_TIME_PLANS,
   PUBLIC_VISIBLE_PLAN_IDS,
+  buildAdminEmailSupportUrl,
   buildAdminWhatsAppPurchaseUrl,
+  buildEmailPurchaseMessage,
   buildWhatsAppPurchaseMessage,
+  getAdminSupportEmail,
   getAdminWhatsAppNumber,
+  normalizeSupportEmail,
   normalizeWhatsAppNumber,
 } from '../paymentGateway';
 import { isLicensed, getTierDisplayName } from '../licenseManager';
@@ -203,6 +207,20 @@ describe('Task 9.3 — Pre-Launch UX Refinement (License Packages, WhatsApp Purc
     expect(decodeURIComponent(urlRegular.split('text=')[1])).toContain('AsesMerdeka Personal');
     expect(decodeURIComponent(urlReseller.split('text=')[1])).toContain('AsesMerdeka Mitra');
 
+    const configuredEmail = getAdminSupportEmail();
+    expect(configuredEmail).toBe('bantuan@efnef.com');
+    expect(normalizeSupportEmail('  BANTUAN@Efnef.COM  ')).toBe('bantuan@efnef.com');
+    expect(normalizeSupportEmail('not-an-email')).toBe('');
+    expect(buildAdminEmailSupportUrl('regular_annual', '')).toBe('');
+    const emailMsgPersonal = buildEmailPurchaseMessage('regular_annual');
+    const emailMsgMitra = buildEmailPurchaseMessage('reseller_one_time');
+    expect(emailMsgPersonal).toContain('AsesMerdeka Personal');
+    expect(emailMsgPersonal).not.toContain('SKU:');
+    expect(emailMsgMitra).toContain('AsesMerdeka Mitra');
+    expect(emailMsgMitra).toContain('bukan deposit atau saldo');
+    const emailUrlMitra = buildAdminEmailSupportUrl('reseller_one_time');
+    expect(emailUrlMitra).toMatch(/^mailto:bantuan@efnef\.com\?subject=/);
+
     // Render modal pemberitahuan pembelian online belum tersedia untuk paket Mitra
     const modalHtml = renderToStaticMarkup(
       React.createElement(LicenseModal, {
@@ -214,7 +232,10 @@ describe('Task 9.3 — Pre-Launch UX Refinement (License Packages, WhatsApp Purc
       })
     );
     expect(modalHtml).toContain('Pembelian Online Sementara Belum Tersedia');
-    expect(modalHtml).toContain('Hubungi Admin via WhatsApp');
+    expect(modalHtml).toContain('Hubungi Admin via Email');
+    expect(modalHtml).toContain('bantuan@efnef.com');
+    expect(modalHtml).not.toContain('wa.me');
+    expect(modalHtml).not.toContain('WhatsApp');
     expect(modalHtml).toContain('Kembali / Tutup');
     expect(modalHtml).toContain('AsesMerdeka Mitra');
     expect(modalHtml).toContain('Rp999.000');

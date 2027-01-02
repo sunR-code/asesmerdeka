@@ -176,7 +176,9 @@ describe('Task 9.0 — Production Readiness & Release Candidate Gate', () => {
     expect(htmlWhatsAppModal).toContain('AsesMerdeka Mitra');
     expect(htmlWhatsAppModal).toContain('Rp999.000');
     expect(htmlWhatsAppModal).toContain('Pembelian Online Sementara Belum Tersedia');
-    expect(htmlWhatsAppModal).toContain('Hubungi Admin via WhatsApp');
+    expect(htmlWhatsAppModal).toContain('Hubungi Admin via Email');
+    expect(htmlWhatsAppModal).toContain('bantuan@efnef.com');
+    expect(htmlWhatsAppModal).not.toContain('wa.me');
     expect(htmlWhatsAppModal).toContain('Kembali / Tutup');
     expect(htmlWhatsAppModal).not.toContain('@admin');
   });

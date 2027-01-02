@@ -410,7 +410,9 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
     expect(licenseModalWaHtml.toLowerCase()).not.toContain('mayar');
     expect(adminSettingsHtml.toLowerCase()).not.toContain('mayar');
     expect(adminSettingsHtml).toContain('1. Kanal Pembelian Lisensi Aktif');
-    expect(adminSettingsHtml).toContain('WhatsApp Admin Manual');
+    expect(adminSettingsHtml).toContain('Lynk.id Otomatis');
+    expect(adminSettingsHtml).toContain('bantuan@efnef.com');
+    expect(adminSettingsHtml).not.toContain('WhatsApp');
     expect(adminSettingsHtml).toContain('2. Batas Kursi Perangkat (Device Seat Binding)');
     expect(adminSettingsHtml).toContain('3. Cloud Seat Tracker');
 
@@ -570,7 +572,9 @@ describe('Task 13 — Mayar Payment Gateway Decommission Regression Suite', () =
     expect(waModalHtml).toContain('AsesMerdeka Mitra');
     expect(waModalHtml).toContain('Rp999.000');
     expect(waModalHtml).toContain('Pembelian Online Sementara Belum Tersedia');
-    expect(waModalHtml).toContain('Hubungi Admin via WhatsApp');
+    expect(waModalHtml).toContain('Hubungi Admin via Email');
+    expect(waModalHtml).toContain('mailto:bantuan@efnef.com');
+    expect(waModalHtml).not.toContain('wa.me');
     expect(waModalHtml.toLowerCase()).not.toContain('mayar');
   });
 

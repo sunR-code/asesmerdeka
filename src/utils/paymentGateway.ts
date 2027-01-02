@@ -293,12 +293,106 @@ export const RETIRED_LEGACY_PLAN_IDS: LegacyPlanId[] = [
 ];
 export const HIDDEN_AI_PRO_PLAN_IDS: LegacyPlanId[] = [];
 
-// Sumber tunggal konfigurasi WhatsApp Admin untuk pembelian pra-rilis
+// Sumber tunggal konfigurasi Email Admin resmi AsesMerdeka
+const DEFAULT_ADMIN_SUPPORT_EMAIL = 'bantuan@efnef.com';
+
+/**
+ * Menormalkan alamat email bantuan Admin resmi. Mengembalikan string kosong bila tidak valid.
+ */
+export function normalizeSupportEmail(raw: string): string {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (!clean || /\s/.test(clean)) return '';
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean) ? clean : '';
+}
+
+/**
+ * Mengambil alamat email Admin resmi dari konfigurasi tunggal terpusat (atau env VITE_ADMIN_SUPPORT_EMAIL).
+ */
+export function getAdminSupportEmail(overrideRaw?: string): string {
+  const raw =
+    overrideRaw !== undefined
+      ? overrideRaw
+      : (import.meta as any).env?.VITE_ADMIN_SUPPORT_EMAIL ?? DEFAULT_ADMIN_SUPPORT_EMAIL;
+  return normalizeSupportEmail(String(raw || ''));
+}
+
+/**
+ * Menyusun subjek email pembelian/bantuan sesuai paket pilihan.
+ */
+export function buildEmailPurchaseSubject(planId: OneTimePlanId): string {
+  const plan = ONE_TIME_PLANS[planId];
+  if (!plan) {
+    throw new Error(`LEGACY_PLAN_RETIRED: Paket '${String(planId)}' sudah tidak tersedia.`);
+  }
+  return plan.id === 'reseller_one_time'
+    ? `Pendaftaran & Bantuan ${plan.name}`
+    : `Pemesanan & Bantuan ${plan.name}`;
+}
+
+/**
+ * Menyusun isi draf email resmi (masih dapat dibaca/diubah pengguna sebelum dikirim) sesuai paket pilihan.
+ */
+export function buildEmailPurchaseMessage(planId: OneTimePlanId): string {
+  const plan = ONE_TIME_PLANS[planId];
+  if (!plan) {
+    throw new Error(`LEGACY_PLAN_RETIRED: Paket '${String(planId)}' sudah tidak tersedia.`);
+  }
+
+  if (plan.id === 'reseller_one_time') {
+    return [
+      "Assalamu'alaikum Admin AsesMerdeka,",
+      '',
+      'Saya berminat mendaftar Program Mitra berikut:',
+      `- Paket: ${plan.name} (Sekali Bayar)`,
+      `- Biaya Pendaftaran: ${plan.priceFormatted}`,
+      '',
+      'Saya memahami biaya ini merupakan aktivasi keanggotaan mitra satu kali (bukan deposit atau saldo pembelian lisensi pelanggan). Mohon informasi proses pembayaran atau bantuan aktivasi akun mitra.',
+      '',
+      'Terima kasih.',
+    ].join('\n');
+  }
+
+  return [
+    "Assalamu'alaikum Admin AsesMerdeka,",
+    '',
+    'Saya ingin memesan atau berkonsultasi mengenai lisensi berikut:',
+    `- Paket: ${plan.name} (12 Bulan / 365 Hari)`,
+    `- Harga: ${plan.priceFormatted}`,
+    '',
+    'Mohon informasi langkah pembayaran atau bantuan aktivasi kode lisensinya.',
+    '',
+    'Terima kasih.',
+  ].join('\n');
+}
+
+/**
+ * Membangun tautan mailto resmi menuju email Admin untuk paket tertentu.
+ */
+export function buildAdminEmailSupportUrl(planId: OneTimePlanId, overrideEmail?: string): string {
+  const email = getAdminSupportEmail(overrideEmail);
+  if (!email || !ONE_TIME_PLANS[planId]) return '';
+  const subject = buildEmailPurchaseSubject(planId);
+  const body = buildEmailPurchaseMessage(planId);
+  return `mailto:${email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+}
+
+/**
+ * Membangun tautan mailto umum menuju email resmi bantuan AsesMerdeka.
+ */
+export function buildGeneralAdminEmailUrl(
+  subject = 'Bantuan AsesMerdeka',
+  overrideEmail?: string
+): string {
+  const email = getAdminSupportEmail(overrideEmail);
+  if (!email) return '';
+  return `mailto:${email}?subject=${encodeURIComponent(subject)}`;
+}
+
+// @deprecated Kanal WhatsApp Admin digantikan oleh Lynk.id & email resmi bantuan@efnef.com.
 const DEFAULT_ADMIN_WHATSAPP_NUMBER = '6282114625243';
 
 /**
- * Menormalkan nomor telepon WhatsApp Indonesia ke format internasional (628...).
- * Mengembalikan string kosong bila input kosong atau tidak valid.
+ * @deprecated Gunakan normalizeSupportEmail untuk kanal bantuan email resmi.
  */
 export function normalizeWhatsAppNumber(raw: string): string {
   let digits = String(raw || '').replace(/\D/g, '');
@@ -312,7 +406,7 @@ export function normalizeWhatsAppNumber(raw: string): string {
 }
 
 /**
- * Mengambil nomor WhatsApp Admin dari konfigurasi tunggal terpusat (atau env VITE_ADMIN_WHATSAPP_NUMBER).
+ * @deprecated Gunakan getAdminSupportEmail untuk kanal bantuan email resmi.
  */
 export function getAdminWhatsAppNumber(overrideRaw?: string): string {
   const raw =
@@ -323,8 +417,7 @@ export function getAdminWhatsAppNumber(overrideRaw?: string): string {
 }
 
 /**
- * Menyusun pesan WhatsApp siap kirim (masih dapat diedit calon pembeli di WhatsApp) sesuai paket pilihan.
- * Menolak SKU lama yang sudah dipensiunkan dari penawaran publik.
+ * @deprecated Gunakan buildEmailPurchaseMessage untuk kanal bantuan email resmi.
  */
 export function buildWhatsAppPurchaseMessage(planId: OneTimePlanId): string {
   const plan = ONE_TIME_PLANS[planId];

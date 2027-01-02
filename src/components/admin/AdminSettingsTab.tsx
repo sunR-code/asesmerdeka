@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import {
-  MessageCircle,
+  Mail,
   Save,
   Copy,
   Check,
@@ -222,14 +222,14 @@ export const AdminSettingsTab: React.FC<AdminSettingsTabProps> = ({ adminPin }) 
                 justifyContent: 'center',
               }}
             >
-              <MessageCircle size={20} />
+              <Mail size={20} />
             </div>
             <div>
               <h3 style={{ fontSize: 16, fontWeight: 800, color: 'var(--text-main)', margin: 0 }}>
                 1. Kanal Pembelian Lisensi Aktif
               </h3>
               <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '2px 0 0 0' }}>
-                Pembelian AsesMerdeka Biasa (Rp149.000 / 12 bulan) dan AsesMerdeka Reseller (Rp999.000 / bayar sekali) dilayani melalui WhatsApp Admin Manual.
+                Pembelian AsesMerdeka Personal (Rp149.000 / 12 bulan) dan AsesMerdeka Mitra (Rp999.000 / bayar sekali) dilayani melalui Lynk.id Otomatis &amp; Email Admin Resmi (bantuan@efnef.com).
               </p>
             </div>
           </div>
@@ -245,9 +245,8 @@ export const AdminSettingsTab: React.FC<AdminSettingsTabProps> = ({ adminPin }) 
               lineHeight: 1.6,
             }}
           >
-            Checkout payment gateway otomatis pihak ketiga saat ini dinonaktifkan. Calon pembeli diarahkan langsung ke{' '}
-            <strong>WhatsApp Admin Resmi</strong>, dan penerbitan kode lisensi dikelola terpusat melalui Portal Admin ini.
-            Integrasi payment gateway di masa mendatang akan dipasang melalui arsitektur <em>Provider Adapter</em> yang terpisah.
+            Checkout otomatis berjalan melalui <strong>Lynk.id Otomatis</strong> dengan pengiriman kode lisensi ke email pembelian. Bantuan teknis, konfirmasi pesanan, dan layanan pelanggan dilayani melalui{' '}
+            <strong>Email Admin Resmi (bantuan@efnef.com)</strong>, sedangkan penerbitan manual tetap dikelola terpusat melalui Portal Admin ini.
           </div>
         </div>
 

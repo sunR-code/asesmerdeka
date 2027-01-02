@@ -11,7 +11,7 @@ import {
   CheckCircle2,
   ExternalLink,
   Lock,
-  MessageCircle,
+  Mail,
   ArrowLeft,
   Info,
   LogOut,
@@ -37,7 +37,8 @@ import {
 } from '../utils/licenseManager';
 import {
   ONE_TIME_PLANS,
-  buildAdminWhatsAppPurchaseUrl,
+  buildAdminEmailSupportUrl,
+  getAdminSupportEmail,
   getLynkCheckoutUrl,
   requestLynkOrderClaimOtp,
   verifyLynkOrderClaimOtp,
@@ -368,8 +369,9 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   const whatsAppModalPlan = whatsAppModalPlanId
     ? ONE_TIME_PLANS[whatsAppModalPlanId] || ONE_TIME_PLANS.regular_annual
     : null;
-  const whatsAppPurchaseUrl = whatsAppModalPlanId
-    ? buildAdminWhatsAppPurchaseUrl(whatsAppModalPlanId)
+  const adminSupportEmail = getAdminSupportEmail();
+  const emailSupportUrl = whatsAppModalPlanId
+    ? buildAdminEmailSupportUrl(whatsAppModalPlanId)
     : '';
   const lynkCheckoutUrl = whatsAppModalPlanId
     ? getLynkCheckoutUrl(whatsAppModalPlanId)
@@ -2267,7 +2269,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
         )}
       </motion.div>
 
-      {/* MODAL PEMBERITAHUAN PEMBELIAN WHATSAPP ADMIN */}
+      {/* MODAL PEMBAYARAN & BANTUAN EMAIL ADMIN RESMI */}
       {whatsAppModalPlan && (
         <div
           role="dialog"
@@ -2341,17 +2343,17 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                     {whatsAppModalPlan.id === 'reseller_one_time' && isUnlocked
                       ? lynkCheckoutUrl
                         ? 'Aktivasi hak kemitraan sekali bayar melalui Lynk.id — data akademik lokal Anda tetap aman'
-                        : 'Pembayaran otomatis belum aktif — peningkatan status Mitra dibantu Admin resmi via WhatsApp'
+                        : 'Pembayaran otomatis belum aktif — peningkatan status Mitra dibantu Admin resmi via Email'
                       : lynkCheckoutUrl
                       ? 'Checkout aman melalui Lynk.id — kode lisensi dikirim otomatis ke email pembelian'
-                      : 'Pemesanan & aktivasi lisensi dibantu langsung oleh Admin resmi AsesMerdeka'}
+                      : 'Pemesanan & bantuan aktivasi dilayani melalui Email resmi Admin AsesMerdeka'}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setWhatsAppModalPlanId(null)}
-                aria-label="Tutup modal pembelian WhatsApp"
+                aria-label="Tutup modal pembayaran dan bantuan"
                 style={{
                   background: '#f8fafc',
                   border: '1px solid #e2e8f0',
@@ -2403,7 +2405,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                   {lynkCheckoutUrl ? (
                     <>
                       <p style={{ margin: 0 }}>
-                        Klik tombol <strong>Bayar Otomatis via Lynk.id</strong> di bawah ini dan pastikan mengisi <strong>Nama, Email aktif, dan Nomor WhatsApp</strong> saat checkout.
+                        Klik tombol <strong>Bayar Otomatis via Lynk.id</strong> di bawah ini dan pastikan mengisi <strong>Nama dan Email aktif</strong> saat checkout.
                       </p>
                       <p style={{ margin: 0 }}>
                         Kode lisensi akan dikirim otomatis ke email Anda setelah pembayaran terkonfirmasi, atau dapat diambil kembali lewat menu <strong>Klaim Pesanan Lynk.id</strong> di panel aktivasi.
@@ -2412,7 +2414,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                   ) : (
                     <>
                       <p style={{ margin: 0 }}>
-                        Saat ini pembayaran otomatis melalui website belum tersedia. Namun, Bapak/Ibu tetap dapat membeli lisensi AsesMerdeka dengan menghubungi Admin melalui WhatsApp.
+                        Saat ini pembayaran otomatis melalui website belum tersedia. Namun, Bapak/Ibu tetap dapat memesan atau berkonsultasi dengan menghubungi Admin resmi melalui email <strong>{adminSupportEmail || 'bantuan@efnef.com'}</strong>.
                       </p>
                       <p style={{ margin: 0 }}>
                         Admin akan membantu menjelaskan paket, proses pembelian, dan aktivasi lisensi.
@@ -2507,7 +2509,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               )}
             </div>
 
-            {!whatsAppPurchaseUrl ? (
+            {!emailSupportUrl ? (
               <div
                 role="alert"
                 style={{
@@ -2520,11 +2522,11 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                   fontWeight: 600,
                 }}
               >
-                Kontak WhatsApp Admin belum terkonfigurasi. Hubungi pengelola melalui Pusat Bantuan atau periksa konfigurasi helper WhatsApp.
+                Alamat Email Admin belum terkonfigurasi. Hubungi pengelola melalui Pusat Bantuan.
               </div>
             ) : (
               <div style={{ fontSize: 12, color: '#475569', lineHeight: 1.45 }}>
-                Pesan otomatis sudah disiapkan dengan nama paket pilihan Anda dan masih dapat dibaca atau diubah sebelum dikirim di WhatsApp.
+                Draf email ke <strong>{adminSupportEmail}</strong> sudah disiapkan otomatis dengan rincian paket pilihan Anda dan masih dapat dibaca atau diubah sebelum dikirim.
               </div>
             )}
 
@@ -2553,11 +2555,10 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                 </a>
               )}
 
-              {whatsAppPurchaseUrl ? (
+              {emailSupportUrl ? (
                 <a
-                  href={whatsAppPurchaseUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                  href={emailSupportUrl}
+                  data-testid="btn-email-admin-support"
                   className={`btn ${lynkCheckoutUrl ? 'btn-outline' : 'btn-success'}`}
                   style={{
                     width: '100%',
@@ -2570,18 +2571,20 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                     textAlign: 'center',
                   }}
                 >
-                  <MessageCircle size={17} style={{ flexShrink: 0 }} aria-hidden="true" />
-                  <span>{lynkCheckoutUrl ? 'Bantuan Admin via WhatsApp' : 'Hubungi Admin via WhatsApp'}</span>
-                  <ExternalLink size={14} style={{ flexShrink: 0 }} aria-hidden="true" />
+                  <Mail size={17} style={{ flexShrink: 0 }} aria-hidden="true" />
+                  <span>
+                    {lynkCheckoutUrl ? 'Bantuan Admin via Email' : 'Hubungi Admin via Email'} ({adminSupportEmail})
+                  </span>
                 </a>
               ) : (
                 <button
                   type="button"
                   disabled
+                  data-testid="btn-email-admin-support"
                   className="btn btn-outline"
                   style={{ width: '100%', minHeight: 46, fontWeight: 700, whiteSpace: 'normal' }}
                 >
-                  Hubungi Admin via WhatsApp (Kontak Belum Tersedia)
+                  Hubungi Admin via Email (Kontak Belum Tersedia)
                 </button>
               )}
 

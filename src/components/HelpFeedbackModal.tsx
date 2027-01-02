@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   AlertCircle,
   Loader2,
+  Mail,
   RotateCcw,
 } from 'lucide-react';
 import type {
@@ -19,6 +20,10 @@ import {
 import {
   submitFeedbackReport,
 } from '../utils/feedbackService';
+import {
+  buildGeneralAdminEmailUrl,
+  getAdminSupportEmail,
+} from '../utils/paymentGateway';
 import type { SchoolProfile } from '../utils/schoolProfileStorage';
 
 export interface HelpFeedbackModalProps {
@@ -450,7 +455,7 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
                   type="text"
                   value={contact}
                   onChange={(e) => setContact(e.target.value)}
-                  placeholder="Nomor WhatsApp atau Nama Guru (Contoh: 0812-3456-7890 / Bu Siti)"
+                  placeholder="Email atau Nama Guru (Contoh: ibu.siti@sekolah.sch.id / Bu Siti)"
                   className="form-input"
                   style={{
                     width: '100%',
@@ -461,8 +466,18 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
                     boxSizing: 'border-box',
                   }}
                 />
-                <p style={{ fontSize: 11, color: '#64748b', margin: '4px 0 0 0' }}>
-                  Diisi jika Anda bersedia dihubungi oleh pengembang untuk konfirmasi perbaikan kendala.
+                <p style={{ fontSize: 11, color: '#64748b', margin: '4px 0 0 0', display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                  <span>Diisi jika Anda bersedia dihubungi oleh pengembang untuk konfirmasi perbaikan kendala.</span>
+                  {getAdminSupportEmail() && (
+                    <a
+                      href={buildGeneralAdminEmailUrl('Bantuan AsesMerdeka')}
+                      data-testid="help-support-email-link"
+                      style={{ color: '#2563eb', fontWeight: 700, textDecoration: 'underline', display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                    >
+                      <Mail size={11} aria-hidden="true" />
+                      <span>{getAdminSupportEmail()}</span>
+                    </a>
+                  )}
                 </p>
               </div>
 

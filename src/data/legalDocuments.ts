@@ -65,7 +65,7 @@ export const LEGAL_DOCUMENTS: Record<LegalDocumentTabId, LegalDocumentSpec> = {
       {
         heading: '5. Pemesanan & Bantuan Resmi',
         paragraphs: [
-          'Pembayaran otomatis melalui situs sementara belum aktif. Pemesanan lisensi, konfirmasi pembayaran, dan bantuan teknis dilayani melalui kanal WhatsApp Admin resmi yang tersedia di dalam aplikasi.',
+          'Pembayaran otomatis lisensi dilayani melalui tautan checkout Lynk.id resmi dengan pengiriman kode otomatis ke email pembelian. Bantuan teknis, konfirmasi pesanan, dan layanan pelanggan dilayani melalui email resmi bantuan@efnef.com.',
         ],
       },
     ],

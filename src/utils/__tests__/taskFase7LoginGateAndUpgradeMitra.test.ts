@@ -123,10 +123,10 @@ describe('Fase 7 — License Login Gate, Removal of 2 Pricing Cards & Upgrade ke
   });
 
   it('2. LicenseLoginGate mendukung form login, Klaim Lynk.id, link pembelian tipis (Lynk & fallback WA), & lifecycle notice', () => {
-    // Fallback WhatsApp saat VITE_LYNK_* belum di-set
+    // Fallback Email resmi saat VITE_LYNK_* belum di-set
     vi.stubEnv('VITE_LYNK_PERSONAL_CHECKOUT_URL', '');
     vi.stubEnv('VITE_LYNK_MITRA_CHECKOUT_URL', '');
-    const waHtml = renderToStaticMarkup(
+    const emailFallbackHtml = renderToStaticMarkup(
       React.createElement(LicenseLoginGate, {
         quota: makeQuota(),
         onAuthenticated: () => {},
@@ -135,15 +135,18 @@ describe('Fase 7 — License Login Gate, Removal of 2 Pricing Cards & Upgrade ke
         onOpenLegalModal: () => {},
       })
     );
-    expect(waHtml).toContain('data-testid="login-license-input"');
-    expect(waHtml).toContain('data-testid="login-submit-btn"');
-    expect(waHtml).toContain('data-testid="btn-toggle-lynk-claim"');
-    expect(waHtml).toContain('Pesan Personal via WhatsApp Admin');
-    expect(waHtml).toContain('Gabung Mitra via WhatsApp Admin');
-    expect(waHtml).toContain('https://wa.me/6282114625243');
-    expect(waHtml).not.toContain('license-plan-card-');
-    expect(waHtml).not.toContain('@admin');
-    expect(waHtml).not.toContain('AdminPortal');
+    expect(emailFallbackHtml).toContain('data-testid="login-license-input"');
+    expect(emailFallbackHtml).toContain('data-testid="login-submit-btn"');
+    expect(emailFallbackHtml).toContain('data-testid="btn-toggle-lynk-claim"');
+    expect(emailFallbackHtml).toContain('Pesan Personal via Email Admin');
+    expect(emailFallbackHtml).toContain('Gabung Mitra via Email Admin');
+    expect(emailFallbackHtml).toContain('mailto:bantuan@efnef.com');
+    expect(emailFallbackHtml).toContain('data-testid="login-support-email-link"');
+    expect(emailFallbackHtml).not.toContain('wa.me');
+    expect(emailFallbackHtml).not.toContain('WhatsApp');
+    expect(emailFallbackHtml).not.toContain('license-plan-card-');
+    expect(emailFallbackHtml).not.toContain('@admin');
+    expect(emailFallbackHtml).not.toContain('AdminPortal');
 
     // Dengan URL Lynk.id HTTPS terkonfigurasi
     vi.spyOn(paymentGateway, 'getLynkCheckoutUrl').mockImplementation((planId) =>
@@ -362,7 +365,7 @@ describe('Fase 7 — License Login Gate, Removal of 2 Pricing Cards & Upgrade ke
     expect(modalSrc).not.toContain('Ya, Keluar ke Mode Pratinjau');
   });
 
-  it('5. Invarian infra Fase 7: API count tetap 12/12 Hobby cap dan 0 cron di vercel.json', () => {
+  it('5. Invarian infra Fase 7: API count tetap 12/12 Hobby cap, 0 cron, & nol tautan WhatsApp Admin di UI', () => {
     const apiDir = path.resolve(process.cwd(), 'api');
     const found: string[] = [];
     const walk = (dir: string) => {
@@ -382,5 +385,21 @@ describe('Fase 7 — License Login Gate, Removal of 2 Pricing Cards & Upgrade ke
       fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf8')
     ) as { crons?: unknown[] };
     expect(vercelConfig.crons ?? []).toHaveLength(0);
+
+    for (const relPath of [
+      'src/components/LicenseLoginGate.tsx',
+      'src/components/LicenseModal.tsx',
+      'src/components/HelpFeedbackModal.tsx',
+      'src/components/admin/AdminSettingsTab.tsx',
+      'src/data/legalDocuments.ts',
+    ]) {
+      const content = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
+      expect(content, `${relPath} should not contain wa.me`).not.toContain('wa.me');
+      const withoutLegacyPropIds = content.replace(
+        /\b(?:initialWhatsAppModalPlanId|setWhatsAppModalPlanId|whatsAppModalPlanId|whatsAppModalPlan|whatsapp-purchase-modal|whatsapp-selected-plan-summary)\b/g,
+        ''
+      );
+      expect(withoutLegacyPropIds, `${relPath} should not contain user-visible WhatsApp`).not.toMatch(/WhatsApp/i);
+    }
   });
 });

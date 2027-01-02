@@ -47,6 +47,7 @@ Object.defineProperty(globalThis, 'localStorage', {
 
 import {
   ONE_TIME_PLANS,
+  buildEmailPurchaseMessage,
   buildWhatsAppPurchaseMessage,
 } from '../paymentGateway';
 import {
@@ -157,6 +158,8 @@ describe('Fase 3 — Task 14.5J & 14.5H-Addendum: Copy, Legal Documents, 409/410
     );
     const waPersonal = buildWhatsAppPurchaseMessage('regular_annual');
     const waMitra = buildWhatsAppPurchaseMessage('reseller_one_time');
+    const emailPersonal = buildEmailPurchaseMessage('regular_annual');
+    const emailMitra = buildEmailPurchaseMessage('reseller_one_time');
 
     const forbiddenPhrases = [
       'AsesMerdeka Biasa',
@@ -170,7 +173,7 @@ describe('Fase 3 — Task 14.5J & 14.5H-Addendum: Copy, Legal Documents, 409/410
       'Monthly fee',
       'One-time',
     ];
-    for (const surface of [pricingHtml, waModalHtml, waPersonal, waMitra]) {
+    for (const surface of [pricingHtml, waModalHtml, waPersonal, waMitra, emailPersonal, emailMitra]) {
       for (const phrase of forbiddenPhrases) {
         expect(surface.toLowerCase()).not.toContain(phrase.toLowerCase());
       }
